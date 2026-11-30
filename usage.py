@@ -175,8 +175,10 @@ def rollup_session(conn, session_id: str, billing: dict, missing_events: int = 0
       cache_write_tokens              5-minute + 1-hour writes; cache_write_1h_tokens the
                                       1-hour share alone
       premium_requests                sum; NULL when no event reports one
-      models_used / model_used        sorted JSON array of the models seen; the one with
-                                      the most output tokens (ties: alphabetical first)
+      models_used / model_used        sorted JSON array of the models seen, subagents
+                                      included; the one with the most output tokens on
+                                      the main thread (ties: alphabetical first), over
+                                      the subagents only when there is no main thread
       cost_usd                        sum of the priced events' list_usd; NULL if none
       cost_complete                   1 unless an event with tokens is unpriced, or an
                                       aggregate event sits on a model priced by prompt
@@ -208,9 +210,10 @@ def rollup_session(conn, session_id: str, billing: dict, missing_events: int = 0
 
     has_tokens = ("input_tokens + output_tokens + cache_read_tokens "
                   "+ cache_write_5m_tokens + cache_write_1h_tokens > 0")
-    (n, inp, out, cache_read, cache_write, cache_1h, premium, list_sum, source_sum,
+    (n, main_n, inp, out, cache_read, cache_write, cache_1h, premium, list_sum, source_sum,
      unpriced, unrecorded) = conn.execute(
-        "SELECT COUNT(*), SUM(input_tokens), SUM(output_tokens), SUM(cache_read_tokens), "
+        "SELECT COUNT(*), SUM(is_subagent = 0), SUM(input_tokens), SUM(output_tokens), "
+        "SUM(cache_read_tokens), "
         "SUM(cache_write_5m_tokens + cache_write_1h_tokens), SUM(cache_write_1h_tokens), "
         "SUM(premium_requests), SUM(list_usd), SUM(source_usd), "
         f"SUM(list_usd IS NULL AND {has_tokens}), SUM(source_usd IS NULL AND {has_tokens}) "
@@ -218,12 +221,21 @@ def rollup_session(conn, session_id: str, billing: dict, missing_events: int = 0
     if not n:
         return {}
 
+    # (model, output tokens over all events, over the main thread's, main-thread events)
     by_model = conn.execute(
-        "SELECT model, SUM(output_tokens) FROM usage_events "
+        "SELECT model, SUM(output_tokens), "
+        "SUM(CASE WHEN is_subagent = 0 THEN output_tokens ELSE 0 END), SUM(is_subagent = 0) "
+        "FROM usage_events "
         "WHERE session_id = ? AND model IS NOT NULL AND model != '' GROUP BY model",
         (session_id,)).fetchall()
-    models = sorted(m for m, _ in by_model)
-    model_used = min(by_model, key=lambda r: (-r[1], r[0]))[0] if by_model else None
+    models = sorted(r[0] for r in by_model)
+    # model_used names the main thread's model, as the transcript header the indexer
+    # upserts does: ranked over subagent events too, a busy cheaper subagent would
+    # relabel the session and the column would flip between the two writers. Only a
+    # session with no main-thread event at all is ranked over its subagents.
+    ranked = ([(m, main_out) for m, _, main_out, main_k in by_model if main_k] if main_n
+              else [(m, all_out) for m, all_out, _, _ in by_model])
+    model_used = min(ranked, key=lambda r: (-r[1], r[0]))[0] if ranked else None
 
     pricing = costs.load_pricing()
     aggregate_tiered = any(
@@ -280,10 +292,13 @@ def record_session(path: Path, adapter, conn, billing: dict | None = None) -> di
     store them, and roll the session up. Returns rollup_session()'s values.
 
     None — with nothing written — when there is no extractor for this CLI (the
-    usage_extractors module or its entry for adapter.name is absent) or the transcript's
-    header does not parse. An aggregate event with no timestamp is dated by the header's
-    last_activity (start_time when that is empty). An event too large to store is
-    skipped and leaves the session incomplete. `billing` defaults to default_billing(adapter.name); an
+    usage_extractors module or its entry for adapter.name is absent), the transcript's
+    header does not parse, or the registry has no `sessions` row for its session (events
+    stored for a row that does not exist would claim their ids before the real owner's
+    pass). Extraction and pricing finish before the first write, so a caller that commits
+    per transcript never holds the write lock while one is read. An aggregate event with
+    no timestamp is dated by the header's last_activity (start_time when that is empty).
+    An event too large to store is skipped and leaves the session incomplete. `billing` defaults to default_billing(adapter.name); an
     unknown mode or cost provider raises ValueError before anything is written, so a bad
     config never leaves events replaced under a stale roll-up. Does not commit.
     """
@@ -305,6 +320,9 @@ def record_session(path: Path, adapter, conn, billing: dict | None = None) -> di
         return None
     header = adapter.parse_header(path)
     if header is None:
+        return None
+    if conn.execute("SELECT 1 FROM sessions WHERE session_id = ?",
+                    (header.session_id,)).fetchone() is None:
         return None
     events = extract(path, header.session_id)
     pricing = costs.load_pricing()

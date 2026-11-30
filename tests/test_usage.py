@@ -1199,19 +1199,27 @@ archive_dir = "{home}/vault"
 
 
 def test_invalid_pricing_json_does_not_crash_the_cost_pass():
-    bad = Path(tempfile.mkdtemp()) / "pricing.json"
-    bad.write_text("{not json")
-    saved_argv = sys.argv
-    err = io.StringIO()
-    sys.argv = ["compute-costs.py"]
-    try:
-        with redirect_stderr(err):
-            assert _with_pricing_path(bad, cc.main) is None
-    finally:
-        sys.argv = saved_argv
-    lines = err.getvalue().splitlines()
-    assert len(lines) == 1 and "pricing.json" in lines[0] and "skipped" in lines[0], lines
-    print("  ok  compute-costs main(): invalid pricing.json is one stderr line, exit 0, nothing written")
+    """Invalid JSON, and valid JSON of the wrong shape, are both one stderr line naming
+    pricing.json; main() returns normally and records nothing."""
+    for text in ("{not json", "[]", '{"models": 5}', '{"models": [5]}'):
+        bad = Path(tempfile.mkdtemp()) / "pricing.json"
+        bad.write_text(text)
+        conn = _db_with_session("s1")
+        conn.execute("UPDATE sessions SET cost_usd = 4.5, cost_basis = 'subscription'")
+        conn.commit()
+        db = conn.execute("PRAGMA database_list").fetchone()[2]
+        conn.close()
+        out, err = _with_pricing_path(bad, lambda: _run_cost_pass(
+            db, {"claude": _LoopAdapter([Path("/t/s1.jsonl")])}, {"claude": _one_event}))
+        lines = err.splitlines()
+        assert len(lines) == 1 and "pricing.json" in lines[0] and "skipped" in lines[0], (
+            text, lines)
+        c = sqlite3.connect(db)
+        assert c.execute("SELECT COUNT(*) FROM usage_events").fetchone()[0] == 0, text
+        assert c.execute("SELECT cost_usd FROM sessions").fetchone() == (4.5,), text
+        c.close()
+    print("  ok  compute-costs main(): invalid or wrong-shape pricing.json is one stderr "
+          "line, exit 0, nothing written")
 
 
 def _header_adapter(name, sid, last_activity, start_time):
@@ -1252,6 +1260,253 @@ def test_skipped_unstorable_event_makes_the_session_incomplete():
     assert (r["cost_usd"], r["cost_complete"]) == (20.0, 0), r
     assert _session_row(conn, "s1", "cost_complete") == (0,)
     print("  ok  record_session: an event too large to store leaves the session incomplete")
+
+
+# --- final whole-branch review fixes ---
+from contextlib import redirect_stdout  # noqa: E402
+
+
+class _LoopAdapter:
+    """A source for main()'s default loop: discovers `paths`; each file's session id
+    is its stem."""
+    name = "claude"
+
+    def __init__(self, paths):
+        self._paths = list(paths)
+
+    def discover(self):
+        return iter(self._paths)
+
+    def session_id_for_path(self, p):
+        return Path(p).stem
+
+    def parse_header(self, path):
+        return _FakeHeader(Path(path).stem)
+
+
+def _one_event(path, sid):
+    """An extractor: one priced claude-opus-5-5 event of 1M output tokens ($20)."""
+    return [UsageEvent(event_id=f"{sid}-e1", session_id=sid, cli_source="claude",
+                       ts="2026-11-29T10:00:00Z", model="claude-opus-5-5", output_tokens=M)]
+
+
+def _run_cost_pass(db_path: str, registry: dict, extractors: dict) -> tuple[str, str]:
+    """Run compute-costs main() in-process over `db_path` with `registry` as the sources
+    and `extractors` as usage_extractors.EXTRACTORS. Returns (stdout, stderr). Never
+    opens the configured registry: indexer.connect is pinned to db_path throughout."""
+    saved = (sys.argv, cc.build_source_registry, indexer.connect)
+    orig = indexer.connect
+    sys.argv = ["compute-costs.py"]
+    cc.build_source_registry = lambda *a, **k: registry
+    indexer.connect = lambda *a, **k: orig(db_path)
+    out, err = io.StringIO(), io.StringIO()
+    try:
+        with redirect_stdout(out), redirect_stderr(err):
+            _with_extractors(extractors, cc.main)
+    finally:
+        sys.argv, cc.build_source_registry, indexer.connect = saved
+    return out.getvalue(), err.getvalue()
+
+
+def _committed_db(*sids: str) -> str:
+    """A temp registry file holding a committed bare `sessions` row per sid; its path."""
+    conn = _temp_db()
+    conn.executemany("INSERT INTO sessions (session_id, cli_source) VALUES (?, 'claude')",
+                     [(s,) for s in sids])
+    conn.commit()
+    path = conn.execute("PRAGMA database_list").fetchone()[2]
+    conn.close()
+    return path
+
+
+def test_cost_pass_holds_no_write_lock_while_parsing():
+    """While the second transcript is being read, the first one's writes are already
+    committed: a second connection that will not wait at all (busy_timeout 0) can take
+    the write lock."""
+    db = _committed_db("s1", "s2")
+    probes = []
+
+    def extract(path, sid):
+        if sid == "s2":
+            probe = sqlite3.connect(db, timeout=0, isolation_level=None)
+            try:
+                probe.execute("PRAGMA busy_timeout = 0")
+                probe.execute("BEGIN IMMEDIATE")
+                probe.execute("COMMIT")
+                probes.append("ok")
+            except sqlite3.OperationalError as e:
+                probes.append(str(e))
+            finally:
+                probe.close()
+        return _one_event(path, sid)
+
+    out, err = _run_cost_pass(db, {"claude": _LoopAdapter(
+        [Path("/t/s1.jsonl"), Path("/t/s2.jsonl")])}, {"claude": extract})
+    assert probes == ["ok"], probes
+    assert "Sessions recorded: 2" in out, out + err
+    c = sqlite3.connect(db)
+    assert dict(c.execute("SELECT session_id, cost_usd FROM sessions")) == {"s1": 20.0, "s2": 20.0}
+    print("  ok  compute-costs main(): no write transaction is open while a transcript is parsed")
+
+
+def test_cost_pass_rolls_back_a_file_that_fails_after_replacing_events():
+    """s2's roll-up raises after its events were replaced: s2 keeps its previous events
+    and figures, and s1 and s3 are recorded and committed."""
+    db = _committed_db("s1", "s2", "s3")
+    c = indexer.connect(db)
+    usage.replace_session_events(c, "s2", [_stored("old", "claude-opus-5-5", "s2", output_tokens=5)])
+    c.execute("UPDATE sessions SET cost_usd = 7.5, cost_basis = 'subscription', output_tokens = 5 "
+              "WHERE session_id = 's2'")
+    c.commit()
+    c.close()
+    real_rollup = usage.rollup_session
+
+    def rollup(conn, sid, *a, **k):
+        if sid == "s2":
+            raise RuntimeError("boom after replace")
+        return real_rollup(conn, sid, *a, **k)
+
+    usage.rollup_session = rollup
+    try:
+        out, err = _run_cost_pass(db, {"claude": _LoopAdapter(
+            [Path(f"/t/{s}.jsonl") for s in ("s1", "s2", "s3")])}, {"claude": _one_event})
+    finally:
+        usage.rollup_session = real_rollup
+    assert "boom after replace" in err and "Sessions recorded: 2" in out, out + err
+    c = sqlite3.connect(db)
+    owners = sorted(tuple(r) for r in c.execute("SELECT session_id, event_id FROM usage_events"))
+    assert owners == [("s1", "s1-e1"), ("s2", "old"), ("s3", "s3-e1")], owners
+    got = {r[0]: r[1:] for r in c.execute(
+        "SELECT session_id, cost_usd, output_tokens FROM sessions")}
+    assert got == {"s1": (20.0, M), "s2": (7.5, 5), "s3": (20.0, M)}, got
+    print("  ok  compute-costs main(): a file failing after its events were replaced is "
+          "rolled back; the others are committed")
+
+
+def _vault_rows(vault: Path, sids: list[str]) -> str:
+    """Committed legacy rows for `sids`, each with a vault copy holding one 5-token message."""
+    for k, sid in enumerate(sids):
+        _write_jsonl(vault / "raw" / "2026" / "11" / f"{sid}.jsonl",
+                     [_asst(f"msg_{sid}", {"output_tokens": 5})])
+    db = _committed_db(*sids)
+    c = sqlite3.connect(db)
+    c.execute("UPDATE sessions SET cost_usd = 9.0, cost_basis = 'legacy', cost_complete = 0")
+    c.commit()
+    c.close()
+    return db
+
+
+def test_vault_pass_commits_each_row_and_rolls_back_a_failed_one():
+    vault = Path(tempfile.mkdtemp())
+    db = _vault_rows(vault, ["va", "vb", "vc"])
+    c = indexer.connect(db)
+    usage.replace_session_events(c, "vb", [_stored("old", "claude-opus-5-5", "vb", output_tokens=5)])
+    c.commit()
+    real_rollup = usage.rollup_session
+
+    def rollup(conn, sid, *a, **k):
+        if sid == "vb":
+            raise RuntimeError("boom after replace")
+        return real_rollup(conn, sid, *a, **k)
+
+    usage.rollup_session = rollup
+    err = io.StringIO()
+    try:
+        with redirect_stderr(err):
+            n = _with_archive(vault, lambda: cc.recost_legacy_from_vault(
+                c, {"claude": _VaultAdapter(None)}))
+    finally:
+        usage.rollup_session = real_rollup
+    assert n == 2 and "boom after replace" in err.getvalue(), (n, err.getvalue())
+    # A separate connection sees only what was committed; the pass itself committed it.
+    fresh = sqlite3.connect(db)
+    owners = sorted(tuple(r) for r in fresh.execute("SELECT session_id, event_id FROM usage_events"))
+    assert owners == [("va", "msg_va"), ("vb", "old"), ("vc", "msg_vc")], owners
+    got = dict(fresh.execute("SELECT session_id, cost_basis FROM sessions"))
+    assert got == {"va": "subscription", "vb": "legacy", "vc": "subscription"}, got
+    assert not c.in_transaction
+    print("  ok  --legacy-from-vault: each row is committed; a failed row is rolled back")
+
+
+def test_vault_pass_walks_the_vault_once():
+    vault = Path(tempfile.mkdtemp())
+    db = _vault_rows(vault, ["wa", "wb", "wc"])
+    c = indexer.connect(db)
+    calls = []
+    real_index, real_find = reasoning.archived_raw_index, reasoning.find_archived_raw
+
+    def index():
+        calls.append(1)
+        return real_index()
+
+    def find(sid):
+        raise AssertionError("find_archived_raw walks the whole vault per row")
+
+    reasoning.archived_raw_index, reasoning.find_archived_raw = index, find
+    try:
+        with redirect_stderr(io.StringIO()):
+            n = _with_archive(vault, lambda: cc.recost_legacy_from_vault(
+                c, {"claude": _VaultAdapter(None)}))
+    finally:
+        reasoning.archived_raw_index, reasoning.find_archived_raw = real_index, real_find
+    assert (n, len(calls)) == (3, 1), (n, calls)
+    print("  ok  --legacy-from-vault: the vault is indexed once, not walked per row")
+
+
+def test_model_used_is_the_main_threads_model():
+    conn = _db_with_session()
+    usage.replace_session_events(conn, "s1", [
+        _stored("e1", "claude-opus-5-5", output_tokens=100),
+        _stored("e2", "claude-sonnet-5-5", output_tokens=5_000, is_subagent=True),
+        _stored("e3", "claude-sonnet-5-5", output_tokens=5_000, is_subagent=True)])
+    r = usage.rollup_session(conn, "s1", _SUBSCRIPTION)
+    assert r["model_used"] == "claude-opus-5-5", r
+    assert json.loads(r["models_used"]) == ["claude-opus-5-5", "claude-sonnet-5-5"], r
+    assert _session_row(conn, "s1", "model_used") == ("claude-opus-5-5",)
+    print("  ok  roll-up: model_used is the main thread's model, not a busier subagent's")
+
+
+def test_model_used_falls_back_to_subagents_without_a_main_thread():
+    conn = _db_with_session()
+    usage.replace_session_events(conn, "s1", [
+        _stored("e1", "claude-sonnet-5-5", output_tokens=10, is_subagent=True),
+        _stored("e2", "claude-haiku-5-5", output_tokens=50, is_subagent=True)])
+    r = usage.rollup_session(conn, "s1", _SUBSCRIPTION)
+    assert r["model_used"] == "claude-haiku-5-5", r
+    assert json.loads(r["models_used"]) == ["claude-haiku-5-5", "claude-sonnet-5-5"], r
+    print("  ok  roll-up: with only subagent events, model_used is the heaviest subagent model")
+
+
+def test_model_used_is_stable_across_upsert_and_rollup():
+    """The hook's upsert writes the transcript header's model; the cost pass's roll-up
+    must name the same one, so the column does not flip between them."""
+    from sources.base import SessionHeader
+    conn = _temp_db()
+    header = SessionHeader(session_id="s1", cli_source="claude", project_path="/p", cwd="/x",
+                           folder_name="x", start_time="2026-11-29T09:00:00Z",
+                           last_activity="2026-11-29T10:00:00Z", first_message="hi",
+                           turn_count=1, model_used="claude-opus-5-5")
+    usage.replace_session_events(conn, "s1", [
+        _stored("e1", "claude-opus-5-5", output_tokens=100),
+        _stored("e2", "claude-sonnet-5-5", output_tokens=10_000, is_subagent=True)])
+    seen = []
+    for step in (lambda: indexer.upsert(header, conn),
+                 lambda: usage.rollup_session(conn, "s1", _SUBSCRIPTION),
+                 lambda: indexer.upsert(header, conn),
+                 lambda: usage.rollup_session(conn, "s1", _SUBSCRIPTION)):
+        step()
+        seen.append(_session_row(conn, "s1", "model_used")[0])
+    assert seen == ["claude-opus-5-5"] * 4, seen
+    print("  ok  model_used: upsert and roll-up agree, so the column never flip-flops")
+
+
+def test_record_session_without_a_registry_row_stores_nothing():
+    conn = _db_with_session("s1")
+    r = _with_extractors({"claude": _one_event},
+                         lambda: usage.record_session(Path("x"), _FakeAdapter("claude", "ghost"), conn))
+    assert r is None, r
+    assert conn.execute("SELECT COUNT(*) FROM usage_events").fetchone()[0] == 0
+    print("  ok  record_session: a transcript with no `sessions` row stores no events")
 
 
 if __name__ == "__main__":

@@ -57,10 +57,10 @@ def process(path: Path, adapter, conn) -> dict | None:
     """Cost one transcript: usage.record_session()'s values for its session, or None.
 
     None (or {}) means nothing was recorded: no pricing table to price with, no
-    extractor for this source, a header that does not parse, or no usage in the file.
-    Billing is each source's default (usage.default_billing) until per-source billing
-    config exists. Does not commit; main() batches commits. Tests call it with a temp
-    connection.
+    extractor for this source, a header that does not parse, no registry row for the
+    session, or no usage in the file. Billing is each source's default
+    (usage.default_billing) until per-source billing config exists. Does not commit;
+    main() commits after each file. Tests call it with a temp connection.
     """
     if not costs.load_pricing().get("models"):
         return None
@@ -119,22 +119,25 @@ def recost_legacy_from_vault(conn, registry: dict) -> int:
 
     A row keeps the 'legacy' label after the nightly pass only when no live transcript
     produced events for it — usually because its CLI's cleanup deleted the file. The
-    vault (reasoning.find_archived_raw) may still hold a copy; it is costed exactly as a
+    vault (reasoning.archived_raw_index) may still hold a copy; it is costed exactly as a
     live transcript would be. Subagent transcripts are never copied to the vault, so a
     Claude session whose copy shows a Task or Agent call is left marked incomplete.
     A row with a live transcript (the default pass's job), no vault copy, or a copy that
-    yields no events keeps its legacy figure.
+    yields no events keeps its legacy figure. The vault is walked once for the whole
+    pass, not once per row.
 
     Each row is guarded on its own: a copy that cannot be read is one `  ! <sid>: <error>`
-    stderr line and the pass moves on. Commits every 20 rows, as the default pass does,
-    so a failure late in the run never loses the re-costs before it; the caller commits
-    the tail.
+    stderr line, the row's uncommitted writes are rolled back (it keeps its previous
+    events and figures), and the pass moves on. Each row is committed as soon as it is
+    written, as in the default pass, so the write lock is never held while the next copy
+    is read and a failure late in the run never loses the re-costs before it.
     """
     rows = conn.execute(
         "SELECT session_id, cli_source FROM sessions WHERE cost_basis = 'legacy'").fetchall()
     live: dict[str, set] = {}
+    vault: dict | None = None
     done = 0
-    for i, (sid, source) in enumerate(rows, 1):
+    for sid, source in rows:
         adapter = registry.get(source)
         if adapter is None or source not in EXTRACTORS:
             continue
@@ -143,21 +146,25 @@ def recost_legacy_from_vault(conn, registry: dict) -> int:
                 live[source] = {adapter.session_id_for_path(p) for p in adapter.discover()}
             if sid in live[source]:
                 continue
-            copy = reasoning.find_archived_raw(sid)
+            if vault is None:
+                vault = reasoning.archived_raw_index()
+            copy = vault.get(sid)
             if copy is None:
                 continue
+            # Read before the row is written, so no file is read inside its transaction.
+            spawned = source == "claude" and _spawned_subagents(copy)
             r = usage.record_session(copy, _AsSession(adapter, sid), conn)
-            if not r:
-                continue
-            if source == "claude" and _spawned_subagents(copy):
+            if r and spawned:
                 conn.execute("UPDATE sessions SET cost_complete = 0 WHERE session_id = ?",
                              (sid,))
-            done += 1
+            conn.commit()
+            if r:
+                done += 1
         except Exception as e:  # noqa: BLE001 — one bad copy must not end the pass
+            # A failure after the row's events were replaced must not leave them
+            # half-written for a later commit: undo this row, keep the others.
+            conn.rollback()
             print(f"  ! {sid}: {e}", file=sys.stderr)
-        finally:
-            if i % 20 == 0:
-                conn.commit()
     return done
 
 
@@ -177,10 +184,17 @@ def main() -> None:
     """Walk every available source's transcripts, cost each one, print a line per hit,
     then the totals and every unpriced model.
 
-    Always exits 0: an individual transcript that fails is reported on stderr and the
-    sweep continues, because a nightly run must not be marked failed by one bad file. A
-    pricing.json that is missing, unreadable or not valid JSON is one stderr line and no
-    pass at all — never a traceback, and never a re-cost against an empty table.
+    Always exits 0: an individual transcript that fails is reported on stderr, its
+    uncommitted writes are rolled back, and the sweep continues, because a nightly run
+    must not be marked failed by one bad file. A pricing.json that is missing, unreadable,
+    not valid JSON or not shaped as a pricing table is one stderr line and no pass at all
+    — never a traceback, and never a re-cost against an empty table.
+
+    Each file is committed as soon as it is recorded. The write transaction opens at its
+    first write (usage.record_session extracts and prices before writing anything), so
+    the registry's write lock is held only for one session's delete and re-insert, never
+    while the next transcript is read — hooks wait at most 5 seconds for it
+    (indexer.connect's busy_timeout).
     """
     ap = argparse.ArgumentParser()
     ap.add_argument("--source", help="limit to one source (claude|codex|copilot|opencode)")
@@ -188,10 +202,18 @@ def main() -> None:
                     help="re-cost 'legacy' rows whose transcript is gone from the raw vault")
     args = ap.parse_args()
     try:
-        usable = bool(costs.load_pricing().get("models"))
-        problem = "no models"
+        models = costs.load_pricing().get("models")
+        if not isinstance(models, list):
+            raise TypeError(f"'models' is {type(models).__name__}, not a list")
+        # Price one event of an unlisted model: it walks every entry, the way the first
+        # real event would, so a malformed entry fails here rather than once per file.
+        costs.price_event(usage.UsageEvent(event_id="", session_id="", cli_source="",
+                                           ts="1970-01-01", model="pricing-shape-probe"))
+        usable, problem = bool(models), "no models"
     except ValueError as e:          # invalid JSON (json.JSONDecodeError is a ValueError)
         usable, problem = False, f"invalid JSON: {e}"
+    except (AttributeError, TypeError) as e:     # valid JSON, not shaped as a table
+        usable, problem = False, f"not a pricing table: {e}"
     if not usable:
         print(f"  ! pricing table {sbconfig.PRICING_PATH} unusable ({problem}); cost pass "
               "skipped, stored costs kept", file=sys.stderr)
@@ -220,9 +242,12 @@ def main() -> None:
             continue
         files = list(adapter.discover())
         print(f"[{name}] {len(files)} files")
-        for i, path in enumerate(files, 1):
+        for path in files:
             try:
                 r = process(path, adapter, conn)
+                # Commit before the next file is read, so its parsing never runs inside
+                # this one's write transaction (a no-op when nothing was written).
+                conn.commit()
                 if r:
                     recorded += 1
                     incomplete += not r["cost_complete"]
@@ -231,13 +256,10 @@ def main() -> None:
                           f"cr={r['cache_read_tokens']} cw={r['cache_write_tokens']}  {sid[:8]}")
             except Exception as e:  # noqa: BLE001
                 # Report and carry on: one malformed transcript must not abort a sweep
-                # over thousands.
+                # over thousands. A failure after its events were replaced is undone,
+                # so the session keeps its previous events and figures.
+                conn.rollback()
                 print(f"  ! {path.name}: {e}", file=sys.stderr)
-            # Commit every 20 files: often enough that a kill loses almost nothing,
-            # rarely enough that the write lock is not held constantly against the hook.
-            if i % 20 == 0:
-                conn.commit()
-        conn.commit()
     unpriced = _unpriced_models(conn, [n for n in registry if n in EXTRACTORS])
     conn.close()
     print(f"Sessions recorded: {recorded}, incomplete: {incomplete}.")
