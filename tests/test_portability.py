@@ -89,7 +89,7 @@ def _seed(home: Path, cli: str) -> str:
 class Laptop:
     """An isolated HOME with one CLI's sessions and (optionally) its stub binary."""
 
-    def __init__(self, cli: str, with_binary: bool = True):
+    def __init__(self, cli: str, with_binary: bool = True, seed=None):
         self.cli, self.with_binary = cli, with_binary
         self.tmp = Path(tempfile.mkdtemp(prefix=f"sb-laptop-{cli}-"))
         self.home = self.tmp / "home"
@@ -101,7 +101,7 @@ class Laptop:
             stub = self.bins / cli
             stub.write_text("#!/usr/bin/env bash\n" + _STUBS[cli] + "\n")
             stub.chmod(0o755)
-        self.sid = _seed(self.home, cli)
+        self.sid = (seed or _seed)(self.home, cli)
         (self.tmp / "config.toml").write_text("# fresh laptop: no overrides\n")
         env = {k: v for k, v in os.environ.items()
                if k not in ("XDG_DATA_HOME", "OPENCODE_DB", "CLAUDE_CONFIG_DIR", "CODEX_HOME")}
@@ -222,6 +222,106 @@ def test_claude_transcripts_without_binary():
     _check_enrichment(lap, None)
     _check_resume(lap, None)
     print("  ok  claude transcripts with no binary: still indexed + archived; cr explains")
+
+
+# --- the office laptop: OpenCode through Portkey, an old config, a v2 registry ---------
+# Three Portkey-routed models, each with the cost OpenCode recorded for it: one OpenAI
+# and one Anthropic model pricing.json lists (a list price exists, but the recorded cost
+# is what was billed) and a GLM model it never will (no list price at all).
+# OpenCode ids are "ses_" + 26 alphanumerics; the adapter skips any other mirror name.
+_OFFICE = {"ses_" + tag.ljust(26, "0"): cost for tag, cost in (
+    ("officeGpt", ("portkey/gpt-5.4", 0.0412)),
+    ("officeClaude", ("portkey/claude-sonnet-4-6", 0.0733)),
+    ("officeGlm", ("portkey/glm-5.1", 0.0185)))}
+
+# config.toml as written before the true-cost plan: no [billing.<source>] tables and no
+# cost_provider key anywhere.
+_PRE_PLAN_CONFIG = """
+[billing]
+mode = "subscription"
+plan = "ChatGPT Business"
+monthly_usd = 30
+
+[enrichment]
+provider = "auto"
+"""
+
+
+def _seed_office(home: Path, cli: str) -> str:
+    """Stub OpenCode mirror files for the three sessions, and a v2 registry holding the
+    cost the pre-plan cost pass stored for each (OpenCode's own recorded sum)."""
+    import test_usage as U
+    mirror = home / ".session-browser" / "opencode-mirror"
+    for i, (sid, (model, cost)) in enumerate(sorted(_OFFICE.items())):
+        U._mirror(mirror / f"{sid}.jsonl", sid, {model: {
+            "input": 1200 + i, "output": 300, "reasoning": 20, "cache_read": 9000,
+            "cache_write": 400, "cost": cost}}, last_ms=1_785_542_460_000 + i * 60_000)
+    conn = sqlite3.connect(str(home / ".session-browser" / "registry.db"))
+    conn.executescript(U._V2_SESSIONS_DDL)
+    conn.executemany("INSERT INTO sessions (session_id, cli_source, cost_usd) "
+                     "VALUES (?, 'opencode', ?)", [(sid, c) for sid, (_, c) in _OFFICE.items()])
+    conn.execute("PRAGMA user_version = 2")
+    conn.commit()
+    conn.close()
+    return sorted(_OFFICE)[0]
+
+
+_SHOWN = r"""
+import importlib.util, json, sys
+sys.path.insert(0, sys.argv[1])
+spec = importlib.util.spec_from_file_location("sb_app", sys.argv[1] + "/session-ui/app.py")
+app = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(app)
+c = app.app.test_client()
+sys.path.insert(0, sys.argv[1] + "/mcp/session-memory")
+spec = importlib.util.spec_from_file_location("sb_mcp", sys.argv[1] + "/mcp/session-memory/server.py")
+mcp = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mcp)
+rows = c.get("/api/sessions").get_json()
+print(json.dumps({"rows": {s["session_id"]: s["cost"]["usd"] for s in rows},
+                  "mcp": {s["session_id"]: mcp.get_session_summary(s["session_id"])["cost_usd"]
+                          for s in rows},
+                  "total": c.get("/api/stats/timeseries").get_json()["totals"]["cost"]}))
+"""
+
+
+def test_office_laptop_opencode_portkey_v2_registry():
+    """git pull + the normal nightly run on the office laptop, with no manual step and no
+    config edit: the registry migrates itself, the cost pass runs on the new tables, and
+    every session still shows the cost OpenCode recorded — the GLM one included."""
+    lap = Laptop("opencode", seed=_seed_office)
+    (lap.tmp / "config.toml").write_text(_PRE_PLAN_CONFIG)
+    r = lap.script("refresh-all.py")
+    out = _out(r)
+    assert r.returncode == 0, f"refresh-all exit {r.returncode}:\n{out[-1500:]}"
+    assert "✗" not in out and "Traceback" not in out, out[-1500:]
+    db = sqlite3.connect(lap.env["SB_DB"])
+    try:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 3
+        rows = {sid: (basis, billed, computed) for sid, basis, billed, computed in db.execute(
+            "SELECT session_id, cost_basis, cost_billed_usd, cost_computed_at FROM sessions")}
+        events = db.execute("SELECT COUNT(*), SUM(is_aggregate) FROM usage_events").fetchone()
+    finally:
+        db.close()
+    assert set(rows) == set(_OFFICE), rows
+    for sid, (_, cost) in _OFFICE.items():
+        basis, billed, computed = rows[sid]
+        assert basis == "source" and billed == cost and computed, (sid, rows[sid])
+    assert events == (3, 3), events                  # the cost pass wrote the new tables
+    p = lap.run(sys.executable, "-c", _SHOWN, str(_REPO))
+    assert p.returncode == 0, _out(p)[-1500:]
+    shown = json.loads(p.stdout.strip().splitlines()[-1])
+    assert shown["rows"] == {sid: c for sid, (_, c) in _OFFICE.items()}, shown
+    assert shown["mcp"] == shown["rows"], shown
+    assert abs(shown["total"] - sum(c for _, c in _OFFICE.values())) < 1e-9, shown
+    stats = lap.script("stats-report.py")            # `sb stats`: the all-time line
+    all_line = next(ln for ln in stats.stdout.splitlines() if ln.strip().startswith("all"))
+    assert stats.returncode == 0 and all_line.rstrip().endswith("0.13"), _out(stats)[-800:]
+    rep = lap.script("report-data.py", "--window", "all")    # the work-journal report
+    assert rep.returncode == 0, _out(rep)[-800:]
+    assert json.loads(rep.stdout)["stats"]["cost_usd"] == 0.13, rep.stdout[-800:]
+    print("  ok  office laptop: v2 registry + pre-plan config + Portkey OpenCode -> recorded "
+          "costs in UI, MCP, stats and report")
 
 
 if __name__ == "__main__":
