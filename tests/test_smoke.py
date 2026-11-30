@@ -3843,16 +3843,18 @@ def test_archive_paths_never_leave_the_vault():
 def test_compute_costs_never_overwrites_a_price_with_zero_for_unpriced_models():
     """cost_usd was written unconditionally, so a Copilot session on a model
     with no pricing entry — or a run with an unreadable pricing.json — zeroed
-    a previously correct cost. Now an unpriced model is NULL plus cost_complete 0
-    (never $0), and with no usable pricing table at all the pass writes nothing,
-    so every stored cost is kept."""
+    a previously correct cost. A re-cost that prices nothing keeps a legacy row's
+    stored figure, label and incomplete flag (its tokens and events are still
+    refreshed), and with no usable pricing table at all the pass writes nothing."""
     import usage_extractors as ux
     import sbconfig
     cc = _load_script("compute-costs")
     conn = _temp_db()
     try:
         indexer.upsert(_header(sid="cp1", cli_source="copilot"), conn=conn)
-        conn.execute("UPDATE sessions SET cost_usd=1.5, cost_basis='legacy' WHERE session_id='cp1'")
+        # As migrate-db labels a pre-v3 figure: kept, 'legacy', incomplete.
+        conn.execute("UPDATE sessions SET cost_usd=1.5, cost_basis='legacy', cost_complete=0 "
+                     "WHERE session_id='cp1'")
         conn.commit()
 
         class Ad:
@@ -3881,12 +3883,14 @@ def test_compute_costs_never_overwrites_a_price_with_zero_for_unpriced_models():
             sbconfig.PRICING_PATH = old_path
             costs._cache.clear()
             costs._cache.update(old_cache)
-        assert r and r["cost_usd"] is None and r["cost_complete"] == 0, r
-        row = conn.execute("SELECT cost_usd, cost_complete FROM sessions WHERE session_id='cp1'").fetchone()
-        assert tuple(row) == (None, 0), tuple(row)
+        assert r and (r["cost_usd"], r["cost_basis"], r["cost_complete"]) == (1.5, "legacy", 0), r
+        row = conn.execute("SELECT cost_usd, cost_basis, cost_complete, input_tokens FROM sessions "
+                           "WHERE session_id='cp1'").fetchone()
+        assert tuple(row) == (1.5, "legacy", 0, 1000), tuple(row)
+        assert conn.execute("SELECT COUNT(*) FROM usage_events").fetchone()[0] == 1
     finally:
         conn.close()
-    print("  ok  compute-costs: unpriced is NULL + incomplete, never $0; no pricing table writes nothing")
+    print("  ok  compute-costs: an unpriced re-cost keeps the stored legacy cost; no pricing table writes nothing")
 
 
 def test_restore_session_batch_survives_one_failure_and_exits_nonzero():

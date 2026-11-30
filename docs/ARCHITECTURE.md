@@ -145,8 +145,10 @@ event takes the first tier. Each session row then carries `cost_usd` (list
 price), `cost_billed_usd` and `cost_basis` (`subscription`, `source` — the
 CLI's own recorded cost, as OpenCode's — `list-price`, `free`, or `legacy` for a
 pre-v3 figure not yet re-costed), and `cost_complete` = 0 when anything could not
-be priced; an unknown model is NULL, never $0. Screens show
-`indexer.DISPLAY_COST`: the recorded cost for a `source` row, else `cost_usd`.
+be priced; an unknown model is NULL, never $0 — except that a `legacy` row whose
+re-cost prices nothing keeps its old figure rather than lose it. Screens show
+`indexer.DISPLAY_COST`: the recorded cost for a `source` row (its list price if
+nothing was recorded), else `cost_usd`.
 
 **Works on any laptop.** `is_available()` means transcripts on disk, never
 the binary (`has_binary()` is a separate, optional hint for resume/bridge);

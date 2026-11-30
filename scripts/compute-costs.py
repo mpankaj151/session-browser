@@ -123,29 +123,41 @@ def recost_legacy_from_vault(conn, registry: dict) -> int:
     live transcript would be. Subagent transcripts are never copied to the vault, so a
     Claude session whose copy shows a Task or Agent call is left marked incomplete.
     A row with a live transcript (the default pass's job), no vault copy, or a copy that
-    yields no events keeps its legacy figure. Does not commit.
+    yields no events keeps its legacy figure.
+
+    Each row is guarded on its own: a copy that cannot be read is one `  ! <sid>: <error>`
+    stderr line and the pass moves on. Commits every 20 rows, as the default pass does,
+    so a failure late in the run never loses the re-costs before it; the caller commits
+    the tail.
     """
     rows = conn.execute(
         "SELECT session_id, cli_source FROM sessions WHERE cost_basis = 'legacy'").fetchall()
     live: dict[str, set] = {}
     done = 0
-    for sid, source in rows:
+    for i, (sid, source) in enumerate(rows, 1):
         adapter = registry.get(source)
         if adapter is None or source not in EXTRACTORS:
             continue
-        if source not in live:
-            live[source] = {adapter.session_id_for_path(p) for p in adapter.discover()}
-        if sid in live[source]:
-            continue
-        copy = reasoning.find_archived_raw(sid)
-        if copy is None:
-            continue
-        r = usage.record_session(copy, _AsSession(adapter, sid), conn)
-        if not r:
-            continue
-        if source == "claude" and _spawned_subagents(copy):
-            conn.execute("UPDATE sessions SET cost_complete = 0 WHERE session_id = ?", (sid,))
-        done += 1
+        try:
+            if source not in live:
+                live[source] = {adapter.session_id_for_path(p) for p in adapter.discover()}
+            if sid in live[source]:
+                continue
+            copy = reasoning.find_archived_raw(sid)
+            if copy is None:
+                continue
+            r = usage.record_session(copy, _AsSession(adapter, sid), conn)
+            if not r:
+                continue
+            if source == "claude" and _spawned_subagents(copy):
+                conn.execute("UPDATE sessions SET cost_complete = 0 WHERE session_id = ?",
+                             (sid,))
+            done += 1
+        except Exception as e:  # noqa: BLE001 — one bad copy must not end the pass
+            print(f"  ! {sid}: {e}", file=sys.stderr)
+        finally:
+            if i % 20 == 0:
+                conn.commit()
     return done
 
 
@@ -166,15 +178,22 @@ def main() -> None:
     then the totals and every unpriced model.
 
     Always exits 0: an individual transcript that fails is reported on stderr and the
-    sweep continues, because a nightly run must not be marked failed by one bad file.
+    sweep continues, because a nightly run must not be marked failed by one bad file. A
+    pricing.json that is missing, unreadable or not valid JSON is one stderr line and no
+    pass at all — never a traceback, and never a re-cost against an empty table.
     """
     ap = argparse.ArgumentParser()
     ap.add_argument("--source", help="limit to one source (claude|codex|copilot|opencode)")
     ap.add_argument("--legacy-from-vault", action="store_true",
                     help="re-cost 'legacy' rows whose transcript is gone from the raw vault")
     args = ap.parse_args()
-    if not costs.load_pricing().get("models"):
-        print(f"  ! no usable pricing table at {sbconfig.PRICING_PATH}; cost pass "
+    try:
+        usable = bool(costs.load_pricing().get("models"))
+        problem = "no models"
+    except ValueError as e:          # invalid JSON (json.JSONDecodeError is a ValueError)
+        usable, problem = False, f"invalid JSON: {e}"
+    if not usable:
+        print(f"  ! pricing table {sbconfig.PRICING_PATH} unusable ({problem}); cost pass "
               "skipped, stored costs kept", file=sys.stderr)
         return
     conn = indexer.connect()

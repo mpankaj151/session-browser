@@ -871,22 +871,28 @@ def test_legacy_row_with_vault_copy_is_recomputed():
     task = _asst("msg_T", {"output_tokens": 5})
     task["message"]["content"] = [{"type": "tool_use", "id": "t1", "name": "Task", "input": {}}]
     _write_jsonl(vault / "raw" / "2026" / "11" / "withtask@v2.jsonl", [task])
+    agent = _asst("msg_G", {"output_tokens": 5})
+    agent["message"]["content"] = [{"type": "text", "text": "delegating"},
+                                   {"type": "tool_use", "id": "t2", "name": "Agent", "input": {}}]
+    _write_jsonl(vault / "raw" / "2026" / "11" / "withagent.jsonl", [agent])
     _write_jsonl(vault / "raw" / "2026" / "11" / "plain.jsonl", [_asst("msg_P", {"output_tokens": 5})])
     conn = _db_with_session("withtask")
     conn.execute("INSERT INTO sessions (session_id, cli_source) VALUES ('plain', 'claude')")
+    conn.execute("INSERT INTO sessions (session_id, cli_source) VALUES ('withagent', 'claude')")
     conn.execute("INSERT INTO sessions (session_id, cli_source) VALUES ('live', 'claude')")
     conn.execute("UPDATE sessions SET cost_usd = 99.5, cost_basis = 'legacy', cost_complete = 0")
     live = [Path("/proj/live.jsonl")]
     n = _with_archive(vault, lambda: cc.recost_legacy_from_vault(
         conn, {"claude": _VaultAdapter(None, live)}))
-    assert n == 2, n
+    assert n == 3, n
     got = {r[0]: tuple(r[1:]) for r in conn.execute(
         "SELECT session_id, cost_usd, cost_basis, cost_complete FROM sessions")}
     assert got == {"withtask": (0.0001, "subscription", 0), "plain": (0.0001, "subscription", 1),
+                   "withagent": (0.0001, "subscription", 0),
                    "live": (99.5, "legacy", 0)}, got
     owners = {r[0] for r in conn.execute("SELECT session_id FROM usage_events")}
-    assert owners == {"withtask", "plain"}, owners
-    print("  ok  --legacy-from-vault: a vault copy re-costs its row; Task/Agent -> incomplete")
+    assert owners == {"withtask", "plain", "withagent"}, owners
+    print("  ok  --legacy-from-vault: a vault copy re-costs its row; Task or Agent -> incomplete")
 
 
 def _mirror(path: Path, sid: str, models: dict, last_ms: int = 1_785_542_460_000) -> Path:
@@ -958,9 +964,14 @@ def test_display_cost_prefers_the_source_figure():
     conn.execute("UPDATE sessions SET cost_usd = 9.0, cost_billed_usd = 0.5, cost_basis = 'source' "
                  "WHERE session_id = 'b'")
     conn.execute("UPDATE sessions SET cost_usd = 3.0 WHERE session_id = 'c'")    # no basis yet
+    # A source row with no recorded cost on any model, but a list-priced model: the list
+    # figure is shown rather than a blank.
+    conn.execute("INSERT INTO sessions (session_id, cli_source, cost_usd, cost_billed_usd, "
+                 "cost_basis) VALUES ('d', 'opencode', 4.0, NULL, 'source')")
     got = dict(conn.execute(f"SELECT session_id, {indexer.DISPLAY_COST} FROM sessions").fetchall())
-    assert got == {"a": 2.0, "b": 0.5, "c": 3.0}, got
-    print("  ok  DISPLAY_COST: the source's billed figure for 'source' rows, else cost_usd")
+    assert got == {"a": 2.0, "b": 0.5, "c": 3.0, "d": 4.0}, got
+    print("  ok  DISPLAY_COST: the source's billed figure for 'source' rows (else its list "
+          "price), else cost_usd")
 
 
 def test_aggregate_openai_session_is_priced_at_first_tier_and_incomplete():
@@ -1094,6 +1105,153 @@ def test_main_reports_unpriced_models_once_each():
     lines = [ln for ln in (p.stdout + p.stderr).splitlines() if "claude-fable-9" in ln]
     assert len(lines) == 1 and "4 event" in lines[0], lines
     print("  ok  compute-costs main(): one line per unpriced model with its event count")
+
+
+# --- Task 5 fix round 1 ---
+def test_legacy_figure_kept_when_nothing_is_priced():
+    """A re-cost whose every event is on a model pricing.json lacks has no new figure to
+    offer: a 'legacy' row keeps its stored cost and label (the office-laptop rule — no row
+    loses a value it had) while its tokens and events are still refreshed. A row with any
+    other basis is written as before (NULL, incomplete)."""
+    conn = _db_with_session()
+    conn.execute("UPDATE sessions SET cost_usd = 7.25, cost_basis = 'legacy', cost_complete = 0, "
+                 "price_version = 'old', cost_billed_usd = NULL")
+    usage.replace_session_events(conn, "s1", [_stored("e1", "gpt-9-max", output_tokens=40)])
+    r = usage.rollup_session(conn, "s1", _SUBSCRIPTION)
+    kept = (7.25, "legacy", 0, "old", None)
+    assert (r["cost_usd"], r["cost_basis"], r["cost_complete"], r["price_version"],
+            r["cost_billed_usd"]) == kept, r
+    assert _session_row(conn, "s1", "cost_usd", "cost_basis", "cost_complete", "price_version",
+                        "cost_billed_usd") == kept
+    row = _session_row(conn, "s1", "output_tokens", "model_used", "cost_computed_at")
+    assert row[:2] == (40, "gpt-9-max") and row[2], row
+    assert r["output_tokens"] == 40 and r["model_used"] == "gpt-9-max", r
+    # Not legacy: the unpriced figure is written as it always was.
+    conn = _db_with_session("s2")
+    conn.execute("UPDATE sessions SET cost_usd = 3.0, cost_basis = 'subscription'")
+    usage.replace_session_events(conn, "s2", [_stored("e2", "gpt-9-max", "s2", output_tokens=1)])
+    r = usage.rollup_session(conn, "s2", _SUBSCRIPTION)
+    assert (r["cost_usd"], r["cost_basis"], r["cost_complete"]) == (None, "subscription", 0), r
+    print("  ok  roll-up: nothing priced keeps a legacy row's figure; other rows unchanged")
+
+
+def test_legacy_row_with_a_priced_event_takes_the_new_figure():
+    conn = _db_with_session()
+    conn.execute("UPDATE sessions SET cost_usd = 7.25, cost_basis = 'legacy', cost_complete = 0")
+    usage.replace_session_events(conn, "s1", [
+        _stored("e1", "gpt-9-max", output_tokens=40),
+        _stored("e2", "claude-opus-5-5", output_tokens=M)])
+    r = usage.rollup_session(conn, "s1", _SUBSCRIPTION)
+    assert (r["cost_usd"], r["cost_basis"], r["cost_complete"]) == (20.0, "subscription", 0), r
+    assert _session_row(conn, "s1", "cost_usd", "cost_basis") == (20.0, "subscription")
+    print("  ok  roll-up: a legacy row with any priced event takes the new figure and basis")
+
+
+def test_vault_pass_survives_a_bad_copy():
+    """One vault copy the reader cannot read (a non-numeric Codex count) is reported on
+    one stderr line; the rows before and after it are still re-costed and committed, and
+    the pass exits 0 with no traceback."""
+    home = Path(tempfile.mkdtemp())
+    vault = home / "vault" / "raw" / "2026" / "11"
+    good = ["0a1b2c3d-1111-4222-8333-44445555666%d" % k for k in range(2)]
+    bad = "019e18fa-0d21-7461-922c-5ccaad36df05"
+    for k, sid in enumerate(good):
+        _write_jsonl(vault / f"{sid}.jsonl", [
+            {"type": "user", "cwd": "/x", "timestamp": "2026-11-29T10:00:00Z",
+             "promptSource": "typed", "message": {"role": "user", "content": "hello"}},
+            _asst(f"msg_{k}", {"output_tokens": 5})])
+    _write_jsonl(vault / f"{bad}.jsonl", [
+        {"timestamp": "2026-11-29T10:00:00Z", "type": "session_meta",
+         "payload": {"id": bad, "timestamp": "2026-11-29T10:00:00Z", "cwd": "/x"}},
+        {"timestamp": "2026-11-29T10:00:01Z", "type": "turn_context",
+         "payload": {"cwd": "/x", "model": "gpt-5.5"}},
+        {"timestamp": "2026-11-29T10:00:02Z", "type": "event_msg",
+         "payload": {"type": "user_message", "message": "hi"}},
+        {"timestamp": "2026-11-29T10:00:03Z", "type": "event_msg", "payload": {
+            "type": "token_count", "info": {"total_token_usage": {"input_tokens": "lots"}}}}])
+    env = _cost_pass_env(home, _PRE_PLAN_CONFIG + f"""
+[sources.codex]
+enabled = true
+sessions_dir = "{home}/codex-sessions"
+
+[reasoning]
+archive_dir = "{home}/vault"
+""")
+    db = home / ".session-browser" / "registry.db"
+    db.parent.mkdir(parents=True)
+    c = indexer.connect(db)
+    c.executemany("INSERT INTO sessions (session_id, cli_source, cost_usd, cost_basis, "
+                  "cost_complete) VALUES (?, ?, 9.0, 'legacy', 0)",
+                  [(good[0], "claude"), (bad, "codex"), (good[1], "claude")])
+    c.commit()
+    c.close()
+    p = subprocess.run([sys.executable, str(_REPO / "scripts" / "compute-costs.py"),
+                        "--legacy-from-vault"], env=env, capture_output=True, text=True,
+                       timeout=120)
+    assert p.returncode == 0 and "Traceback" not in p.stderr, p.stdout + p.stderr
+    errs = [ln for ln in p.stderr.splitlines() if ln.strip()]
+    assert len(errs) == 1 and errs[0].startswith(f"  ! {bad}:"), errs
+    assert "Re-costed 2 legacy sessions" in p.stdout and "1 remain legacy" in p.stdout, p.stdout
+    c = sqlite3.connect(db)
+    got = dict(c.execute("SELECT session_id, cost_basis FROM sessions").fetchall())
+    assert got == {good[0]: "subscription", bad: "legacy", good[1]: "subscription"}, got
+    print("  ok  --legacy-from-vault: a bad copy is one stderr line; the others are re-costed")
+
+
+def test_invalid_pricing_json_does_not_crash_the_cost_pass():
+    bad = Path(tempfile.mkdtemp()) / "pricing.json"
+    bad.write_text("{not json")
+    saved_argv = sys.argv
+    err = io.StringIO()
+    sys.argv = ["compute-costs.py"]
+    try:
+        with redirect_stderr(err):
+            assert _with_pricing_path(bad, cc.main) is None
+    finally:
+        sys.argv = saved_argv
+    lines = err.getvalue().splitlines()
+    assert len(lines) == 1 and "pricing.json" in lines[0] and "skipped" in lines[0], lines
+    print("  ok  compute-costs main(): invalid pricing.json is one stderr line, exit 0, nothing written")
+
+
+def _header_adapter(name, sid, last_activity, start_time):
+    from sources.base import SessionHeader
+
+    class A:
+        def parse_header(self, path):
+            return SessionHeader(session_id=sid, cli_source=name, project_path="/p", cwd="/x",
+                                 folder_name="x", start_time=start_time,
+                                 last_activity=last_activity, first_message="hi", turn_count=1)
+    a = A()
+    a.name = name
+    return a
+
+
+def test_aggregate_without_last_activity_is_dated_by_start_time():
+    def extract(path, sid):
+        return [UsageEvent(event_id=f"{sid}:claude-opus-5-5", session_id=sid, cli_source="codex",
+                           model="claude-opus-5-5", output_tokens=M, is_aggregate=True)]
+    conn = _db_with_session()
+    r = _with_extractors({"codex": extract}, lambda: usage.record_session(
+        Path("x"), _header_adapter("codex", "s1", "", "2026-11-29T09:00:00.000Z"), conn))
+    assert _one(conn, "SELECT ts, list_usd FROM usage_events") == ("2026-11-29T09:00:00.000Z", 20.0)
+    assert r["cost_usd"] == 20.0, r
+    print("  ok  record_session: an aggregate with no last_activity is dated by start_time")
+
+
+def test_skipped_unstorable_event_makes_the_session_incomplete():
+    def extract(path, sid):
+        base = dict(session_id=sid, cli_source="claude", ts="2026-11-29T10:00:00Z",
+                    model="claude-opus-5-5")
+        return [UsageEvent(event_id="ok", output_tokens=M, **base),
+                UsageEvent(event_id="huge", output_tokens=2 ** 64, **base)]
+    conn = _db_with_session()
+    with redirect_stderr(io.StringIO()):
+        r = _with_extractors({"claude": extract},
+                             lambda: usage.record_session(Path("x"), _FakeAdapter("claude"), conn))
+    assert (r["cost_usd"], r["cost_complete"]) == (20.0, 0), r
+    assert _session_row(conn, "s1", "cost_complete") == (0,)
+    print("  ok  record_session: an event too large to store leaves the session incomplete")
 
 
 if __name__ == "__main__":

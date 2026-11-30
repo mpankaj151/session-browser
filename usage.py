@@ -167,7 +167,7 @@ def _round(usd: float | None) -> float | None:
     return None if usd is None else round(usd, 6)
 
 
-def rollup_session(conn, session_id: str, billing: dict) -> dict:
+def rollup_session(conn, session_id: str, billing: dict, missing_events: int = 0) -> dict:
     """Recompute `session_id`'s figures from its stored usage events and write them onto
     its `sessions` row. Returns the values written ({} when it has no events).
 
@@ -183,7 +183,9 @@ def rollup_session(conn, session_id: str, billing: dict) -> dict:
                                       size (its figure is then only a lower bound), or —
                                       when the billed figure is the source's own record
                                       (api / source) — an event with tokens has no
-                                      recorded cost, so the billed sum is partial
+                                      recorded cost, so the billed sum is partial; or
+                                      `missing_events` of the session's events could
+                                      not be stored at all
       price_version                   the current pricing.json version
       cost_computed_at                now, UTC
       cost_billed_usd / cost_basis    by `billing` — see _billed()
@@ -193,7 +195,11 @@ def rollup_session(conn, session_id: str, billing: dict) -> dict:
     and a billed figure left over from an earlier pass would contradict the new cost.
 
     A session with no stored events is left untouched: zero tokens and a NULL cost would
-    overwrite figures an earlier pass wrote with a guess. Likewise models_used and
+    overwrite figures an earlier pass wrote with a guess. And when no event could be
+    priced (cost_usd would be NULL) on a row still labelled 'legacy', its cost_usd,
+    cost_basis, cost_complete, cost_billed_usd and price_version are kept as they are:
+    a NULL is no better a figure than the old one, and no row may lose a value it had.
+    Its tokens, models, premium_requests and cost_computed_at are still written. Likewise models_used and
     model_used are kept when no event names a model; the returned dict then holds the
     kept values, so it always matches the row. Returns {} as well when there is no
     `sessions` row to write to. Does not commit.
@@ -236,12 +242,18 @@ def rollup_session(conn, session_id: str, billing: dict) -> dict:
         "models_used": json.dumps(models) if models else None,
         "model_used": model_used,
         "cost_usd": cost_usd,
-        "cost_complete": 0 if (unpriced or aggregate_tiered or partial_source) else 1,
+        "cost_complete": 0 if (unpriced or aggregate_tiered or partial_source
+                               or missing_events) else 1,
         "price_version": pricing.get("version", ""),
         "cost_computed_at": datetime.now(timezone.utc).isoformat(
             timespec="milliseconds").replace("+00:00", "Z"),
         "cost_billed_usd": billed, "cost_basis": basis,
     }
+    # :keep_cost is 1 when nothing was priced and the row is still 'legacy'; each cost
+    # column then keeps its stored value (the five are written, or kept, together).
+    cost_cols = ("cost_usd", "cost_complete", "price_version", "cost_billed_usd", "cost_basis")
+    keep = ("CASE WHEN :cost_usd IS NULL AND cost_basis = 'legacy' "
+            "THEN {col} ELSE :{col} END")
     conn.execute(
         "UPDATE sessions SET input_tokens = :input_tokens, output_tokens = :output_tokens, "
         "cache_read_tokens = :cache_read_tokens, cache_write_tokens = :cache_write_tokens, "
@@ -249,17 +261,17 @@ def rollup_session(conn, session_id: str, billing: dict) -> dict:
         "premium_requests = :premium_requests, "
         "models_used = COALESCE(:models_used, models_used), "
         "model_used = COALESCE(:model_used, model_used), "
-        "cost_usd = :cost_usd, cost_complete = :cost_complete, "
-        "price_version = :price_version, cost_computed_at = :cost_computed_at, "
-        "cost_billed_usd = :cost_billed_usd, cost_basis = :cost_basis "
-        "WHERE session_id = :session_id",
+        "cost_computed_at = :cost_computed_at, "
+        + ", ".join(f"{c} = {keep.format(col=c)}" for c in cost_cols)
+        + " WHERE session_id = :session_id",
         {**values, "session_id": session_id})
-    row = conn.execute("SELECT models_used, model_used FROM sessions WHERE session_id = ?",
-                       (session_id,)).fetchone()
+    row = conn.execute(
+        f"SELECT models_used, model_used, {', '.join(cost_cols)} FROM sessions "
+        "WHERE session_id = ?", (session_id,)).fetchone()
     if row is None:
         return {}
-    # The effective model fields: the COALESCE above may have kept the stored ones.
-    values["models_used"], values["model_used"] = row[0], row[1]
+    # The effective values: the COALESCE and CASE above may have kept stored ones.
+    values.update(zip(("models_used", "model_used") + cost_cols, tuple(row)))
     return values
 
 
@@ -270,7 +282,8 @@ def record_session(path: Path, adapter, conn, billing: dict | None = None) -> di
     None — with nothing written — when there is no extractor for this CLI (the
     usage_extractors module or its entry for adapter.name is absent) or the transcript's
     header does not parse. An aggregate event with no timestamp is dated by the header's
-    last_activity. `billing` defaults to default_billing(adapter.name); an
+    last_activity (start_time when that is empty). An event too large to store is
+    skipped and leaves the session incomplete. `billing` defaults to default_billing(adapter.name); an
     unknown mode or cost provider raises ValueError before anything is written, so a bad
     config never leaves events replaced under a stale roll-up. Does not commit.
     """
@@ -299,8 +312,12 @@ def record_session(path: Path, adapter, conn, billing: dict | None = None) -> di
         # An aggregate covers a whole session and has no one time of its own: it is
         # dated by the session's last activity, which picks the price row in force.
         if ev.is_aggregate and not ev.ts:
-            ev.ts = getattr(header, "last_activity", "") or ""
+            ev.ts = (getattr(header, "last_activity", "")
+                     or getattr(header, "start_time", "") or "")
         ev.list_usd = costs.price_event(ev, pricing)
         ev.price_version = pricing.get("version", "")
+    # Counted here rather than returned by replace_session_events (which reports the
+    # rows the session owns): a skipped event is usage the roll-up cannot see.
+    skipped = sum(1 for ev in events if not _storable(ev))
     replace_session_events(conn, header.session_id, events)
-    return rollup_session(conn, header.session_id, billing)
+    return rollup_session(conn, header.session_id, billing, missing_events=skipped)
