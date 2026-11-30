@@ -312,8 +312,14 @@ def _backfill_archive_reason(conn: sqlite3.Connection) -> int:
 
 
 def _mark_legacy_costs(conn: sqlite3.Connection) -> int:
-    """Label every cost written before schema v3 with where it came from. Returns how
-    many rows were labelled — 0 on every run after the first.
+    """Label every cost that has no cost_basis with where it came from. Returns how many
+    rows were labelled.
+
+    This runs on EVERY migrate — every nightly refresh and every self-heal — not once at
+    the v3 upgrade. On the first run it labels the costs written before v3; after that it
+    labels any cost a writer stored without a basis. That is the rule every writer of
+    cost_usd must follow: write cost_basis (and cost_billed_usd) in the same statement,
+    or the next migrate calls the figure 'legacy'. usage.rollup_session() does.
 
     Before v3 there was one figure, cost_usd, and nothing saying how it was made. It splits
     two ways, by CLI:
@@ -325,7 +331,7 @@ def _mark_legacy_costs(conn: sqlite3.Connection) -> int:
         and incomplete, so the UI and reports can say so until the cost pass reprices it.
     Both statements touch only rows that have a cost and no label yet; that filter is what
     makes this additive (a label a later pass wrote is never overwritten, unpriced rows
-    stay unlabelled) and idempotent.
+    stay unlabelled) and idempotent — a second run over the same rows changes nothing.
     """
     opencode = conn.execute(
         "UPDATE sessions SET cost_basis = 'source', cost_billed_usd = cost_usd, "
@@ -342,9 +348,11 @@ def _mark_legacy_costs(conn: sqlite3.Connection) -> int:
 def migrate(conn: sqlite3.Connection) -> None:
     """Bring `conn`'s database up to the current schema, then stamp the version.
 
-    Steps in order: base tables -> additive columns -> one-off reason backfill -> one-off
+    Steps in order: base tables -> additive columns -> archive-reason backfill ->
     cost-basis labels -> indexes -> optional FTS5 and vector tables -> PRAGMA user_version.
-    Commits at the end.
+    Commits at the end. The two backfills run on every call, not once: each touches only
+    rows still missing its value, so a repeat run is a no-op unless a writer has left a
+    gap since (see _mark_legacy_costs for what that means for cost writers).
 
     Takes a connection rather than a path so callers can migrate a database they already
     hold open: indexer.connect() self-heals through here, and the tests hand it a temporary

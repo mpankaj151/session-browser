@@ -21,6 +21,7 @@ None of them commits; the caller owns the transaction.
 from __future__ import annotations
 
 import json
+import sys
 from dataclasses import asdict, dataclass, fields
 from datetime import datetime, timezone
 from pathlib import Path
@@ -86,6 +87,17 @@ _INSERT_SQL = (
 )
 
 
+# SQLite's INTEGER is a signed 64-bit value; binding a Python int outside it raises.
+_SQLITE_INT_MIN, _SQLITE_INT_MAX = -(2 ** 63), 2 ** 63 - 1
+
+
+def _storable(ev: UsageEvent) -> bool:
+    """False when one of the event's integer fields is outside SQLite's INTEGER range —
+    a corrupt count no real response reports, and one that would fail the whole insert."""
+    return all(_SQLITE_INT_MIN <= v <= _SQLITE_INT_MAX for v in asdict(ev).values()
+               if isinstance(v, int) and not isinstance(v, bool))
+
+
 def replace_session_events(conn, session_id: str, events: list[UsageEvent]) -> int:
     """Store `events` as `session_id`'s usage, replacing what it had. Returns how many
     rows the session owns afterwards.
@@ -95,7 +107,16 @@ def replace_session_events(conn, session_id: str, events: list[UsageEvent]) -> i
     earlier, fuller read. Otherwise the session's rows are deleted and the new ones
     inserted; an event another session already owns stays with that session (see
     _INSERT_SQL), so the count can be lower than len(events).
+
+    An event with a count SQLite cannot store (beyond 64 bits) is skipped, with one
+    stderr line for the call, so one corrupt record never costs the session its other
+    events; a list of nothing but such events counts as empty.
     """
+    bad = [ev.event_id for ev in events if not _storable(ev)]
+    if bad:
+        print(f"  ! usage: skipped {len(bad)} event(s) of {session_id} with a count too "
+              f"large to store (first: {bad[0]})", file=sys.stderr)
+        events = [ev for ev in events if _storable(ev)]
     if events:
         conn.execute("DELETE FROM usage_events WHERE session_id = ?", (session_id,))
         # Stored under the session being written, whatever the event says: this call is
@@ -158,7 +179,10 @@ def rollup_session(conn, session_id: str, billing: dict) -> dict:
       cost_usd                        sum of the priced events' list_usd; NULL if none
       cost_complete                   1 unless an event with tokens is unpriced, or an
                                       aggregate event sits on a model priced by prompt
-                                      size (its figure is then only a lower bound)
+                                      size (its figure is then only a lower bound), or —
+                                      when the billed figure is the source's own record
+                                      (api / source) — an event with tokens has no
+                                      recorded cost, so the billed sum is partial
       price_version                   the current pricing.json version
       cost_computed_at                now, UTC
       cost_billed_usd / cost_basis    by `billing` — see _billed()
@@ -169,17 +193,20 @@ def rollup_session(conn, session_id: str, billing: dict) -> dict:
 
     A session with no stored events is left untouched: zero tokens and a NULL cost would
     overwrite figures an earlier pass wrote with a guess. Likewise models_used and
-    model_used are kept when no event names a model. Does not commit.
+    model_used are kept when no event names a model; the returned dict then holds the
+    kept values, so it always matches the row. Returns {} as well when there is no
+    `sessions` row to write to. Does not commit.
     """
     import costs   # here, not at the top: costs imports this module for UsageEvent
 
+    has_tokens = ("input_tokens + output_tokens + cache_read_tokens "
+                  "+ cache_write_5m_tokens + cache_write_1h_tokens > 0")
     (n, inp, out, cache_read, cache_write, cache_1h, premium, list_sum, source_sum,
-     unpriced) = conn.execute(
+     unpriced, unrecorded) = conn.execute(
         "SELECT COUNT(*), SUM(input_tokens), SUM(output_tokens), SUM(cache_read_tokens), "
         "SUM(cache_write_5m_tokens + cache_write_1h_tokens), SUM(cache_write_1h_tokens), "
         "SUM(premium_requests), SUM(list_usd), SUM(source_usd), "
-        "SUM(list_usd IS NULL AND input_tokens + output_tokens + cache_read_tokens "
-        "    + cache_write_5m_tokens + cache_write_1h_tokens > 0) "
+        f"SUM(list_usd IS NULL AND {has_tokens}), SUM(source_usd IS NULL AND {has_tokens}) "
         "FROM usage_events WHERE session_id = ?", (session_id,)).fetchone()
     if not n:
         return {}
@@ -200,6 +227,7 @@ def rollup_session(conn, session_id: str, billing: dict) -> dict:
 
     cost_usd = _round(list_sum)
     billed, basis = _billed(billing, cost_usd, _round(source_sum))
+    partial_source = basis == "source" and bool(unrecorded)
     values = {
         "input_tokens": inp, "output_tokens": out, "cache_read_tokens": cache_read,
         "cache_write_tokens": cache_write, "cache_write_1h_tokens": cache_1h,
@@ -207,7 +235,7 @@ def rollup_session(conn, session_id: str, billing: dict) -> dict:
         "models_used": json.dumps(models) if models else None,
         "model_used": model_used,
         "cost_usd": cost_usd,
-        "cost_complete": 0 if (unpriced or aggregate_tiered) else 1,
+        "cost_complete": 0 if (unpriced or aggregate_tiered or partial_source) else 1,
         "price_version": pricing.get("version", ""),
         "cost_computed_at": datetime.now(timezone.utc).isoformat(
             timespec="milliseconds").replace("+00:00", "Z"),
@@ -225,6 +253,12 @@ def rollup_session(conn, session_id: str, billing: dict) -> dict:
         "cost_billed_usd = :cost_billed_usd, cost_basis = :cost_basis "
         "WHERE session_id = :session_id",
         {**values, "session_id": session_id})
+    row = conn.execute("SELECT models_used, model_used FROM sessions WHERE session_id = ?",
+                       (session_id,)).fetchone()
+    if row is None:
+        return {}
+    # The effective model fields: the COALESCE above may have kept the stored ones.
+    values["models_used"], values["model_used"] = row[0], row[1]
     return values
 
 
@@ -234,9 +268,12 @@ def record_session(path: Path, adapter, conn, billing: dict | None = None) -> di
 
     None — with nothing written — when there is no extractor for this CLI (the
     usage_extractors module or its entry for adapter.name is absent) or the transcript's
-    header does not parse. `billing` defaults to default_billing(adapter.name).
-    Does not commit.
+    header does not parse. `billing` defaults to default_billing(adapter.name); an
+    unknown mode or cost provider raises ValueError before anything is written, so a bad
+    config never leaves events replaced under a stale roll-up. Does not commit.
     """
+    billing = billing if billing is not None else default_billing(adapter.name)
+    _billed(billing, None, None)      # validate now; raises ValueError
     try:
         # Imported here so this module works (and its tests run) without the extractor
         # table; only the module itself being absent counts as "no extractor" — an
@@ -260,5 +297,4 @@ def record_session(path: Path, adapter, conn, billing: dict | None = None) -> di
         ev.list_usd = costs.price_event(ev, pricing)
         ev.price_version = pricing.get("version", "")
     replace_session_events(conn, header.session_id, events)
-    return rollup_session(conn, header.session_id,
-                          billing if billing is not None else default_billing(adapter.name))
+    return rollup_session(conn, header.session_id, billing)

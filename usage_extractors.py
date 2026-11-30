@@ -17,16 +17,8 @@ from pathlib import Path
 from typing import Callable
 
 import costs
+from costs import as_int
 from usage import UsageEvent
-
-
-def _n(val) -> int:
-    """A token/request count as an int; 0 for None, a missing field or a non-number.
-
-    A non-finite float (json.loads accepts NaN, Infinity and 1e400) makes int() raise;
-    the caller skips such a record.
-    """
-    return int(val) if isinstance(val, (int, float)) and not isinstance(val, bool) else 0
 
 
 def _s(val) -> str:
@@ -92,16 +84,16 @@ def _claude_file(path: Path, session_id: str, is_subagent: bool,
                         model=model,
                         request_id=_s(rec.get("requestId")),
                         is_subagent=is_subagent,
-                        input_tokens=_n(usage.get("input_tokens")),
-                        output_tokens=_n(usage.get("output_tokens")),
-                        cache_read_tokens=_n(usage.get("cache_read_input_tokens")),
+                        input_tokens=as_int(usage.get("input_tokens")),
+                        output_tokens=as_int(usage.get("output_tokens")),
+                        cache_read_tokens=as_int(usage.get("cache_read_input_tokens")),
                         cache_write_5m_tokens=five,
                         cache_write_1h_tokens=hour,
                         # null in the transcript means "standard"; stored as "".
                         speed=_s(usage.get("speed")),
                         service_tier=_s(usage.get("service_tier")),
                         inference_geo=_s(usage.get("inference_geo")),
-                        web_search_requests=_n(stu.get("web_search_requests"))
+                        web_search_requests=as_int(stu.get("web_search_requests"))
                         if isinstance(stu, dict) else 0,
                     )
                 except (ValueError, OverflowError, TypeError):

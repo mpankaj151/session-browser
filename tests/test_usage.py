@@ -616,6 +616,164 @@ def test_claude_same_id_in_main_and_subagent_is_one_event():
     print("  ok  extract_claude: an id in both main and subagent files is one event, subagent wins")
 
 
+# --- carry-over fixes from the Task 2-4 reviews ---
+import io  # noqa: E402
+from contextlib import redirect_stderr  # noqa: E402
+
+import sbconfig  # noqa: E402
+import usage_extractors  # noqa: E402
+
+
+def test_rollup_returns_effective_model_fields():
+    """With no event naming a model the row's models are kept (COALESCE) — and the
+    returned dict reports what the row actually holds, not the NULLs that were bound."""
+    conn = _db_with_session()
+    conn.execute("UPDATE sessions SET models_used = '[\"m-1\"]', model_used = 'm-1'")
+    usage.replace_session_events(conn, "s1", [_stored("e1", "", output_tokens=5)])
+    r = usage.rollup_session(conn, "s1", _SUBSCRIPTION)
+    assert (r["models_used"], r["model_used"]) == ('["m-1"]', "m-1"), r
+    assert _session_row(conn, "s1", "models_used", "model_used") == ('["m-1"]', "m-1")
+    print("  ok  roll-up: kept model fields are what the returned dict reports")
+
+
+def test_source_billing_with_unrecorded_event_is_incomplete():
+    conn = _db_with_session("o1", "opencode")
+    usage.replace_session_events(conn, "o1", [
+        _stored("e1", "claude-opus-5-5", "o1", output_tokens=M, source_usd=0.5),
+        _stored("e2", "claude-opus-5-5", "o1", output_tokens=M)])        # no recorded cost
+    r = usage.rollup_session(conn, "o1", {"mode": "api", "cost_provider": "source"})
+    assert (r["cost_billed_usd"], r["cost_basis"], r["cost_complete"]) == (0.5, "source", 0), r
+    # The same events under a subscription: the list price is complete.
+    r = usage.rollup_session(conn, "o1", _SUBSCRIPTION)
+    assert r["cost_complete"] == 1, r
+    print("  ok  roll-up: a partial recorded sum under api/source is flagged incomplete")
+
+
+def test_record_session_rejects_bad_billing_before_touching_events():
+    conn = _db_with_session()
+    usage.replace_session_events(conn, "s1", [_stored("old", "claude-opus-5-5", output_tokens=1)])
+
+    def extract(path, session_id):
+        return [UsageEvent(event_id="new", session_id=session_id, cli_source="claude",
+                           ts="2026-11-29T10:00:00Z", model="claude-opus-5-5", output_tokens=1)]
+
+    for bad in ({"mode": "bogus", "cost_provider": "computed"},
+                {"mode": "api", "cost_provider": "bogus"}):
+        try:
+            _with_extractors({"claude": extract},
+                             lambda: usage.record_session(Path("x"), _FakeAdapter("claude"),
+                                                          conn, bad))
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"billing {bad} accepted")
+        ids = [r[0] for r in conn.execute("SELECT event_id FROM usage_events")]
+        assert ids == ["old"], ids
+    print("  ok  record_session: an unknown billing raises before any event is replaced")
+
+
+def test_rollup_without_session_row_returns_empty():
+    conn = _db_with_session()
+    usage.replace_session_events(conn, "ghost", [_stored("e1", "claude-opus-5-5", "ghost",
+                                                         output_tokens=1)])
+    assert usage.rollup_session(conn, "ghost", _SUBSCRIPTION) == {}
+    print("  ok  roll-up: no `sessions` row to update returns {}")
+
+
+def test_event_too_large_for_sqlite_is_skipped():
+    conn = _db_with_session()
+    err = io.StringIO()
+    with redirect_stderr(err):
+        n = usage.replace_session_events(conn, "s1", [
+            _stored("big", "claude-opus-5-5", output_tokens=2 ** 63),
+            _stored("ok", "claude-opus-5-5", output_tokens=1)])
+    assert n == 1, n
+    assert [r[0] for r in conn.execute("SELECT event_id FROM usage_events")] == ["ok"]
+    lines = err.getvalue().splitlines()
+    assert len(lines) == 1 and "big" in lines[0], lines
+    # Only unstorable events: nothing is replaced, as for an empty extraction.
+    with redirect_stderr(io.StringIO()):
+        n = usage.replace_session_events(conn, "s1", [
+            _stored("big", "claude-opus-5-5", input_tokens=-(2 ** 63) - 1)])
+    assert n == 1, n
+    print("  ok  event store: an event beyond SQLite's integer range is skipped, one stderr line")
+
+
+def _with_pricing_path(path: Path, fn):
+    saved = (sbconfig.PRICING_PATH, dict(costs._cache))
+    sbconfig.PRICING_PATH = path
+    costs._cache.update({"mtime": 0, "data": None})
+    try:
+        return fn()
+    finally:
+        sbconfig.PRICING_PATH = saved[0]
+        costs._cache.clear()
+        costs._cache.update(saved[1])
+
+
+def test_unopenable_pricing_is_empty_but_invalid_json_raises():
+    unopenable = Path(tempfile.mkdtemp())          # a directory: stat() works, open() fails
+    table = _with_pricing_path(unopenable, costs.load_pricing)
+    assert table == {"version": "", "models": [], "modifiers": {}}, table
+    bad = Path(tempfile.mkdtemp()) / "pricing.json"
+    bad.write_text("{not json")
+    try:
+        _with_pricing_path(bad, costs.load_pricing)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("invalid pricing.json was accepted")
+    print("  ok  load_pricing: unopenable file is the empty table; invalid JSON still raises")
+
+
+def test_price_row_without_from_is_skipped():
+    p = _two_row_pricing()
+    p["models"][0]["prices"].append({"output": 99, "input": 1})     # no "from"
+    assert costs.rates_for("x-1", "2026-10-01", 0, p)["output"] == 20
+    assert costs.price_event(_ev("x-1", output_tokens=M, ts="2026-10-01T00:00:00Z"), p) == 20.0
+    print("  ok  rates_for: a price row without \"from\" is skipped, not a KeyError")
+
+
+def test_as_int_is_public_and_shared():
+    assert costs.as_int(5) == 5 and costs.as_int(None) == 0 and costs.as_int(True) == 0
+    assert costs.as_int("7") == 0 and costs.as_int(2.9) == 2
+    assert usage_extractors.as_int is costs.as_int
+    assert not hasattr(usage_extractors, "_n") and not hasattr(costs, "_as_int")
+    print("  ok  costs.as_int is public and the extractors use it")
+
+
+def test_every_migrate_labels_a_cost_written_without_a_basis():
+    """The labelling is not a one-off: any cost found with no basis on any later migrate
+    is called legacy — which is why every writer of cost_usd writes cost_basis with it."""
+    conn = _db_with_session()
+    conn.execute("UPDATE sessions SET cost_usd = 2.5")
+    conn.commit()
+    migrate(conn)
+    assert _session_row(conn, "s1", "cost_usd", "cost_basis", "cost_complete") == (2.5, "legacy", 0)
+    print("  ok  migrate: every run labels a cost left without a basis as legacy")
+
+
+def test_v2_registry_self_heals_through_connect():
+    tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+    raw = sqlite3.connect(tmp.name)
+    raw.executescript(_V2_SESSIONS_DDL)
+    raw.executemany("INSERT INTO sessions (session_id, cli_source, cost_usd) VALUES (?, ?, ?)",
+                    [("c1", "claude", 6013.52), ("o1", "opencode", 0.0185), ("n1", "codex", None)])
+    raw.execute("PRAGMA user_version = 2")
+    raw.commit()
+    raw.close()
+    conn = indexer.connect(tmp.name)
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+    idx = {r[0] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'usage_events'")}
+    assert {"idx_usage_session", "idx_usage_ts"} <= idx, idx
+    rows = {r[0]: tuple(r[1:]) for r in conn.execute(
+        "SELECT session_id, cost_usd, cost_billed_usd, cost_basis, cost_complete FROM sessions")}
+    assert rows == {"c1": (6013.52, None, "legacy", 0), "o1": (0.0185, 0.0185, "source", 1),
+                    "n1": (None, None, None, None)}, rows
+    print("  ok  indexer.connect(): a v2 registry heals to v3 with indexes and cost labels")
+
+
 if __name__ == "__main__":
     print("Session Browser cost-accounting tests")
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]

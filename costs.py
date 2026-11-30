@@ -83,20 +83,21 @@ def load_pricing() -> dict:
     Every rate is USD per MILLION tokens. A price row either carries the five rates
     directly or a "tiers" list chosen by prompt size (see rates_for).
 
-    A missing or unreadable pricing.json is not an error: it returns an empty table, which
-    makes every model unpriced, which callers turn into "leave the stored cost alone"
-    rather than a crash or a wrong $0. Raises only if the file exists but holds invalid
-    JSON (a typo in the table should be loud, not silently priced at zero).
+    A missing pricing.json, or one that exists but cannot be opened (permissions, a
+    directory in its place), is not an error: it returns an empty table, which makes every
+    model unpriced — a NULL cost and an incomplete flag rather than a crash or a wrong $0.
+    Raises only if the file opens but holds invalid JSON (a typo in the table should be
+    loud, not silently priced at zero).
     """
     p = sbconfig.PRICING_PATH
     try:
         mtime = p.stat().st_mtime
+        if _cache["data"] is None or mtime != _cache["mtime"]:
+            with open(p) as fh:
+                data = json.load(fh)
+            _cache.update({"data": data, "mtime": mtime})
     except OSError:
         return {"version": "", "models": [], "modifiers": {}}
-    if _cache["data"] is None or mtime != _cache["mtime"]:
-        with open(p) as fh:
-            _cache["data"] = json.load(fh)
-        _cache["mtime"] = mtime
     return _cache["data"]
 
 
@@ -147,7 +148,9 @@ def _row_in_force(model: str, day: str, pricing: dict | None) -> dict | None:
     entry = _model_entry(model, pricing)
     if entry is None or not day:
         return None
-    in_force = [r for r in entry.get("prices", []) if r.get("from", "") <= day]
+    # A row with no "from" date cannot be placed in time, so it is never in force.
+    in_force = [r for r in entry.get("prices", [])
+                if isinstance(r.get("from"), str) and r["from"] <= day]
     if not in_force:
         return None
     return max(in_force, key=lambda r: r["from"])
@@ -254,13 +257,18 @@ def split_cache_write(usage: dict) -> tuple[int, int]:
     if isinstance(total, dict):
         breakdown, total = total, None
     if isinstance(breakdown, dict):
-        five = _as_int(breakdown.get("ephemeral_5m_input_tokens"))
-        hour = _as_int(breakdown.get("ephemeral_1h_input_tokens"))
+        five = as_int(breakdown.get("ephemeral_5m_input_tokens"))
+        hour = as_int(breakdown.get("ephemeral_1h_input_tokens"))
         if five or hour:
             return five, hour
-    return _as_int(total), 0
+    return as_int(total), 0
 
 
-def _as_int(val) -> int:
-    """An int for a numeric token count; 0 for None, a missing field or anything else."""
+def as_int(val) -> int:
+    """A token/request count as an int; 0 for None, a missing field, a bool or a non-number.
+
+    Shared by every extractor that reads counts out of a transcript. A non-finite float
+    (json.loads accepts NaN, Infinity and 1e400) makes int() raise; the caller skips such
+    a record.
+    """
     return int(val) if isinstance(val, (int, float)) and not isinstance(val, bool) else 0
