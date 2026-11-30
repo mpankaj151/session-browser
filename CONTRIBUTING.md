@@ -17,6 +17,7 @@ cd session-browser
 python tests/test_smoke.py         # must pass (isolated temp DB; no real data touched)
 python tests/test_work_journal.py  # enrichment / work-journal suite
 python tests/test_portability.py   # one-CLI laptop scenarios (stub binaries, real pipeline)
+python tests/test_usage.py         # cost accounting: usage ledger, cost provenance, migration
 python -m compileall -q sources scripts session-ui mcp enrichment *.py
 for f in install.sh uninstall.sh bootstrap.sh bin/*.sh; do bash -n "$f"; done
 ```

@@ -4272,10 +4272,11 @@ def test_ci_runs_every_suite_the_docs_promise():
     could pass CI green."""
     ci = (_REPO / ".github" / "workflows" / "ci.yml").read_text()
     contributing = (_REPO / "CONTRIBUTING.md").read_text()
-    for suite in ("tests/test_smoke.py", "tests/test_work_journal.py", "tests/test_portability.py"):
+    for suite in ("tests/test_smoke.py", "tests/test_work_journal.py", "tests/test_portability.py",
+                  "tests/test_usage.py"):
         assert suite in ci, f"{suite} missing from CI"
         assert suite in contributing, f"{suite} missing from CONTRIBUTING"
-    print("  ok  CI and CONTRIBUTING run all three suites")
+    print("  ok  CI and CONTRIBUTING run all four suites")
 
 
 def test_docs_reference_only_files_flags_and_keys_that_exist():

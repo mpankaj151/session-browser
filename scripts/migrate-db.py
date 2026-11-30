@@ -84,6 +84,32 @@ import sbconfig  # noqa: E402
 #   local model derives from text, arranged so similar meanings get similar numbers) used
 #   for search-by-meaning. Written by scripts/embed-sessions.py.
 #
+# `usage_events` (schema v3) — many rows per session: the cost ledger. One row per billed
+#   model call (one API response), so a session's cost is the sum of its rows rather than
+#   one price applied to the session's token totals — which is wrong whenever a session
+#   switched models, mixed 5-minute and 1-hour cache writes, or used a subagent. Columns:
+#   event_id        unique id for the call (for Claude, the response's message id);
+#                   primary key, so re-reading a transcript never stores a call twice.
+#   session_id      the session the call belongs to (subagent calls roll up to the parent).
+#   cli_source      'claude' / 'codex' / 'copilot' / 'opencode', as on `sessions`.
+#   ts              when the call happened, ISO-8601 UTC.
+#   model           the model that answered, exactly as the CLI recorded it.
+#   request_id      the vendor's request id when the transcript records one.
+#   is_subagent     1 when a subagent made the call rather than the main conversation.
+#   input_tokens    FRESH input only — never the cached part, which has its own columns.
+#   output_tokens   generated tokens, including hidden reasoning ("thinking") tokens.
+#   cache_read_tokens / cache_write_5m_tokens / cache_write_1h_tokens — cache traffic.
+#                   The two write durations are priced differently, hence two columns.
+#   speed, service_tier, inference_geo — request options some vendors price differently.
+#   web_search_requests  server-side web searches, billed per request, not per token.
+#   premium_requests     Copilot's own billing unit; NULL for every other CLI.
+#   list_usd        this call at list price. NULL means it could not be priced (unknown
+#                   model or unit) — never 0, because 0 would read as "free".
+#   price_version   which pricing.json snapshot list_usd came from.
+#   source_usd      the cost the CLI itself recorded for the call (OpenCode writes one per
+#                   message); NULL when the CLI records none.
+#   Indexed by session (the per-session roll-up) and by ts (date-range reports).
+#
 # The two indexes on session_artifacts exist because both hot lookups are "all rows for
 # this session" and "all rows of this type" — without them SQLite scans the whole table.
 BASE_DDL = """
@@ -119,6 +145,28 @@ CREATE TABLE IF NOT EXISTS session_embeddings (
     source_text TEXT, updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY(session_id) REFERENCES sessions(session_id)
 );
+CREATE TABLE IF NOT EXISTS usage_events (
+    event_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    cli_source TEXT NOT NULL,
+    ts TEXT,                       -- ISO-8601 UTC
+    model TEXT,
+    request_id TEXT,
+    is_subagent INTEGER NOT NULL DEFAULT 0,
+    input_tokens INTEGER NOT NULL DEFAULT 0,          -- fresh input only
+    output_tokens INTEGER NOT NULL DEFAULT 0,         -- includes reasoning
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_write_5m_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_write_1h_tokens INTEGER NOT NULL DEFAULT 0,
+    speed TEXT, service_tier TEXT, inference_geo TEXT,
+    web_search_requests INTEGER NOT NULL DEFAULT 0,
+    premium_requests REAL,         -- Copilot only
+    list_usd REAL,                 -- NULL = could not be priced
+    price_version TEXT,
+    source_usd REAL                -- cost the CLI itself recorded (OpenCode)
+);
+CREATE INDEX IF NOT EXISTS idx_usage_session ON usage_events(session_id);
+CREATE INDEX IF NOT EXISTS idx_usage_ts ON usage_events(ts);
 """
 
 # Additive columns on `sessions` — (column_definition) applied only if missing.
@@ -182,6 +230,29 @@ ADDITIVE_COLUMNS = [
     "archived_reason TEXT",
     # When the row was archived. Purely informational, shown in the Archived tab.
     "archived_at TIMESTAMP",
+    # --- schema v3: cost provenance. Session-level roll-ups of usage_events, plus the
+    # labels that say where a session's cost figure came from and whether to trust it.
+    # The 1-hour share of cache writes, which costs more than the 5-minute kind.
+    # cache_write_tokens above keeps meaning "all cache writes", so this is a subset of it.
+    "cache_write_1h_tokens INTEGER",
+    # Money actually metered for the session, kept apart from cost_usd (the value at public
+    # list price) and never mixed with it. NULL under a subscription, where nothing is
+    # metered per session.
+    "cost_billed_usd REAL",
+    # Where the session's cost figures came from: 'list-price', 'source' (the CLI recorded
+    # it, as OpenCode does), 'gateway:<name>', 'subscription', 'free', or 'legacy' (a
+    # cost_usd written before v3 from session totals at one model's rate — kept, not
+    # trusted). NULL = never priced.
+    "cost_basis TEXT",
+    # 1 when every call in the session was priced, 0 when any could not be (unknown model
+    # or unit) or the figure is a legacy estimate. NULL = never priced.
+    "cost_complete INTEGER",
+    # Which pricing.json snapshot the session was priced with.
+    "price_version TEXT",
+    # Copilot's premium-request count for the session; NULL for every other CLI.
+    "premium_requests REAL",
+    # When the cost pass last priced this session from its usage_events.
+    "cost_computed_at TIMESTAMP",
 ]
 
 
@@ -235,11 +306,40 @@ def _backfill_archive_reason(conn: sqlite3.Connection) -> int:
     return len(rows)
 
 
+def _mark_legacy_costs(conn: sqlite3.Connection) -> int:
+    """Label every cost written before schema v3 with where it came from. Returns how
+    many rows were labelled — 0 on every run after the first.
+
+    Before v3 there was one figure, cost_usd, and nothing saying how it was made. It splits
+    two ways, by CLI:
+      * OpenCode: the figure is OpenCode's own recorded cost, summed from its per-message
+        records. That is what was actually billed and it is correct, so it is copied into
+        cost_billed_usd and marked complete with basis 'source'.
+      * Every other CLI: the figure was priced from the session's token totals at a single
+        model's rate. It is kept — nothing here rewrites a value — but labelled 'legacy'
+        and incomplete, so the UI and reports can say so until the cost pass reprices it.
+    Both statements touch only rows that have a cost and no label yet; that filter is what
+    makes this additive (a label a later pass wrote is never overwritten, unpriced rows
+    stay unlabelled) and idempotent.
+    """
+    opencode = conn.execute(
+        "UPDATE sessions SET cost_basis = 'source', cost_billed_usd = cost_usd, "
+        "cost_complete = 1 "
+        "WHERE cost_usd IS NOT NULL AND cost_basis IS NULL AND cli_source = 'opencode'"
+    ).rowcount
+    legacy = conn.execute(
+        "UPDATE sessions SET cost_basis = 'legacy', cost_complete = 0 "
+        "WHERE cost_usd IS NOT NULL AND cost_basis IS NULL AND cli_source != 'opencode'"
+    ).rowcount
+    return opencode + legacy
+
+
 def migrate(conn: sqlite3.Connection) -> None:
     """Bring `conn`'s database up to the current schema, then stamp the version.
 
-    Steps in order: base tables -> additive columns -> one-off reason backfill -> indexes
-    -> optional FTS5 and vector tables -> PRAGMA user_version. Commits at the end.
+    Steps in order: base tables -> additive columns -> one-off reason backfill -> one-off
+    cost-basis labels -> indexes -> optional FTS5 and vector tables -> PRAGMA user_version.
+    Commits at the end.
 
     Takes a connection rather than a path so callers can migrate a database they already
     hold open: indexer.connect() self-heals through here, and the tests hand it a temporary
@@ -249,6 +349,7 @@ def migrate(conn: sqlite3.Connection) -> None:
     for col_def in ADDITIVE_COLUMNS:
         _add_column_if_missing(conn, "sessions", col_def)
     _backfill_archive_reason(conn)
+    _mark_legacy_costs(conn)
     # Covers the tool's most common query shape: "the newest sessions of one CLI".
     # Putting last_activity DESC in the index lets SQLite read the rows already in order
     # instead of sorting the whole table.

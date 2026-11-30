@@ -50,7 +50,8 @@ DB_PATH = sbconfig.DB_PATH
 # code is ahead of (a `git pull` before the nightly refresh) heals itself.
 #   1: everything up to reasoning_path
 #   2: archived_reason / archived_at
-SCHEMA_VERSION = 2
+#   3: usage_events ledger + cost provenance columns (cost_basis, cost_billed_usd, ...)
+SCHEMA_VERSION = 3
 
 
 def connect(db_path: Path | str = DB_PATH) -> sqlite3.Connection:
