@@ -26,6 +26,7 @@ import redact
 import reasoning
 from enrichment.provider import FacetValidationError, parse_facet_json
 from sources.base import SessionHeader, to_iso_utc
+from usage import UsageEvent
 
 
 def _load_script(name: str):
@@ -280,19 +281,23 @@ def test_to_iso_utc_hardening():
 
 
 # --- costs ----------------------------------------------------------------------
+def _usd(model: str, day: str = "2026-11-29", **tokens) -> float | None:
+    """List price of one usage event of `model` on `day` with the given token counts."""
+    return costs.price_event(UsageEvent(event_id="e", session_id="s", cli_source="claude",
+                                        ts=day + "T12:00:00Z", model=model, **tokens))
+
+
 def test_cost_mapping():
-    pricing = costs.load_pricing()
-    assert costs.tier_for_model("claude-opus-4-8", pricing) == "opus-4.5"
-    assert costs.tier_for_model("claude-opus-4-1", pricing) == "opus-4"      # retired rate kept
-    assert costs.tier_for_model("claude-sonnet-4-6", pricing) == "sonnet-4"
-    assert costs.tier_for_model("gpt-5-mini", pricing) == "gpt-5-mini"  # longest-alias-first
-    assert costs.tier_for_model("some-future-model-9", pricing) is None  # unknown -> None, not a guess
-    c = costs.cost_usd("claude-opus-4-8", {"input": 1_000_000, "output": 0,
-                                           "cache_read": 0, "cache_write": 0}, pricing)
-    assert abs(c - 5.0) < 1e-6
-    assert costs.coerce_cache_write({"ephemeral_5m_input_tokens": 10,
-                                     "ephemeral_1h_input_tokens": 5}) == 15
-    print("  ok  cost mapping (tiers, unknown->None, cache dict coercion)")
+    M = 1_000_000
+    assert _usd("claude-opus-4-8", input_tokens=M) == 5.0
+    assert _usd("claude-opus-4-1", input_tokens=M) == 15.0          # retired rate kept
+    assert _usd("claude-sonnet-4-6", input_tokens=M) == 3.0
+    assert _usd("gpt-5-mini", input_tokens=M) == 0.25               # exact id, not gpt-5's 1.25
+    assert _usd("some-future-model-9", input_tokens=M) is None      # unknown -> None, not a guess
+    assert _usd("claude-opus", input_tokens=M) is None              # no family fallback
+    assert costs.split_cache_write({"cache_creation_input_tokens": {
+        "ephemeral_5m_input_tokens": 10, "ephemeral_1h_input_tokens": 5}}) == (10, 5)
+    print("  ok  cost mapping (exact ids, unknown->None, cache lifetimes split)")
 
 
 def test_copilot_cost_extraction():
@@ -310,7 +315,12 @@ def test_copilot_cost_extraction():
     totals, per_model = cc._usage_copilot(Path(path))
     assert per_model["gpt-5.4"]["output"] == 140, "reasoningTokens should fold into output"
     assert totals["input"] == 1200 and totals["cache_read"] == 500
-    print("  ok  copilot cost extraction (modelMetrics + reasoning-as-output)")
+    # Copilot spells Claude ids with a dot; both models still price at their exact rows.
+    assert _usd("claude-sonnet-4.6", input_tokens=200, output_tokens=50,
+                cache_write_5m_tokens=30) == round((200 * 3 + 50 * 15 + 30 * 3.75) / 1e6, 6)
+    assert _usd("gpt-5.4", input_tokens=1000, output_tokens=140,
+                cache_read_tokens=500) == round((1000 * 2.5 + 140 * 15 + 500 * 0.25) / 1e6, 6)
+    print("  ok  copilot cost extraction (modelMetrics + reasoning-as-output, dotted ids priced)")
 
 
 # --- timestamps -----------------------------------------------------------------
@@ -1798,7 +1808,8 @@ def test_cost_process_accepts_two_tuple_extractors():
     try:
         indexer.upsert(_header("fk-1", cli_source="fake"), conn=conn)
         out = cc.process(Path("/nowhere"), Fake(), conn)
-        expected = costs.cost_usd("claude-sonnet-5", toks, costs.load_pricing())
+        expected = _usd("claude-sonnet-5", day="2026-01-01", input_tokens=toks["input"],
+                        output_tokens=toks["output"])
         assert expected > 0 and abs(out["cost"] - round(expected, 4)) < 1e-6, (out, expected)
         assert conn.execute("SELECT model_used FROM sessions WHERE session_id='fk-1'").fetchone()[0] == "claude-sonnet-5"
     finally:
@@ -3062,53 +3073,83 @@ def test_stats_report_windows_do_not_leak_the_cutoff_day():
 
 
 # --- pricing.json tracks the published Claude list prices --------------------
+# USD per million tokens: (ids, input, 5m cache write, 1h cache write, cache read, output).
+_PUBLISHED_CLAUDE = (
+    (("claude-fable-5-2", "claude-mythos-5-2"), 8, 10, 16, 0.20, 40),
+    (("claude-fable-5-1", "claude-mythos-5-1"), 10, 12.50, 20, 0.25, 50),
+    (("claude-fable-5", "claude-mythos-5"), 10, 12.50, 20, 1, 50),
+    (("claude-opus-5-5",), 4, 5, 8, 0.20, 20),
+    (("claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-opus-4-5"),
+     5, 6.25, 10, 0.50, 25),
+    (("claude-opus-4-1", "claude-opus-4"), 15, 18.75, 30, 1.50, 75),
+    (("claude-sonnet-5-5",), 2, 2.50, 4, 0.10, 10),
+    (("claude-sonnet-5",), 2, 2.50, 4, 0.20, 10),
+    (("claude-sonnet-4-6", "claude-sonnet-4-5", "claude-sonnet-4"), 3, 3.75, 6, 0.30, 15),
+    (("claude-haiku-4-5",), 1, 1.25, 2, 0.10, 5),
+)
+# Released before Claude 4.6, so no data-residency (US inference) uplift applies.
+_NO_DATA_RESIDENCY = {"claude-opus-4-5", "claude-opus-4-1", "claude-opus-4", "claude-sonnet-4-5",
+                      "claude-sonnet-4", "claude-haiku-4-5"}
+# (id, input, cached input, output) for prompts at or under 272K tokens.
+_PUBLISHED_OPENAI = (
+    ("gpt-5.5", 5.0, 0.50, 30.0), ("gpt-5.4", 2.5, 0.25, 15.0),
+    ("gpt-5.4-mini", 0.75, 0.075, 4.5), ("gpt-5.4-nano", 0.2, 0.02, 1.25),
+    ("gpt-5.3-codex", 1.75, 0.175, 14.0), ("gpt-5.2", 1.75, 0.175, 14.0),
+    ("gpt-5.1", 1.25, 0.125, 10.0), ("gpt-5", 1.25, 0.125, 10.0),
+    ("gpt-5-mini", 0.25, 0.025, 2.0), ("gpt-5-nano", 0.05, 0.005, 0.4),
+)
+
+
 def test_pricing_matches_published_claude_list_prices():
     """Per-million list prices as published on platform.claude.com/docs/en/about-claude/pricing
-    (checked 2026-09-11). The old table priced every Opus at the retired Opus 4.1
-    rate ($15/$75), tripling the Usage tab for Opus 4.5+ / Opus 5, priced Sonnet 5
-    at the Sonnet 4.x rate, Haiku 4.5 at the Haiku 3.5 rate, and had no Fable /
-    Mythos tier at all (cost counted as $0 with a nightly warning)."""
-    pricing = costs.load_pricing()
+    (checked 2026-11-29) and developers.openai.com/api/docs/pricing (checked 2026-11-30).
+    The table once priced every Opus at the retired Opus 4.1 rate, Sonnet 5 at the Sonnet
+    4.x rate and Haiku 4.5 at the Haiku 3.5 rate, because models were matched to a tier by
+    substring. Every published id is now pinned to its exact row, each token kind
+    separately, including the two cache-write lifetimes."""
     M = 1_000_000
 
-    def usd(model, **tok):
-        return round(costs.cost_usd(model, dict(tok), pricing), 4)
+    def per_m(model, n=M, **tok):
+        """The price of n tokens of one kind, scaled back to USD per million."""
+        usd = _usd(model, **{k: n for k in tok})
+        return None if usd is None else round(usd * M / n, 6)
 
-    # Opus 4.5 .. Opus 5 (both '4-7' and '4.7' spellings occur in transcripts)
-    for m in ("claude-opus-5", "claude-opus-4-8", "claude-opus-4.7", "claude-opus-4-6", "claude-opus-4-5"):
-        assert usd(m, input=M) == 5.0, (m, usd(m, input=M))
-        assert usd(m, output=M) == 25.0, m
-        assert usd(m, cache_read=M) == 0.5 and usd(m, cache_write=M) == 6.25, m
-    # retired Opus 4 / 4.1 keep the old rate
-    for m in ("claude-opus-4-1", "claude-opus-4"):
-        assert usd(m, input=M) == 15.0 and usd(m, output=M) == 75.0, m
-    # Sonnet 5 vs Sonnet 4.x
-    assert usd("claude-sonnet-5", input=M) == 2.0 and usd("claude-sonnet-5", output=M) == 10.0
-    assert usd("claude-sonnet-5", cache_read=M) == 0.2 and usd("claude-sonnet-5", cache_write=M) == 2.5
-    for m in ("claude-sonnet-4.6", "claude-sonnet-4-5", "claude-sonnet-4"):
-        assert usd(m, input=M) == 3.0 and usd(m, output=M) == 15.0, m
-    # Haiku 4.5 vs Haiku 3.5
-    assert usd("claude-haiku-4.5", input=M) == 1.0 and usd("claude-haiku-4.5", output=M) == 5.0
-    assert usd("claude-haiku-4-5", cache_read=M) == 0.1 and usd("claude-haiku-4-5", cache_write=M) == 1.25
-    assert usd("claude-3-5-haiku", input=M) == 0.8 and usd("claude-3-5-haiku", output=M) == 4.0
-    # Fable / Mythos 5.1: cache hits are 0.025x; Fable / Mythos 5: 0.1x
-    for m in ("claude-fable-5-1", "claude-mythos-5-1", "claude-fable-5.1"):
-        assert usd(m, input=M) == 10.0 and usd(m, output=M) == 50.0, m
-        assert usd(m, cache_read=M) == 0.25 and usd(m, cache_write=M) == 12.5, m
-    for m in ("claude-fable-5", "claude-mythos-5"):
-        assert usd(m, input=M) == 10.0 and usd(m, output=M) == 50.0, m
-        assert usd(m, cache_read=M) == 1.0 and usd(m, cache_write=M) == 12.5, m
-    # OpenAI (developers.openai.com/api/docs/pricing, 2026-09-11): each 5.x
-    # generation is priced on its own, not at the launch gpt-5 rate
-    for m, inp, out in (("gpt-5", 1.25, 10.0), ("gpt-5.1", 1.25, 10.0), ("gpt-5.2", 1.75, 14.0),
-                        ("gpt-5.3-codex", 1.75, 14.0), ("gpt-5.4", 2.5, 15.0), ("gpt-5.5", 5.0, 30.0),
-                        ("gpt-5-mini", 0.25, 2.0), ("gpt-5.4-mini", 0.75, 4.5),
-                        ("gpt-5-nano", 0.05, 0.4), ("gpt-5.4-nano", 0.2, 1.25)):
-        assert usd(m, input=M) == inp, (m, usd(m, input=M))
-        assert usd(m, output=M) == out, (m, usd(m, output=M))
-        assert usd(m, cache_read=M) == round(inp / 10, 4), m   # cached input = 0.1x
-    # unknown stays unknown (loud $0), never a guess
-    assert costs.tier_for_model("claude-nova-9", pricing) is None
+    for ids, inp, w5, w1, cr, out in _PUBLISHED_CLAUDE:
+        for m in ids:
+            got = (per_m(m, input_tokens=1), per_m(m, cache_write_5m_tokens=1),
+                   per_m(m, cache_write_1h_tokens=1), per_m(m, cache_read_tokens=1),
+                   per_m(m, output_tokens=1))
+            assert got == (inp, w5, w1, cr, out), (m, got)
+            # US-only inference costs 1.1x on Claude 4.6 and later, nothing extra before.
+            geo = 1.0 if m in _NO_DATA_RESIDENCY else 1.1
+            assert _usd(m, output_tokens=M, inference_geo="us") == round(out * geo, 6), m
+    # Haiku 5.5 is priced by the size of the one request's prompt: <= 100,000 tokens / above.
+    small = (per_m("claude-haiku-5-5", 100_000, input_tokens=1),
+             per_m("claude-haiku-5-5", 100_000, cache_write_5m_tokens=1),
+             per_m("claude-haiku-5-5", 100_000, cache_write_1h_tokens=1),
+             per_m("claude-haiku-5-5", 100_000, cache_read_tokens=1))
+    large = (per_m("claude-haiku-5-5", input_tokens=1), per_m("claude-haiku-5-5", cache_write_5m_tokens=1),
+             per_m("claude-haiku-5-5", cache_write_1h_tokens=1), per_m("claude-haiku-5-5", cache_read_tokens=1))
+    assert small == (0.10, 0.125, 0.20, 0.01) and large == (0.50, 0.625, 1, 0.05), (small, large)
+    assert per_m("claude-haiku-5-5", output_tokens=1) == 0.50       # no prompt: the low tier
+    # The spellings transcripts actually contain land on the same rows.
+    for m, inp in (("claude-opus-4.7", 5), ("claude-sonnet-4.6", 3), ("claude-fable-5.1", 10),
+                   ("claude-haiku-4.5", 1), ("anthropic/claude-opus-4-5-20251101", 5),
+                   ("claude-fable-5-2[1m]", 8)):
+        assert per_m(m, input_tokens=1) == inp, m
+    # OpenAI: each 5.x generation on its own row, not at the launch gpt-5 rate; no cache
+    # writes are billed. 100,000-token probes keep the prompt in the short-context tier.
+    for m, inp, cached, out in _PUBLISHED_OPENAI:
+        got = (per_m(m, 100_000, input_tokens=1), per_m(m, 100_000, cache_read_tokens=1),
+               per_m(m, output_tokens=1), per_m(m, cache_write_5m_tokens=1))
+        assert got == (inp, cached, out, 0), (m, got)
+    # GPT-5.5 and GPT-5.4 cost more once one request's prompt passes 272K tokens.
+    assert per_m("gpt-5.5", 300_000, input_tokens=1) == 10.0
+    assert per_m("gpt-5.4", 300_000, input_tokens=1) == 5.0
+    # unknown stays unknown, never a guess — including models no longer on the
+    # published list (Haiku 3.5) and families without a version
+    for m in ("claude-nova-9", "claude-3-5-haiku", "claude-sonnet", "gpt-5.5-mini"):
+        assert per_m(m, input_tokens=1) is None, m
     print("  ok  pricing.json matches the published Claude + OpenAI list prices")
 
 

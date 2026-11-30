@@ -21,7 +21,9 @@ from pathlib import Path
 _REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_REPO))
 
+import costs  # noqa: E402
 import indexer  # noqa: E402
+from usage import UsageEvent  # noqa: E402
 
 
 def _load_script(name: str):
@@ -127,6 +129,87 @@ def test_migration_labels_only_unlabelled_priced_rows():
     row = conn.execute("SELECT cost_usd, cost_basis, cost_complete FROM sessions").fetchone()
     assert row == (1.5, "list-price", 1), row
     print("  ok  v2 -> v3: unpriced rows and already-labelled rows are left alone")
+
+
+# --- pricing one usage event ------------------------------------------------------
+M = 1_000_000
+
+
+def _ev(model, **kw):
+    """One Claude usage event on 2026-11-29; keyword arguments set its token counts."""
+    kw.setdefault("ts", "2026-11-29T10:00:00Z")
+    return UsageEvent(event_id="e", session_id="s", cli_source="claude", model=model, **kw)
+
+
+def _two_row_pricing() -> dict:
+    """A hand-made table: model "x-1" whose output price rose from $10 to $20 per
+    million on 2026-09-01. Passed straight to price_event, so the real pricing.json is
+    not involved."""
+    row = {"input": 1, "cache_write_5m": 1, "cache_write_1h": 1, "cache_read": 1}
+    return {"version": "test", "modifiers": {},
+            "models": [{"ids": ["x-1"], "data_residency": False, "prices": [
+                # Deliberately out of date order: the row in force is chosen by date,
+                # not by position in the list.
+                {"from": "2026-09-01", "output": 20, **row},
+                {"from": "2026-01-01", "output": 10, **row}]}]}
+
+
+def test_normalize_model():
+    assert costs.normalize_model("anthropic/claude-opus-4-5-20251101") == "claude-opus-4-5"
+    assert costs.normalize_model("claude-sonnet-4.6") == "claude-sonnet-4-6"
+    assert costs.normalize_model("Claude-Fable-5-2[1m]") == "claude-fable-5-2"
+    assert costs.normalize_model("gpt-5.5") == "gpt-5.5"
+    print("  ok  normalize_model: provider prefix, date suffix, [1m], claude dots")
+
+
+def test_exact_prices_current_claude_models():
+    assert costs.price_event(_ev("claude-fable-5-2", input_tokens=M, output_tokens=M)) == 48.0
+    assert costs.price_event(_ev("claude-fable-5-2", cache_read_tokens=M)) == 0.20
+    assert costs.price_event(_ev("claude-opus-5-5", cache_write_5m_tokens=M, cache_write_1h_tokens=M)) == 13.0
+    assert costs.price_event(_ev("claude-sonnet-5-5", cache_read_tokens=M)) == 0.10
+    assert costs.price_event(_ev("claude-fable-5", cache_read_tokens=M)) == 1.0
+    print("  ok  price_event: exact list prices, 5m and 1h cache writes priced apart")
+
+
+def test_unknown_model_is_unpriced():
+    assert costs.price_event(_ev("claude-fable-6", output_tokens=M)) is None
+    assert costs.price_event(_ev("claude-opus", output_tokens=M)) is None      # no family fallback
+    assert costs.price_event(_ev("<synthetic>")) is None
+    print("  ok  price_event: unknown model is None, never a neighbouring model's rate")
+
+
+def test_haiku_5_5_prompt_tier_is_per_request():
+    small = _ev("claude-haiku-5-5", input_tokens=50_000, cache_read_tokens=50_000, output_tokens=M)
+    large = _ev("claude-haiku-5-5", input_tokens=50_000, cache_read_tokens=50_001, output_tokens=M)
+    assert round(costs.price_event(small), 4) == round(0.05 * 0.10 + 0.05 * 0.01 + 0.50, 4)
+    assert round(costs.price_event(large), 4) == round(0.05 * 0.50 + 0.050001 * 0.05 + 2.50, 4)
+    print("  ok  price_event: Haiku 5.5 prompt tier chosen per request at 100,000 tokens")
+
+
+def test_modifiers():
+    base = costs.price_event(_ev("claude-opus-5-5", output_tokens=M))                       # 20.0
+    assert costs.price_event(_ev("claude-opus-5-5", output_tokens=M, speed="fast")) == 40.0
+    assert costs.price_event(_ev("claude-opus-5-5", output_tokens=M, service_tier="batch")) == 10.0
+    assert round(costs.price_event(_ev("claude-opus-5-5", output_tokens=M, inference_geo="us")), 6) == 22.0
+    assert costs.price_event(_ev("claude-opus-4-5", output_tokens=M, inference_geo="us")) == 25.0   # pre-4.6: no uplift
+    assert costs.price_event(_ev("claude-opus-5-5", output_tokens=M, web_search_requests=3)) == base + 0.03
+    print("  ok  price_event: fast, batch, US inference (4.6+ only) and web search modifiers")
+
+
+def test_dated_price_picks_row_in_force():
+    p = _two_row_pricing()
+    assert costs.price_event(_ev("x-1", output_tokens=M, ts="2026-08-31T23:59:59Z"), p) == 10.0
+    assert costs.price_event(_ev("x-1", output_tokens=M, ts="2026-09-01T00:00:00Z"), p) == 20.0
+    assert costs.price_event(_ev("x-1", output_tokens=M, ts="2025-12-31T00:00:00Z"), p) is None   # before any row
+    print("  ok  price_event: the price row in force on the event's date is used")
+
+
+def test_split_cache_write():
+    assert costs.split_cache_write({"cache_creation_input_tokens": 150,
+        "cache_creation": {"ephemeral_5m_input_tokens": 100, "ephemeral_1h_input_tokens": 50}}) == (100, 50)
+    assert costs.split_cache_write({"cache_creation_input_tokens": 150}) == (150, 0)   # no breakdown: 5-minute
+    assert costs.split_cache_write({}) == (0, 0)
+    print("  ok  split_cache_write: per-lifetime breakdown, else all 5-minute")
 
 
 if __name__ == "__main__":

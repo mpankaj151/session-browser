@@ -1762,7 +1762,7 @@ def _model_key(info: dict) -> str:
     then buckets that message's spend under "unknown/unknown" rather than losing it.
 
     A provider-less model keeps its bare name rather than gaining an empty prefix, so
-    pricing.json's alias matching still has something clean to match."""
+    pricing.json's exact-id matching still has something clean to match."""
     # Newer shape: the ids sit directly on the message.
     model = info.get("modelID") or ""
     provider = info.get("providerID") or ""

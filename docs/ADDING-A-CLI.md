@@ -107,7 +107,7 @@ system is source-agnostic, but a handful of per-source registrations exist and
 | Site | If missed |
 |---|---|
 | `scripts/compute-costs.py` `_EXTRACTORS[name]` → `(totals, per_model)` or `(totals, per_model, cost_usd)` when the source already knows the true spend | token columns stay NULL, cost 0 forever |
-| `pricing.json` aliases (substring match) for models you price yourself | unknown model ⇒ `cost_usd = 0.0` + a stderr line |
+| `pricing.json` `models[].ids`: the exact model id (as `costs.normalize_model()` spells it) for models you price yourself — no substring or family matching | unknown model ⇒ its tokens count as $0 (a session with nothing priced keeps its stored cost) + a stderr line |
 | `scripts/extract-reasoning.py` `_EXTRACTORS[name]` + `reasoning.extract_<name>()` | **no decision trail AND no raw-archive copy → never restorable** |
 | `watch_roots()` when your config key is not `projects_dir` / `state_dir` / `sessions_dir` | indexed on backfill, **never watched**, no log line |
 | `session_id_for_path(p) == parse_header(p).session_id` | `prune-sessions.py` archives every row whose ids disagree |

@@ -23,8 +23,8 @@ a 2-tuple `(totals, per_model)` means "here are the tokens, you price them", whi
 OpenCode returns a 3-tuple whose third element is the real spend it recorded itself.
 
 Two rules that keep the numbers honest:
-  * A model with no pricing alias is LOUD (a stderr line naming it) and priced at $0 —
-    never quietly mapped to a similar-looking tier.
+  * A model pricing.json does not list by its exact id is LOUD (a stderr line naming
+    it) and priced at $0 — never quietly mapped to a similar-looking model's rate.
   * A session that could not be priced at all never overwrites a cost already in the
     database with 0. The UPDATE uses COALESCE(?, cost_usd) with a NULL parameter, which
     is SQL for "keep whatever is already there". Otherwise one pricing.json typo, or one
@@ -40,6 +40,7 @@ import argparse
 import json
 import sys
 from collections import defaultdict
+from datetime import datetime, timezone
 from pathlib import Path
 
 # Scripts run directly, not as a package: put the repo root on the import path first.
@@ -47,6 +48,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import costs  # noqa: E402
 import indexer  # noqa: E402
+from usage import UsageEvent  # noqa: E402
 from sources.registry import build_source_registry  # noqa: E402
 
 
@@ -92,13 +94,13 @@ def _usage_claude(path: Path) -> tuple[dict, dict]:
             if not isinstance(usage, dict):
                 continue
             model = msg.get("model", "") or ""
-            # Vendor key names -> this tool's four canonical names. cache_creation may be
-            # an int or a dict of per-lifetime sub-counts, hence the helper.
+            # Vendor key names -> this tool's four canonical names. Cache writes come
+            # split by lifetime (5m / 1h); this per-session tally still sums them.
             mapped = {
                 "input": int(usage.get("input_tokens", 0) or 0),
                 "output": int(usage.get("output_tokens", 0) or 0),
                 "cache_read": int(usage.get("cache_read_input_tokens", 0) or 0),
-                "cache_write": costs.coerce_cache_write(usage.get("cache_creation_input_tokens")),
+                "cache_write": sum(costs.split_cache_write(usage)),
             }
             for k, v in mapped.items():
                 totals[k] += v
@@ -312,14 +314,27 @@ def process(path: Path, adapter, conn) -> dict | None:
         pricing = costs.load_pricing()
         total_cost = 0.0
         priced_any = False
+        # Each model's session totals are priced as one usage event. Interim: the per-
+        # session tally has no per-request detail, so every cache write counts as
+        # 5-minute, the session's last activity (else today) dates the price, and a
+        # prompt-size tier sees the whole session's prompt. Pricing real per-response
+        # events replaces this.
+        day = (header.last_activity or header.start_time
+               or datetime.now(timezone.utc).strftime("%Y-%m-%d"))
         for model, toks in per_model.items():
-            if costs.tier_for_model(model, pricing) is None:
+            ev = UsageEvent(event_id="", session_id=header.session_id,
+                            cli_source=adapter.name, ts=day, model=model,
+                            input_tokens=toks.get("input", 0), output_tokens=toks.get("output", 0),
+                            cache_read_tokens=toks.get("cache_read", 0),
+                            cache_write_5m_tokens=toks.get("cache_write", 0))
+            usd = costs.price_event(ev, pricing)
+            if usd is None:
                 if any(toks.values()):
                     print(f"  ? unknown model '{model}' ({header.session_id[:8]}) — cost counted as $0; "
-                          f"add an alias for it in pricing.json", file=sys.stderr)
+                          f"add its exact id to pricing.json", file=sys.stderr)
                 continue
             priced_any = True
-            total_cost += costs.cost_usd(model, toks, pricing)
+            total_cost += usd
         if not priced_any:
             # Nothing in this session is priced (unknown model, or an unreadable
             # pricing.json): leave the stored cost alone rather than zero it.
