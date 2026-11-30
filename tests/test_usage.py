@@ -322,6 +322,44 @@ def test_claude_modifier_fields_are_captured():
     print("  ok  extract_claude: speed, service tier, inference geo and web searches captured")
 
 
+def test_claude_malformed_numbers_and_nesting_are_skipped():
+    root = Path(tempfile.mkdtemp())
+    # json.loads accepts NaN / Infinity / 1e400 (float nan, inf); int() of them raises.
+    bad = ['{"type":"assistant","message":{"id":"msg_N","usage":{"output_tokens":NaN}}}\n',
+           '{"type":"assistant","message":{"id":"msg_I","usage":'
+           '{"cache_creation_input_tokens":Infinity}}}\n',
+           '{"type":"assistant","message":{"id":"msg_E","usage":{"output_tokens":1e400}}}\n',
+           # Nested deeply enough that json.loads raises RecursionError.
+           '{"type":"assistant","usage":' + "[" * 100_000 + "]" * 100_000 + "}\n"]
+    main = _write_jsonl(root / "proj" / "S.jsonl", [_asst("msg_A", {"output_tokens": 1})],
+                        tail="".join(bad) + json.dumps(_asst("msg_B", {"output_tokens": 2})) + "\n")
+    evs = extract_claude(main, "S")
+    assert [(e.event_id, e.output_tokens) for e in evs] == [("msg_A", 1), ("msg_B", 2)], evs
+    print("  ok  extract_claude: NaN, Infinity, 1e400 and over-deep lines are skipped, not raised")
+
+
+def test_claude_non_string_text_fields_stored_empty():
+    root = Path(tempfile.mkdtemp())
+    rec = _asst("msg_A", {"output_tokens": 1, "speed": {"a": 1}, "service_tier": 3,
+                          "inference_geo": ["us"]})
+    rec["timestamp"], rec["requestId"] = 5, {"r": 1}
+    rec["message"]["model"] = 7
+    main = _write_jsonl(root / "proj" / "S.jsonl", [rec])
+    (a,) = extract_claude(main, "S")
+    assert (a.speed, a.service_tier, a.inference_geo, a.ts, a.request_id, a.model) == (
+        "", "", "", "", "", ""), a
+    print("  ok  extract_claude: non-string speed/tier/geo/timestamp/requestId/model stored as ''")
+
+
+def test_claude_same_id_in_main_and_subagent_is_one_event():
+    main = _main_file()
+    _write_jsonl(main.with_suffix("") / "subagents" / "agent-1.jsonl",
+                 [_asst("msg_B", {"output_tokens": 99})])
+    evs = [e for e in extract_claude(main, "S") if e.event_id == "msg_B"]
+    assert [(e.output_tokens, e.is_subagent) for e in evs] == [(99, True)], evs
+    print("  ok  extract_claude: an id in both main and subagent files is one event, subagent wins")
+
+
 if __name__ == "__main__":
     print("Session Browser cost-accounting tests")
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]

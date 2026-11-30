@@ -21,8 +21,17 @@ from usage import UsageEvent
 
 
 def _n(val) -> int:
-    """A token/request count as an int; 0 for None, a missing field or a non-number."""
+    """A token/request count as an int; 0 for None, a missing field or a non-number.
+
+    A non-finite float (json.loads accepts NaN, Infinity and 1e400) makes int() raise;
+    the caller skips such a record.
+    """
     return int(val) if isinstance(val, (int, float)) and not isinstance(val, bool) else 0
+
+
+def _s(val) -> str:
+    """A text field as a str; "" for null or any non-string value (a dict, a number)."""
+    return val if isinstance(val, str) else ""
 
 
 def _claude_file(path: Path, session_id: str, is_subagent: bool,
@@ -48,7 +57,9 @@ def _claude_file(path: Path, session_id: str, is_subagent: bool,
                     continue
                 try:
                     rec = json.loads(line)
-                except json.JSONDecodeError:
+                except (ValueError, RecursionError):
+                    # Invalid JSON (JSONDecodeError is a ValueError), or nesting deep
+                    # enough to exhaust the parser's recursion limit.
                     continue
                 if not isinstance(rec, dict) or rec.get("type") != "assistant":
                     continue
@@ -59,36 +70,43 @@ def _claude_file(path: Path, session_id: str, is_subagent: bool,
                 msg_id = msg.get("id")
                 if not isinstance(usage, dict) or not msg_id:
                     continue
-                model = msg.get("model") or ""
+                model = _s(msg.get("model"))
                 # "<synthetic>" records are errors Claude Code generates client-side (no
                 # API call was made); their usage is all zeros and nothing was billed.
                 if model == "<synthetic>":
                     continue
-                five, hour = costs.split_cache_write(usage)
                 stu = usage.get("server_tool_use")
-                # Only the top-level usage is read. Some records also carry
-                # usage.iterations[], whose entries repeat that same usage; adding them
-                # would double-count the response.
-                events[str(msg_id)] = UsageEvent(
-                    event_id=str(msg_id),
-                    session_id=session_id,
-                    cli_source="claude",
-                    ts=rec.get("timestamp") or "",
-                    model=model,
-                    request_id=rec.get("requestId") or "",
-                    is_subagent=is_subagent,
-                    input_tokens=_n(usage.get("input_tokens")),
-                    output_tokens=_n(usage.get("output_tokens")),
-                    cache_read_tokens=_n(usage.get("cache_read_input_tokens")),
-                    cache_write_5m_tokens=five,
-                    cache_write_1h_tokens=hour,
-                    # null in the transcript means "standard"; stored as "".
-                    speed=usage.get("speed") or "",
-                    service_tier=usage.get("service_tier") or "",
-                    inference_geo=usage.get("inference_geo") or "",
-                    web_search_requests=_n(stu.get("web_search_requests"))
-                    if isinstance(stu, dict) else 0,
-                )
+                # A non-finite count (NaN, Infinity, 1e400 all parse) makes int() raise
+                # here or inside split_cache_write; skip that one record rather than
+                # lose every event of the session.
+                try:
+                    five, hour = costs.split_cache_write(usage)
+                    # Only the top-level usage is read. Some records also carry
+                    # usage.iterations[], whose entries repeat that same usage; adding
+                    # them would double-count the response.
+                    event = UsageEvent(
+                        event_id=str(msg_id),
+                        session_id=session_id,
+                        cli_source="claude",
+                        ts=_s(rec.get("timestamp")),
+                        model=model,
+                        request_id=_s(rec.get("requestId")),
+                        is_subagent=is_subagent,
+                        input_tokens=_n(usage.get("input_tokens")),
+                        output_tokens=_n(usage.get("output_tokens")),
+                        cache_read_tokens=_n(usage.get("cache_read_input_tokens")),
+                        cache_write_5m_tokens=five,
+                        cache_write_1h_tokens=hour,
+                        # null in the transcript means "standard"; stored as "".
+                        speed=_s(usage.get("speed")),
+                        service_tier=_s(usage.get("service_tier")),
+                        inference_geo=_s(usage.get("inference_geo")),
+                        web_search_requests=_n(stu.get("web_search_requests"))
+                        if isinstance(stu, dict) else 0,
+                    )
+                except (ValueError, OverflowError, TypeError):
+                    continue
+                events[event.event_id] = event
     except OSError:
         # A read error part-way through keeps what was read before it.
         return
