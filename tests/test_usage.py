@@ -468,6 +468,154 @@ def test_record_session_none_without_extractor_or_header():
     print("  ok  record_session: None when no extractor module, no entry, or no header")
 
 
+# --- Task 4: Claude extractor ---
+import json  # noqa: E402
+
+from usage_extractors import EXTRACTORS, extract_claude  # noqa: E402
+
+
+def _asst(msg_id: str, usage: dict, model: str = "claude-opus-5-5",
+          ts: str = "2026-11-29T10:00:00Z", request_id: str = "req_1") -> dict:
+    """One Claude Code assistant transcript record carrying `usage`."""
+    return {"type": "assistant", "timestamp": ts, "requestId": request_id,
+            "message": {"id": msg_id, "model": model, "usage": usage,
+                        "content": [{"type": "text", "text": "hi"}]}}
+
+
+def _write_jsonl(path: Path, records: list, tail: str = "") -> Path:
+    """Write records as JSON Lines (creating parent dirs); `tail` is appended raw."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(r) + "\n" for r in records) + tail, encoding="utf-8")
+    return path
+
+
+_USAGE_A = {"input_tokens": 10, "output_tokens": 300, "cache_read_input_tokens": 1000,
+            "cache_creation_input_tokens": 150,
+            "cache_creation": {"ephemeral_5m_input_tokens": 100,
+                               "ephemeral_1h_input_tokens": 50}}
+
+
+def _main_file() -> Path:
+    """<tmp>/proj/S.jsonl: msg_A on three lines (thinking/text/tool_use, identical
+    usage, as Claude Code writes one line per content block) and msg_B on one line."""
+    root = Path(tempfile.mkdtemp())
+    return _write_jsonl(root / "proj" / "S.jsonl",
+                        [_asst("msg_A", _USAGE_A), _asst("msg_A", _USAGE_A),
+                         _asst("msg_A", _USAGE_A), _asst("msg_B", {"output_tokens": 7})])
+
+
+def test_claude_dedup_by_message_id():
+    main = _main_file()
+    evs = extract_claude(main, "S")
+    assert len(evs) == 2, evs
+    a = next(e for e in evs if e.event_id == "msg_A")
+    assert (a.input_tokens, a.output_tokens, a.cache_read_tokens,
+            a.cache_write_5m_tokens, a.cache_write_1h_tokens) == (10, 300, 1000, 100, 50), a
+    assert (a.session_id, a.cli_source, a.model, a.ts, a.request_id, a.is_subagent) == (
+        "S", "claude", "claude-opus-5-5", "2026-11-29T10:00:00Z", "req_1", False), a
+    assert (a.list_usd, a.price_version, a.source_usd) == (None, "", None), a
+    assert EXTRACTORS["claude"] is extract_claude
+    print("  ok  extract_claude: one event per message id, cache writes split by lifetime")
+
+
+def test_claude_last_line_wins_when_usage_differs():
+    root = Path(tempfile.mkdtemp())
+    main = _write_jsonl(root / "proj" / "S.jsonl",
+                        [_asst("msg_A", {"output_tokens": 5}),
+                         _asst("msg_A", {"output_tokens": 300})])
+    evs = extract_claude(main, "S")
+    assert [(e.event_id, e.output_tokens) for e in evs] == [("msg_A", 300)], evs
+    print("  ok  extract_claude: a later line for the same message id replaces the earlier")
+
+
+def test_claude_subagents_roll_into_parent():
+    main = _main_file()
+    sub = main.with_suffix("") / "subagents"
+    _write_jsonl(sub / "agent-1.jsonl", [_asst("msg_C", {"output_tokens": 1})])
+    _write_jsonl(sub / "workflows" / "w1" / "agent-2.jsonl", [_asst("msg_D", {"output_tokens": 2})])
+    _write_jsonl(sub / "workflows" / "w1" / "journal.jsonl", [_asst("msg_E", {"output_tokens": 3})])
+    (sub / "agent-1.meta.json").write_text(json.dumps(_asst("msg_F", {"output_tokens": 4})))
+    evs = extract_claude(main, "S")
+    ids = {e.event_id: e.is_subagent for e in evs}
+    assert ids == {"msg_A": False, "msg_B": False, "msg_C": True, "msg_D": True}, ids
+    assert {(e.session_id, e.cli_source) for e in evs} == {("S", "claude")}, evs
+    print("  ok  extract_claude: subagent transcripts roll into the parent; journals skipped")
+
+
+def test_claude_skips_synthetic_and_iterations():
+    root = Path(tempfile.mkdtemp())
+    it = {"output_tokens": 300, "input_tokens": 10}
+    main = _write_jsonl(root / "proj" / "S.jsonl", [
+        _asst("msg_X", {"input_tokens": 0, "output_tokens": 0}, model="<synthetic>"),
+        _asst("msg_A", {**it, "iterations": [dict(it), dict(it)]})])
+    evs = extract_claude(main, "S")
+    assert [(e.event_id, e.input_tokens, e.output_tokens) for e in evs] == [("msg_A", 10, 300)], evs
+    print("  ok  extract_claude: <synthetic> records skipped, usage.iterations never added")
+
+
+def test_partial_last_line_is_ignored():
+    root = Path(tempfile.mkdtemp())
+    main = _write_jsonl(root / "proj" / "S.jsonl", [_asst("msg_A", {"output_tokens": 300})],
+                        tail='{"type":"assistant","message":{"id":"msg_B","usage":{"outp')
+    evs = extract_claude(main, "S")
+    assert [(e.event_id, e.output_tokens) for e in evs] == [("msg_A", 300)], evs
+    assert extract_claude(root / "proj" / "missing.jsonl", "S") == []
+    print("  ok  extract_claude: a truncated last line or a missing file is skipped quietly")
+
+
+def test_claude_modifier_fields_are_captured():
+    root = Path(tempfile.mkdtemp())
+    main = _write_jsonl(root / "proj" / "S.jsonl", [
+        _asst("msg_A", {"output_tokens": 1, "speed": "fast", "service_tier": "standard",
+                        "inference_geo": "us", "server_tool_use": {"web_search_requests": 2}}),
+        _asst("msg_B", {"output_tokens": 1, "speed": None, "service_tier": None,
+                        "inference_geo": None, "server_tool_use": None})])
+    evs = {e.event_id: e for e in extract_claude(main, "S")}
+    a, b = evs["msg_A"], evs["msg_B"]
+    assert (a.speed, a.service_tier, a.inference_geo, a.web_search_requests) == (
+        "fast", "standard", "us", 2), a
+    assert (b.speed, b.service_tier, b.inference_geo, b.web_search_requests) == ("", "", "", 0), b
+    print("  ok  extract_claude: speed, service tier, inference geo and web searches captured")
+
+
+def test_claude_malformed_numbers_and_nesting_are_skipped():
+    root = Path(tempfile.mkdtemp())
+    # json.loads accepts NaN / Infinity / 1e400 (float nan, inf); int() of them raises.
+    bad = ['{"type":"assistant","message":{"id":"msg_N","usage":{"output_tokens":NaN}}}\n',
+           '{"type":"assistant","message":{"id":"msg_I","usage":'
+           '{"cache_creation_input_tokens":Infinity}}}\n',
+           '{"type":"assistant","message":{"id":"msg_E","usage":{"output_tokens":1e400}}}\n',
+           # Nested deeply enough that json.loads raises RecursionError.
+           '{"type":"assistant","usage":' + "[" * 100_000 + "]" * 100_000 + "}\n"]
+    main = _write_jsonl(root / "proj" / "S.jsonl", [_asst("msg_A", {"output_tokens": 1})],
+                        tail="".join(bad) + json.dumps(_asst("msg_B", {"output_tokens": 2})) + "\n")
+    evs = extract_claude(main, "S")
+    assert [(e.event_id, e.output_tokens) for e in evs] == [("msg_A", 1), ("msg_B", 2)], evs
+    print("  ok  extract_claude: NaN, Infinity, 1e400 and over-deep lines are skipped, not raised")
+
+
+def test_claude_non_string_text_fields_stored_empty():
+    root = Path(tempfile.mkdtemp())
+    rec = _asst("msg_A", {"output_tokens": 1, "speed": {"a": 1}, "service_tier": 3,
+                          "inference_geo": ["us"]})
+    rec["timestamp"], rec["requestId"] = 5, {"r": 1}
+    rec["message"]["model"] = 7
+    main = _write_jsonl(root / "proj" / "S.jsonl", [rec])
+    (a,) = extract_claude(main, "S")
+    assert (a.speed, a.service_tier, a.inference_geo, a.ts, a.request_id, a.model) == (
+        "", "", "", "", "", ""), a
+    print("  ok  extract_claude: non-string speed/tier/geo/timestamp/requestId/model stored as ''")
+
+
+def test_claude_same_id_in_main_and_subagent_is_one_event():
+    main = _main_file()
+    _write_jsonl(main.with_suffix("") / "subagents" / "agent-1.jsonl",
+                 [_asst("msg_B", {"output_tokens": 99})])
+    evs = [e for e in extract_claude(main, "S") if e.event_id == "msg_B"]
+    assert [(e.output_tokens, e.is_subagent) for e in evs] == [(99, True)], evs
+    print("  ok  extract_claude: an id in both main and subagent files is one event, subagent wins")
+
+
 if __name__ == "__main__":
     print("Session Browser cost-accounting tests")
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
