@@ -90,7 +90,7 @@ def test_schema_v3_tables_and_columns():
             "price_version", "premium_requests", "cost_computed_at"} <= cols, cols
     ev = {r[1] for r in conn.execute("PRAGMA table_info(usage_events)")}
     assert {"event_id", "cache_write_5m_tokens", "cache_write_1h_tokens",
-            "list_usd", "source_usd"} <= ev, ev
+            "list_usd", "source_usd", "is_aggregate"} <= ev, ev
     assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
     print("  ok  schema v3: usage_events table, cost provenance columns, user_version=3")
 
@@ -210,6 +210,262 @@ def test_split_cache_write():
     assert costs.split_cache_write({"cache_creation_input_tokens": 150}) == (150, 0)   # no breakdown: 5-minute
     assert costs.split_cache_write({}) == (0, 0)
     print("  ok  split_cache_write: per-lifetime breakdown, else all 5-minute")
+
+
+# --- Task 3: event store and roll-up ---
+import json  # noqa: E402
+import types  # noqa: E402
+
+import usage  # noqa: E402
+
+
+def _db_with_session(sid: str = "s1", cli_source: str = "claude") -> sqlite3.Connection:
+    """A migrated temp registry holding one bare `sessions` row for the roll-up to fill."""
+    conn = _temp_db()
+    conn.execute("INSERT INTO sessions (session_id, cli_source) VALUES (?, ?)", (sid, cli_source))
+    return conn
+
+
+def _stored(event_id, model, sid="s1", **kw):
+    """A usage event for session `sid`, priced the way record_session prices it."""
+    kw.setdefault("ts", "2026-11-29T10:00:00Z")
+    ev = UsageEvent(event_id=event_id, session_id=sid, cli_source="claude", model=model, **kw)
+    ev.list_usd = costs.price_event(ev)
+    ev.price_version = costs.load_pricing()["version"]
+    return ev
+
+
+_SUBSCRIPTION = {"mode": "subscription", "cost_provider": "computed"}
+
+
+def _one(conn, sql, params=()):
+    """One row as a plain tuple (indexer.connect() hands back sqlite3.Row objects)."""
+    return tuple(conn.execute(sql, params).fetchone())
+
+
+def _session_row(conn, sid, *cols):
+    return _one(conn, f"SELECT {', '.join(cols)} FROM sessions WHERE session_id = ?", (sid,))
+
+
+def test_replace_then_rollup_sums_and_prices():
+    conn = _db_with_session()
+    events = [_stored("e1", "claude-fable-5-2", output_tokens=M),
+              _stored("e2", "claude-opus-5-5", output_tokens=M, cache_write_1h_tokens=M)]
+    assert usage.replace_session_events(conn, "s1", events) == 2
+    r = usage.rollup_session(conn, "s1", _SUBSCRIPTION)
+    assert r["output_tokens"] == 2_000_000, r
+    assert r["cache_write_tokens"] == 1_000_000, r
+    assert r["cache_write_1h_tokens"] == 1_000_000, r
+    assert r["cost_usd"] == 68.0, r                      # 40 + 20 + 8
+    assert r["cost_complete"] == 1, r
+    assert r["model_used"] in json.loads(r["models_used"]), r
+    assert json.loads(r["models_used"]) == ["claude-fable-5-2", "claude-opus-5-5"], r
+    assert r["price_version"] == "2026-11-29", r
+    row = _session_row(conn, "s1", "output_tokens", "cache_write_tokens",
+                       "cache_write_1h_tokens", "cost_usd", "cost_complete", "price_version",
+                       "cost_computed_at")
+    assert row[:6] == (2_000_000, 1_000_000, 1_000_000, 68.0, 1, "2026-11-29"), row
+    assert row[6] and row[6].endswith("Z"), row
+    print("  ok  roll-up: sums tokens, prices from stored events, writes the session row")
+
+
+def test_rollup_flags_incomplete():
+    conn = _db_with_session()
+    usage.replace_session_events(conn, "s1", [
+        _stored("e1", "claude-opus-5-5", output_tokens=M),
+        _stored("e2", "claude-fable-6", output_tokens=M)])     # not in pricing.json
+    r = usage.rollup_session(conn, "s1", _SUBSCRIPTION)
+    assert (r["cost_usd"], r["cost_complete"]) == (20.0, 0), r
+    assert _session_row(conn, "s1", "cost_usd", "cost_complete") == (20.0, 0)
+    print("  ok  roll-up: an unpriced event with tokens makes the session incomplete")
+
+
+def test_empty_extraction_keeps_existing_events():
+    conn = _db_with_session()
+    usage.replace_session_events(conn, "s1", [_stored("e1", "claude-opus-5-5", output_tokens=M),
+                                              _stored("e2", "claude-opus-5-5", output_tokens=M)])
+    assert usage.replace_session_events(conn, "s1", []) == 2
+    n = conn.execute("SELECT COUNT(*) FROM usage_events WHERE session_id = 's1'").fetchone()[0]
+    assert n == 2, n
+    print("  ok  event store: an empty extraction keeps the events already stored")
+
+
+def test_event_shared_by_two_sessions_is_stored_once():
+    conn = _db_with_session("A")
+    conn.execute("INSERT INTO sessions (session_id) VALUES ('B')")
+    usage.replace_session_events(conn, "A", [_stored("e1", "claude-opus-5-5", "A", output_tokens=1),
+                                             _stored("e2", "claude-opus-5-5", "A", output_tokens=1)])
+    b_events = [_stored("e2", "claude-opus-5-5", "B", output_tokens=1),
+                _stored("e3", "claude-opus-5-5", "B", output_tokens=1)]
+    for _ in range(2):          # re-storing B does not change ownership
+        assert usage.replace_session_events(conn, "B", b_events) == 1
+        assert conn.execute("SELECT COUNT(*) FROM usage_events").fetchone()[0] == 3
+        owner = _one(conn, "SELECT session_id FROM usage_events WHERE event_id = 'e2'")
+        assert owner == ("A",), owner
+    print("  ok  event store: an event two sessions share is stored once, owned by the first")
+
+
+def test_billing_basis_matrix():
+    cases = [({"mode": "subscription", "cost_provider": "computed"}, (None, "subscription")),
+             ({"mode": "free", "cost_provider": "computed"}, (0.0, "free")),
+             ({"mode": "api", "cost_provider": "computed"}, (20.0, "list-price")),
+             ({"mode": "api", "cost_provider": "source"}, (0.0185, "source"))]
+    for billing, want in cases:
+        conn = _db_with_session()
+        usage.replace_session_events(conn, "s1", [
+            _stored("e1", "claude-opus-5-5", output_tokens=M, source_usd=0.0185)])
+        r = usage.rollup_session(conn, "s1", billing)
+        assert r["cost_usd"] == 20.0, (billing, r)
+        assert (r["cost_billed_usd"], r["cost_basis"]) == want, (billing, r)
+        assert _session_row(conn, "s1", "cost_billed_usd", "cost_basis") == want, billing
+    print("  ok  roll-up: billed figure and cost basis follow the billing mode")
+
+
+def test_default_billing():
+    assert usage.default_billing("opencode") == {"mode": "api", "cost_provider": "source"}
+    for src in ("claude", "codex", "copilot"):
+        assert usage.default_billing(src) == {"mode": "subscription", "cost_provider": "computed"}
+    print("  ok  default_billing: OpenCode bills from its own record, the rest are subscriptions")
+
+
+def test_rollup_with_no_events_leaves_row_alone():
+    """A session with no stored events has nothing to roll up: writing zero tokens and a
+    NULL cost over a figure an earlier pass wrote would lose a value the row had."""
+    conn = _db_with_session()
+    conn.execute("UPDATE sessions SET output_tokens = 5, cost_usd = 1.5, cost_basis = 'legacy'")
+    assert usage.rollup_session(conn, "s1", _SUBSCRIPTION) == {}
+    assert _session_row(conn, "s1", "output_tokens", "cost_usd", "cost_basis") == (5, 1.5, "legacy")
+    print("  ok  roll-up: a session with no events keeps its existing figures")
+
+
+def test_rollup_premium_requests_null_unless_reported():
+    conn = _db_with_session()
+    usage.replace_session_events(conn, "s1", [_stored("e1", "claude-opus-5-5", output_tokens=1)])
+    assert usage.rollup_session(conn, "s1", _SUBSCRIPTION)["premium_requests"] is None
+    usage.replace_session_events(conn, "s1", [
+        _stored("e1", "claude-opus-5-5", output_tokens=1, premium_requests=1.0),
+        _stored("e2", "claude-opus-5-5", output_tokens=1, premium_requests=0.5)])
+    assert usage.rollup_session(conn, "s1", _SUBSCRIPTION)["premium_requests"] == 1.5
+    print("  ok  roll-up: premium_requests summed, NULL when no event reports one")
+
+
+def test_aggregate_event_on_tiered_model_prices_at_first_tier():
+    day = "2026-11-29"
+    assert costs.has_prompt_tiers("claude-haiku-5-5", day) is True
+    assert costs.has_prompt_tiers("claude-opus-5-5", day) is False
+    assert costs.has_prompt_tiers("claude-fable-6", day) is False      # unknown model
+    per_request = _ev("claude-haiku-5-5", input_tokens=2 * M)
+    assert costs.price_event(per_request) == 1.0                       # top tier
+    aggregate = _ev("claude-haiku-5-5", input_tokens=2 * M, is_aggregate=True)
+    assert costs.price_event(aggregate) == 0.2                         # first tier: lower bound
+    print("  ok  price_event: an aggregate event on a tiered model prices at the first tier")
+
+
+def test_aggregate_event_on_flat_model_is_unchanged():
+    assert costs.price_event(_ev("claude-opus-5-5", output_tokens=M)) == 20.0
+    assert costs.price_event(_ev("claude-opus-5-5", output_tokens=M, is_aggregate=True)) == 20.0
+    print("  ok  price_event: an aggregate event on a flat-priced model prices as usual")
+
+
+def test_rollup_marks_aggregate_tiered_session_incomplete():
+    conn = _db_with_session()
+    usage.replace_session_events(conn, "s1", [
+        _stored("e1", "claude-haiku-5-5", input_tokens=2 * M, is_aggregate=True)])
+    r = usage.rollup_session(conn, "s1", _SUBSCRIPTION)
+    assert (r["cost_usd"], r["cost_complete"]) == (0.2, 0), r
+    assert _session_row(conn, "s1", "cost_usd", "cost_complete") == (0.2, 0)
+    stored = _one(conn, "SELECT is_aggregate FROM usage_events WHERE event_id = 'e1'")
+    assert stored == (1,), stored
+    print("  ok  roll-up: an aggregate event on a tiered model leaves the cost a lower bound")
+
+
+def test_rollup_keeps_aggregate_flat_session_complete():
+    conn = _db_with_session()
+    usage.replace_session_events(conn, "s1", [
+        _stored("e1", "claude-opus-5-5", output_tokens=M, is_aggregate=True)])
+    r = usage.rollup_session(conn, "s1", _SUBSCRIPTION)
+    assert (r["cost_usd"], r["cost_complete"]) == (20.0, 1), r
+    print("  ok  roll-up: an aggregate event on a flat-priced model stays complete")
+
+
+class _FakeHeader:
+    def __init__(self, session_id):
+        self.session_id = session_id
+
+
+class _FakeAdapter:
+    """Just the two members record_session uses: .name and .parse_header(path)."""
+    def __init__(self, name, session_id="s1"):
+        self.name = name
+        self._sid = session_id
+
+    def parse_header(self, path):
+        return _FakeHeader(self._sid) if self._sid else None
+
+
+def _with_extractors(extractors, fn):
+    """Run fn() with `usage_extractors` replaced by a fake module (or, for None, made
+    unimportable), restoring whatever was there afterwards."""
+    saved = sys.modules.get("usage_extractors", _MISSING)
+    if extractors is None:
+        sys.modules["usage_extractors"] = None          # import raises ModuleNotFoundError
+    else:
+        fake = types.ModuleType("usage_extractors")
+        fake.EXTRACTORS = extractors
+        sys.modules["usage_extractors"] = fake
+    try:
+        return fn()
+    finally:
+        if saved is _MISSING:
+            sys.modules.pop("usage_extractors", None)
+        else:
+            sys.modules["usage_extractors"] = saved
+
+
+_MISSING = object()
+
+
+def test_record_session_extracts_prices_stores_and_rolls_up():
+    seen = []
+
+    def extract(path, session_id):
+        seen.append((path, session_id))
+        return [UsageEvent(event_id="e1", session_id=session_id, cli_source="claude",
+                           ts="2026-11-29T10:00:00Z", model="claude-opus-5-5", output_tokens=M)]
+
+    conn = _db_with_session()
+    p = Path("/nonexistent/s1.jsonl")
+    r = _with_extractors({"claude": extract},
+                         lambda: usage.record_session(p, _FakeAdapter("claude"), conn))
+    assert seen == [(p, "s1")], seen
+    assert (r["cost_usd"], r["cost_basis"], r["cost_billed_usd"]) == (20.0, "subscription", None), r
+    ev = _one(conn, "SELECT list_usd, price_version FROM usage_events")
+    assert ev == (20.0, "2026-11-29"), ev
+    print("  ok  record_session: extract, price, store and roll up one session")
+
+
+def test_record_session_default_billing_follows_source():
+    def extract(path, session_id):
+        return [UsageEvent(event_id="o1", session_id=session_id, cli_source="opencode",
+                           ts="2026-11-29T10:00:00Z", model="claude-opus-5-5",
+                           output_tokens=M, source_usd=0.0185)]
+
+    conn = _db_with_session("o1s", "opencode")
+    r = _with_extractors({"opencode": extract},
+                         lambda: usage.record_session(Path("x"), _FakeAdapter("opencode", "o1s"), conn))
+    assert (r["cost_billed_usd"], r["cost_basis"]) == (0.0185, "source"), r
+    print("  ok  record_session: billing=None uses the source's default billing")
+
+
+def test_record_session_none_without_extractor_or_header():
+    conn = _db_with_session()
+    p = Path("x")
+    assert _with_extractors(None, lambda: usage.record_session(p, _FakeAdapter("claude"), conn)) is None
+    assert _with_extractors({}, lambda: usage.record_session(p, _FakeAdapter("claude"), conn)) is None
+    never = {"claude": lambda path, sid: (_ for _ in ()).throw(AssertionError("extracted"))}
+    assert _with_extractors(never, lambda: usage.record_session(p, _FakeAdapter("claude", None), conn)) is None
+    assert conn.execute("SELECT COUNT(*) FROM usage_events").fetchone()[0] == 0
+    print("  ok  record_session: None when no extractor module, no entry, or no header")
 
 
 if __name__ == "__main__":

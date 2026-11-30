@@ -10,10 +10,20 @@ docs/GLOSSARY.md for the token kinds.
 This module defines the record (`UsageEvent`); costs.price_event() turns one into a list
 price in USD. Each field maps onto a column of the `usage_events` table that
 scripts/migrate-db.py creates.
+
+It also owns that table's writes and the session figures derived from it:
+  * replace_session_events() stores one session's events;
+  * rollup_session() sums them onto the session's `sessions` row — tokens, models, the
+    list-price cost, whether that cost is complete, and the billed figure and its basis;
+  * record_session() does the whole pass for one transcript: extract, price, store, roll up.
+None of them commits; the caller owns the transaction.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+import json
+from dataclasses import asdict, dataclass, fields
+from datetime import datetime, timezone
+from pathlib import Path
 
 
 @dataclass
@@ -55,3 +65,200 @@ class UsageEvent:
     price_version: str = ""
     # A cost the source recorded itself (OpenCode), kept as reported.
     source_usd: float | None = None
+    # True when this one record is a total covering many API requests — a source that
+    # reports only one figure per model for a whole session (Copilot). No single
+    # request's prompt size is known, so a prompt-size price tier cannot be chosen:
+    # costs.price_event() takes the first tier and rollup_session() marks the cost
+    # incomplete.
+    is_aggregate: bool = False
+
+
+# usage_events columns, in UsageEvent field order: the dataclass and the table are kept
+# one-to-one, so the insert is built from the fields rather than listed twice.
+_COLUMNS = tuple(f.name for f in fields(UsageEvent))
+_INSERT_SQL = (
+    f"INSERT INTO usage_events ({', '.join(_COLUMNS)}) "
+    f"VALUES ({', '.join(':' + c for c in _COLUMNS)}) "
+    # The same response can appear in two sessions' transcripts (a resumed or forked
+    # session replays its parent's history). The first session to store it keeps it, so
+    # it is counted once across the registry.
+    "ON CONFLICT(event_id) DO NOTHING"
+)
+
+
+def replace_session_events(conn, session_id: str, events: list[UsageEvent]) -> int:
+    """Store `events` as `session_id`'s usage, replacing what it had. Returns how many
+    rows the session owns afterwards.
+
+    An empty list changes nothing: an extraction that found no usage (a transcript cut
+    short, a format the extractor no longer reads) must not wipe events stored from an
+    earlier, fuller read. Otherwise the session's rows are deleted and the new ones
+    inserted; an event another session already owns stays with that session (see
+    _INSERT_SQL), so the count can be lower than len(events).
+    """
+    if events:
+        conn.execute("DELETE FROM usage_events WHERE session_id = ?", (session_id,))
+        # Stored under the session being written, whatever the event says: this call is
+        # what decides ownership (a subagent's events belong to the parent session).
+        conn.executemany(_INSERT_SQL, [{**asdict(ev), "session_id": session_id}
+                                       for ev in events])
+    return conn.execute("SELECT COUNT(*) FROM usage_events WHERE session_id = ?",
+                        (session_id,)).fetchone()[0]
+
+
+def default_billing(source: str) -> dict:
+    """How a CLI's usage is billed when config says nothing: OpenCode runs on metered API
+    keys and records each message's cost itself, so its own figure is the billed one;
+    every other CLI runs under a flat subscription, where nothing is billed per session."""
+    if source == "opencode":
+        return {"mode": "api", "cost_provider": "source"}
+    return {"mode": "subscription", "cost_provider": "computed"}
+
+
+def _billed(billing: dict, cost_usd: float | None,
+            source_usd: float | None) -> tuple[float | None, str]:
+    """(cost_billed_usd, cost_basis) for a session under `billing`:
+
+      mode          cost_provider   cost_billed_usd       cost_basis
+      subscription  any             NULL                  'subscription'
+      free          any             0.0                   'free'
+      api           computed        cost_usd (list price) 'list-price'
+      api           source          sum of source_usd     'source'
+
+    Raises ValueError for any other combination rather than guess a figure.
+    """
+    mode, provider = billing.get("mode"), billing.get("cost_provider")
+    if mode == "subscription":
+        return None, "subscription"
+    if mode == "free":
+        return 0.0, "free"
+    if mode == "api" and provider == "computed":
+        return cost_usd, "list-price"
+    if mode == "api" and provider == "source":
+        return source_usd, "source"
+    raise ValueError(f"unknown billing {billing!r}")
+
+
+def _round(usd: float | None) -> float | None:
+    """A USD sum rounded as price_event rounds each event, so float noise from adding
+    many events never shows up as a stray last digit."""
+    return None if usd is None else round(usd, 6)
+
+
+def rollup_session(conn, session_id: str, billing: dict) -> dict:
+    """Recompute `session_id`'s figures from its stored usage events and write them onto
+    its `sessions` row. Returns the values written ({} when it has no events).
+
+      input/output/cache_read_tokens  sums over the events
+      cache_write_tokens              5-minute + 1-hour writes; cache_write_1h_tokens the
+                                      1-hour share alone
+      premium_requests                sum; NULL when no event reports one
+      models_used / model_used        sorted JSON array of the models seen; the one with
+                                      the most output tokens (ties: alphabetical first)
+      cost_usd                        sum of the priced events' list_usd; NULL if none
+      cost_complete                   1 unless an event with tokens is unpriced, or an
+                                      aggregate event sits on a model priced by prompt
+                                      size (its figure is then only a lower bound)
+      price_version                   the current pricing.json version
+      cost_computed_at                now, UTC
+      cost_billed_usd / cost_basis    by `billing` — see _billed()
+
+    cost_usd, cost_basis and cost_billed_usd are always written together, in one
+    statement: the nightly migration labels any row with a cost and no basis 'legacy',
+    and a billed figure left over from an earlier pass would contradict the new cost.
+
+    A session with no stored events is left untouched: zero tokens and a NULL cost would
+    overwrite figures an earlier pass wrote with a guess. Likewise models_used and
+    model_used are kept when no event names a model. Does not commit.
+    """
+    import costs   # here, not at the top: costs imports this module for UsageEvent
+
+    (n, inp, out, cache_read, cache_write, cache_1h, premium, list_sum, source_sum,
+     unpriced) = conn.execute(
+        "SELECT COUNT(*), SUM(input_tokens), SUM(output_tokens), SUM(cache_read_tokens), "
+        "SUM(cache_write_5m_tokens + cache_write_1h_tokens), SUM(cache_write_1h_tokens), "
+        "SUM(premium_requests), SUM(list_usd), SUM(source_usd), "
+        "SUM(list_usd IS NULL AND input_tokens + output_tokens + cache_read_tokens "
+        "    + cache_write_5m_tokens + cache_write_1h_tokens > 0) "
+        "FROM usage_events WHERE session_id = ?", (session_id,)).fetchone()
+    if not n:
+        return {}
+
+    by_model = conn.execute(
+        "SELECT model, SUM(output_tokens) FROM usage_events "
+        "WHERE session_id = ? AND model IS NOT NULL AND model != '' GROUP BY model",
+        (session_id,)).fetchall()
+    models = sorted(m for m, _ in by_model)
+    model_used = min(by_model, key=lambda r: (-r[1], r[0]))[0] if by_model else None
+
+    pricing = costs.load_pricing()
+    aggregate_tiered = any(
+        costs.has_prompt_tiers(model, day, pricing)
+        for model, day in conn.execute(
+            "SELECT DISTINCT model, substr(ts, 1, 10) FROM usage_events "
+            "WHERE session_id = ? AND is_aggregate = 1", (session_id,)))
+
+    cost_usd = _round(list_sum)
+    billed, basis = _billed(billing, cost_usd, _round(source_sum))
+    values = {
+        "input_tokens": inp, "output_tokens": out, "cache_read_tokens": cache_read,
+        "cache_write_tokens": cache_write, "cache_write_1h_tokens": cache_1h,
+        "premium_requests": premium,
+        "models_used": json.dumps(models) if models else None,
+        "model_used": model_used,
+        "cost_usd": cost_usd,
+        "cost_complete": 0 if (unpriced or aggregate_tiered) else 1,
+        "price_version": pricing.get("version", ""),
+        "cost_computed_at": datetime.now(timezone.utc).isoformat(
+            timespec="milliseconds").replace("+00:00", "Z"),
+        "cost_billed_usd": billed, "cost_basis": basis,
+    }
+    conn.execute(
+        "UPDATE sessions SET input_tokens = :input_tokens, output_tokens = :output_tokens, "
+        "cache_read_tokens = :cache_read_tokens, cache_write_tokens = :cache_write_tokens, "
+        "cache_write_1h_tokens = :cache_write_1h_tokens, "
+        "premium_requests = :premium_requests, "
+        "models_used = COALESCE(:models_used, models_used), "
+        "model_used = COALESCE(:model_used, model_used), "
+        "cost_usd = :cost_usd, cost_complete = :cost_complete, "
+        "price_version = :price_version, cost_computed_at = :cost_computed_at, "
+        "cost_billed_usd = :cost_billed_usd, cost_basis = :cost_basis "
+        "WHERE session_id = :session_id",
+        {**values, "session_id": session_id})
+    return values
+
+
+def record_session(path: Path, adapter, conn, billing: dict | None = None) -> dict | None:
+    """The full cost pass for one transcript: extract its usage events, price each one,
+    store them, and roll the session up. Returns rollup_session()'s values.
+
+    None — with nothing written — when there is no extractor for this CLI (the
+    usage_extractors module or its entry for adapter.name is absent) or the transcript's
+    header does not parse. `billing` defaults to default_billing(adapter.name).
+    Does not commit.
+    """
+    try:
+        # Imported here so this module works (and its tests run) without the extractor
+        # table; only the module itself being absent counts as "no extractor" — an
+        # import error inside it is a bug and propagates.
+        from usage_extractors import EXTRACTORS
+    except ModuleNotFoundError as e:
+        if e.name != "usage_extractors":
+            raise
+        return None
+    import costs   # here, not at the top: costs imports this module for UsageEvent
+
+    extract = EXTRACTORS.get(adapter.name)
+    if extract is None:
+        return None
+    header = adapter.parse_header(path)
+    if header is None:
+        return None
+    events = extract(path, header.session_id)
+    pricing = costs.load_pricing()
+    for ev in events:
+        ev.list_usd = costs.price_event(ev, pricing)
+        ev.price_version = pricing.get("version", "")
+    replace_session_events(conn, header.session_id, events)
+    return rollup_session(conn, header.session_id,
+                          billing if billing is not None else default_billing(adapter.name))

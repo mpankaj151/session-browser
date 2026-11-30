@@ -139,6 +139,31 @@ def _model_entry(model: str, pricing: dict) -> dict | None:
     return None
 
 
+def _row_in_force(model: str, day: str, pricing: dict | None) -> dict | None:
+    """The price row of `model` in force on UTC date `day`: the one with the latest
+    "from" on or before it. None for an unknown model, an empty day, or a day before
+    every row."""
+    pricing = pricing if pricing is not None else load_pricing()
+    entry = _model_entry(model, pricing)
+    if entry is None or not day:
+        return None
+    in_force = [r for r in entry.get("prices", []) if r.get("from", "") <= day]
+    if not in_force:
+        return None
+    return max(in_force, key=lambda r: r["from"])
+
+
+def has_prompt_tiers(model: str, day: str, pricing: dict | None = None) -> bool:
+    """True when `model`'s price on `day` depends on the size of each request's prompt
+    (its row in force holds "tiers"). False for flat-priced and unknown models alike.
+
+    The roll-up asks this about aggregate events: a total covering many requests cannot
+    say which tier each request fell in, so its price on such a model is a lower bound.
+    """
+    row = _row_in_force(model, day, pricing)
+    return bool(row and row.get("tiers"))
+
+
 def rates_for(model: str, day: str, prompt_tokens: int,
               pricing: dict | None = None) -> dict | None:
     """The five per-million rates for `model` on UTC date `day` ("YYYY-MM-DD"), or None.
@@ -155,14 +180,9 @@ def rates_for(model: str, day: str, prompt_tokens: int,
 
     None for an unknown model too; the caller decides what unpriced means.
     """
-    pricing = pricing if pricing is not None else load_pricing()
-    entry = _model_entry(model, pricing)
-    if entry is None or not day:
+    row = _row_in_force(model, day, pricing)
+    if row is None:
         return None
-    in_force = [r for r in entry.get("prices", []) if r.get("from", "") <= day]
-    if not in_force:
-        return None
-    row = max(in_force, key=lambda r: r["from"])
     tiers = row.get("tiers")
     if not tiers:
         return row
@@ -178,7 +198,8 @@ def price_event(ev: UsageEvent, pricing: dict | None = None) -> float | None:
 
     Order of operations, each step applied to the result of the one before:
       1. tokens at the rates of the price row and prompt tier in force (rates_for);
-         the prompt is input + cache read + cache writes of this request
+         the prompt is input + cache read + cache writes of this request — except for
+         an aggregate event (is_aggregate), which always takes the first tier
       2. x modifiers.fast              when speed == "fast"
       3. x modifiers.batch             when service_tier == "batch"
       4. x modifiers.inference_geo_us  when inference_geo == "us" AND the model has
@@ -193,8 +214,12 @@ def price_event(ev: UsageEvent, pricing: dict | None = None) -> float | None:
     entry = _model_entry(ev.model, pricing)
     if entry is None:
         return None
-    prompt = (ev.input_tokens + ev.cache_read_tokens
-              + ev.cache_write_5m_tokens + ev.cache_write_1h_tokens)
+    # An aggregate event sums many requests, so its token total says nothing about any
+    # one request's prompt. Pricing it as prompt size 0 selects the FIRST (cheapest) tier
+    # — a true lower bound; the roll-up marks such a session incomplete. Flat-priced
+    # models have no tiers, so this changes nothing for them.
+    prompt = 0 if ev.is_aggregate else (ev.input_tokens + ev.cache_read_tokens
+                                        + ev.cache_write_5m_tokens + ev.cache_write_1h_tokens)
     rates = rates_for(ev.model, (ev.ts or "")[:10], prompt, pricing)
     if rates is None:
         return None

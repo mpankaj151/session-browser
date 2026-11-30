@@ -108,6 +108,10 @@ import sbconfig  # noqa: E402
 #   price_version   which pricing.json snapshot list_usd came from.
 #   source_usd      the cost the CLI itself recorded for the call (OpenCode writes one per
 #                   message); NULL when the CLI records none.
+#   is_aggregate    1 when the row is one total covering many calls (Copilot reports only a
+#                   per-model total for a whole session). Its per-call prompt sizes are
+#                   unknown, so on a model whose price depends on prompt size it is priced
+#                   at the lowest tier and the session is marked incomplete.
 #   Indexed by session (the per-session roll-up) and by ts (date-range reports).
 #
 # The two indexes on session_artifacts exist because both hot lookups are "all rows for
@@ -163,7 +167,8 @@ CREATE TABLE IF NOT EXISTS usage_events (
     premium_requests REAL,         -- Copilot only
     list_usd REAL,                 -- NULL = could not be priced
     price_version TEXT,
-    source_usd REAL                -- cost the CLI itself recorded (OpenCode)
+    source_usd REAL,               -- cost the CLI itself recorded (OpenCode)
+    is_aggregate INTEGER NOT NULL DEFAULT 0   -- 1 = one total covering many calls
 );
 CREATE INDEX IF NOT EXISTS idx_usage_session ON usage_events(session_id);
 CREATE INDEX IF NOT EXISTS idx_usage_ts ON usage_events(ts);
