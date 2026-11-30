@@ -97,6 +97,19 @@ left unpriced and the session marked incomplete, never guessed. OpenCode session
 carry their own per-message USD for every provider; that recorded cost is shown
 as-is (cost basis "source"), even for models `pricing.json` does not list.
 
+**Upgrading to per-response costs.** After pulling this version:
+
+- Restart the UI (`sb stop`, then `sb ui`): a UI process started before the
+  upgrade keeps reading the old cost column.
+- The first nightly run re-costs every session that still has a transcript.
+  Claude figures change: each response is counted once, and subagent usage is
+  now included.
+- Sessions whose transcripts are gone keep their old figures, labelled as
+  computed by the old method (cost basis `legacy` in the registry). To
+  recompute them from the raw vault, run once:
+  `.venv/bin/python scripts/compute-costs.py --legacy-from-vault`
+- The registry grows (roughly double), because per-response usage is stored.
+
 Also available in the terminal: `sb stats` (today / 7d / 30d / all).
 
 ### Search everything, three ways

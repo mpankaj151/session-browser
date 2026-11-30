@@ -144,8 +144,9 @@ and modifiers (fast, batch, US inference, web search) included; an aggregate
 event takes the first tier. Each session row then carries `cost_usd` (list
 price), `cost_billed_usd` and `cost_basis` (`subscription`, `source` — the
 CLI's own recorded cost, as OpenCode's — `list-price`, `free`, or `legacy` for a
-pre-v3 figure not yet re-costed), and `cost_complete` = 0 when anything could not
-be priced; an unknown model is NULL, never $0 — except that a `legacy` row whose
+pre-v3 figure not yet re-costed; `list-price` and `free` are set by per-source
+billing, which arrives in a later release, so nothing writes them yet), and
+`cost_complete` = 0 when anything could not be priced; an unknown model is NULL, never $0 — except that a `legacy` row whose
 re-cost prices nothing keeps its old figure rather than lose it. Screens show
 `indexer.DISPLAY_COST`: the recorded cost for a `source` row (its list price if
 nothing was recorded), else `cost_usd`.
@@ -179,6 +180,8 @@ scripts/opencode-hook.py + plugins/opencode/        OpenCode plugin side
 scripts/render-job.py + launchd/ + systemd/         background-job templates
 reasoning.py + scripts/extract-reasoning.py        decision trails
 costs.py + scripts/compute-costs.py                tokens -> USD
+usage.py                                           usage events: store + roll up
+usage_extractors.py                                transcript -> usage events
 semsearch.py + scripts/embed-sessions.py           numpy cosine vector search
 redact.py                                          secret masking
 enrichment/                                         pluggable LLM summarizers
