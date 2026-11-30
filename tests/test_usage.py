@@ -774,6 +774,328 @@ def test_v2_registry_self_heals_through_connect():
     print("  ok  indexer.connect(): a v2 registry heals to v3 with indexes and cost labels")
 
 
+# --- Task 5: compute-costs on events, the temporary adapters, display compatibility ---
+import os  # noqa: E402
+import subprocess  # noqa: E402
+
+cc = _load_script("compute-costs")
+
+
+def _claude_fixture() -> Path:
+    """Task 4's fixture: msg_A on three lines, msg_B, and two subagent messages."""
+    main = _main_file()
+    sub = main.with_suffix("") / "subagents"
+    _write_jsonl(sub / "agent-1.jsonl", [_asst("msg_C", {"output_tokens": 1})])
+    _write_jsonl(sub / "workflows" / "w1" / "agent-2.jsonl", [_asst("msg_D", {"output_tokens": 2})])
+    return main
+
+
+def test_record_session_end_to_end_claude():
+    conn = _db_with_session("S")
+    r = usage.record_session(_claude_fixture(), _FakeAdapter("claude", "S"), conn)
+    # claude-opus-5-5 per million: input 4, output 20, cache read 0.20, 5m write 5, 1h write 8
+    msg_a = (10 * 4 + 300 * 20 + 1000 * 0.20 + 100 * 5 + 50 * 8) / M          # 0.00714
+    four = round(msg_a + (7 + 1 + 2) * 20 / M, 6)                             # 0.00734
+    six = round(3 * msg_a + (7 + 1 + 2) * 20 / M, 6)                          # what line-summing gave
+    assert four == 0.00734 and six != four
+    assert _session_row(conn, "S", "output_tokens", "cost_complete", "cost_usd", "cost_basis") == (
+        300 + 7 + 1 + 2, 1, four, "subscription")
+    assert (r["output_tokens"], r["cost_usd"]) == (310, four), r
+    subs = conn.execute("SELECT is_subagent, COUNT(*) FROM usage_events GROUP BY 1").fetchall()
+    assert [tuple(x) for x in subs] == [(0, 2), (1, 2)], subs
+    print("  ok  record_session end to end: 4 Claude messages priced once each, subagents in")
+
+
+def test_recompute_replaces_legacy_figure():
+    conn = _db_with_session("S")
+    conn.execute("UPDATE sessions SET cost_usd = 6013.52, cost_basis = 'legacy', cost_complete = 0")
+    usage.record_session(_claude_fixture(), _FakeAdapter("claude", "S"), conn)
+    basis, cost = _session_row(conn, "S", "cost_basis", "cost_usd")
+    assert basis != "legacy" and basis == "subscription" and cost == 0.00734, (basis, cost)
+    print("  ok  record_session: a legacy figure is replaced by the event-priced one")
+
+
+class _VaultAdapter:
+    """A ClaudeSource stand-in for the vault pass: parse_header on any file, nothing live."""
+    name = "claude"
+
+    def __init__(self, sid, live=()):
+        self._sid, self._live = sid, list(live)
+
+    def discover(self):
+        return iter(self._live)
+
+    def session_id_for_path(self, p):
+        return Path(p).stem
+
+    def parse_header(self, path):
+        from sources.base import SessionHeader
+        # As ClaudeSource does, the id is the file stem — which for a vault copy
+        # carries "@vN"; the vault pass must store the events under the row's id.
+        return SessionHeader(session_id=Path(path).stem, cli_source="claude",
+                             project_path=str(Path(path).parent), cwd="/x", folder_name="x",
+                             start_time="2026-11-29T09:00:00Z",
+                             last_activity="2026-11-29T10:00:00Z", first_message="hi",
+                             turn_count=1)
+
+
+def _with_archive(root: Path, fn):
+    saved = reasoning.ARCHIVE
+    reasoning.ARCHIVE = root
+    try:
+        return fn()
+    finally:
+        reasoning.ARCHIVE = saved
+
+
+import reasoning  # noqa: E402
+
+
+def test_legacy_row_without_transcript_or_vault_copy_stays_legacy():
+    conn = _db_with_session("gone")
+    conn.execute("UPDATE sessions SET cost_usd = 99.5, cost_basis = 'legacy', cost_complete = 0")
+    empty_vault = Path(tempfile.mkdtemp())
+    n = _with_archive(empty_vault, lambda: cc.recost_legacy_from_vault(
+        conn, {"claude": _VaultAdapter("gone")}))
+    assert n == 0, n
+    assert _session_row(conn, "gone", "cost_usd", "cost_basis", "cost_complete") == (99.5, "legacy", 0)
+    assert conn.execute("SELECT COUNT(*) FROM usage_events").fetchone()[0] == 0
+    print("  ok  --legacy-from-vault: no transcript and no vault copy -> the row stays legacy")
+
+
+def test_legacy_row_with_vault_copy_is_recomputed():
+    """The vault copy is named <sid>@vN.jsonl; its events must land on the row's session,
+    and a transcript that spawned a Task/Agent subagent stays incomplete (the vault holds
+    no subagent files)."""
+    vault = Path(tempfile.mkdtemp())
+    task = _asst("msg_T", {"output_tokens": 5})
+    task["message"]["content"] = [{"type": "tool_use", "id": "t1", "name": "Task", "input": {}}]
+    _write_jsonl(vault / "raw" / "2026" / "11" / "withtask@v2.jsonl", [task])
+    _write_jsonl(vault / "raw" / "2026" / "11" / "plain.jsonl", [_asst("msg_P", {"output_tokens": 5})])
+    conn = _db_with_session("withtask")
+    conn.execute("INSERT INTO sessions (session_id, cli_source) VALUES ('plain', 'claude')")
+    conn.execute("INSERT INTO sessions (session_id, cli_source) VALUES ('live', 'claude')")
+    conn.execute("UPDATE sessions SET cost_usd = 99.5, cost_basis = 'legacy', cost_complete = 0")
+    live = [Path("/proj/live.jsonl")]
+    n = _with_archive(vault, lambda: cc.recost_legacy_from_vault(
+        conn, {"claude": _VaultAdapter(None, live)}))
+    assert n == 2, n
+    got = {r[0]: tuple(r[1:]) for r in conn.execute(
+        "SELECT session_id, cost_usd, cost_basis, cost_complete FROM sessions")}
+    assert got == {"withtask": (0.0001, "subscription", 0), "plain": (0.0001, "subscription", 1),
+                   "live": (99.5, "legacy", 0)}, got
+    owners = {r[0] for r in conn.execute("SELECT session_id FROM usage_events")}
+    assert owners == {"withtask", "plain"}, owners
+    print("  ok  --legacy-from-vault: a vault copy re-costs its row; Task/Agent -> incomplete")
+
+
+def _mirror(path: Path, sid: str, models: dict, last_ms: int = 1_785_542_460_000) -> Path:
+    """A minimal OpenCode mirror file: line 1 header with stats.models, one message line."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    head = {"type": "session", "schema": 1,
+            "info": {"id": sid, "directory": "/Users/x/proj", "version": "1.18.15",
+                     "time": {"created": last_ms - 60_000, "updated": last_ms}},
+            "children": [],
+            "stats": {"turn_count": 1, "first_message": "hello", "title": None,
+                      "model_used": max(models, key=lambda k: models[k]["output"]),
+                      "models": models,
+                      "cost_usd": round(sum(m.get("cost") or 0 for m in models.values()), 6),
+                      "start_time": last_ms - 60_000, "last_activity": last_ms,
+                      "message_count": 2, "child_count": 0, "recognised_parts": 2}}
+    msg = {"type": "message", "session": sid, "info": {"id": "msg_1", "role": "user"},
+           "parts": [{"type": "text", "text": "hello"}]}
+    path.write_text(json.dumps(head) + "\n" + json.dumps(msg) + "\n")
+    return path
+
+
+def test_opencode_recorded_cost_survives_upgrade():
+    from sources.opencode import OpenCodeSource
+    sid = "ses_portkeyGlm0000000000000001"
+    conn = _v2_db_with_row(session_id=sid, cost_usd=0.0185, cli_source="opencode")
+    db_path = conn.execute("PRAGMA database_list").fetchone()[2]
+    conn.close()
+    conn = indexer.connect(db_path)                       # the self-heal migrates v2 -> v3
+    tmp = Path(tempfile.mkdtemp())
+    path = _mirror(tmp / "mirror" / f"{sid}.jsonl", sid, {"portkey/glm-5.1": {
+        "input": 120, "output": 900, "reasoning": 40, "cache_read": 5000, "cache_write": 300,
+        "cost": 0.0185}})
+    src = OpenCodeSource(data_dir=tmp / "data", mirror_dir=tmp / "mirror")
+    r = cc.process(path, src, conn)
+    conn.commit()
+    assert (r["cost_usd"], r["cost_billed_usd"], r["cost_basis"]) == (None, 0.0185, "source"), r
+    assert _session_row(conn, sid, "cost_usd", "cost_billed_usd", "cost_basis") == (
+        None, 0.0185, "source")
+    ev = _one(conn, "SELECT event_id, is_aggregate, source_usd, output_tokens, "
+                    "cache_write_5m_tokens FROM usage_events")
+    assert ev == (f"{sid}:portkey/glm-5.1", 1, 0.0185, 940, 300), ev
+    shown = _app_view(db_path)
+    assert [s["cost"]["usd"] for s in shown["sessions"]] == [0.0185], shown["sessions"]
+    assert abs(shown["usage"]["totals"]["cost"] - 0.0185) < 1e-9, shown["usage"]["totals"]
+    assert abs(shown["usage"]["by_source"][0]["cost"] - 0.0185) < 1e-9, shown["usage"]
+    print("  ok  OpenCode upgrade: no list price, the recorded 0.0185 is billed and displayed")
+
+
+def _app_view(db_path: str) -> dict:
+    """GET /api/sessions and /api/stats/timeseries from the real Flask app over db_path."""
+    spec = _ilu.spec_from_file_location("sb_app_usage", _REPO / "session-ui" / "app.py")
+    app = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(app)
+    orig = indexer.connect
+    indexer.connect = lambda *a, **k: orig(db_path)
+    try:
+        c = app.app.test_client()
+        return {"sessions": c.get("/api/sessions").get_json(),
+                "usage": c.get("/api/stats/timeseries").get_json()}
+    finally:
+        indexer.connect = orig
+
+
+def test_display_cost_prefers_the_source_figure():
+    conn = _db_with_session("a")
+    conn.executemany("INSERT INTO sessions (session_id, cli_source) VALUES (?, ?)",
+                     [("b", "opencode"), ("c", "claude")])
+    conn.execute("UPDATE sessions SET cost_usd = 2.0, cost_basis = 'subscription' WHERE session_id = 'a'")
+    conn.execute("UPDATE sessions SET cost_usd = 9.0, cost_billed_usd = 0.5, cost_basis = 'source' "
+                 "WHERE session_id = 'b'")
+    conn.execute("UPDATE sessions SET cost_usd = 3.0 WHERE session_id = 'c'")    # no basis yet
+    got = dict(conn.execute(f"SELECT session_id, {indexer.DISPLAY_COST} FROM sessions").fetchall())
+    assert got == {"a": 2.0, "b": 0.5, "c": 3.0}, got
+    print("  ok  DISPLAY_COST: the source's billed figure for 'source' rows, else cost_usd")
+
+
+def test_aggregate_openai_session_is_priced_at_first_tier_and_incomplete():
+    """A Copilot session reports one gpt-5.4 total for the whole session. Its prompt tier
+    per request is unknowable, so it is priced at the short-context rate (a lower bound)
+    and the session is marked incomplete."""
+    from sources.copilot import CopilotSource
+    sid = "c0ffee00-1111-4222-8333-444455556666"
+    root = Path(tempfile.mkdtemp())
+    d = root / "session-state" / sid
+    d.mkdir(parents=True)
+    (d / "workspace.yaml").write_text("cwd: /x\nname: t\ncreated_at: 2026-11-29T10:00:00Z\n"
+                                      "updated_at: 2026-11-29T10:05:00Z\n")
+    events = [{"type": "session.model_change", "data": {"newModel": "gpt-5.4"}},
+              {"type": "user.message", "data": {"content": "hi"}},
+              {"type": "session.shutdown", "data": {"modelMetrics": {"gpt-5.4": {"usage": {
+                  "inputTokens": 1_200_000, "outputTokens": 100_000, "cacheReadTokens": 0,
+                  "cacheWriteTokens": 0, "reasoningTokens": 0}}}}}]
+    path = d / "events.jsonl"
+    path.write_text("".join(json.dumps(e) + "\n" for e in events))
+    src = CopilotSource(root / "session-state")
+    conn = _db_with_session(sid, "copilot")
+    r = usage.record_session(path, src, conn)
+    ev = _one(conn, "SELECT event_id, is_aggregate, ts, list_usd FROM usage_events")
+    assert ev == (f"{sid}:gpt-5.4", 1, src.parse_header(path).last_activity, 4.5), ev
+    assert (r["cost_usd"], r["cost_complete"]) == (4.5, 0), r       # not 8.25
+    assert _session_row(conn, sid, "cost_usd", "cost_complete") == (4.5, 0)
+    print("  ok  aggregate gpt-5.4 session: priced at the first tier (4.50, not 8.25), incomplete")
+
+
+def test_codex_adapter_events():
+    rollout = [{"timestamp": "2026-08-01T10:00:00Z", "type": "session_meta",
+                "payload": {"id": "cx-1", "timestamp": "2026-08-01T10:00:00Z", "cwd": "/x"}},
+               {"timestamp": "2026-08-01T10:00:01Z", "type": "turn_context",
+                "payload": {"cwd": "/x", "model": "gpt-5.5"}},
+               {"timestamp": "2026-08-01T10:00:02Z", "type": "event_msg", "payload": {
+                   "type": "token_count", "info": {"total_token_usage": {
+                       "input_tokens": 1000, "cached_input_tokens": 400, "output_tokens": 250,
+                       "reasoning_output_tokens": 10}}}}]
+    p = _write_jsonl(Path(tempfile.mkdtemp()) / "r.jsonl", rollout)
+    (ev,) = EXTRACTORS["codex"](p, "cx-1")
+    assert (ev.event_id, ev.cli_source, ev.model, ev.is_aggregate, ev.ts) == (
+        "cx-1:gpt-5.5", "codex", "gpt-5.5", True, ""), ev
+    assert (ev.input_tokens, ev.output_tokens, ev.cache_read_tokens, ev.cache_write_5m_tokens,
+            ev.source_usd) == (600, 260, 400, 0, None), ev
+    assert EXTRACTORS["codex"](Path("/nonexistent.jsonl"), "cx-1") == []
+    print("  ok  codex adapter: one aggregate event per model, today's token arithmetic")
+
+
+def test_opencode_adapter_keeps_zero_and_missing_costs_apart():
+    sid = "ses_portkeyMix0000000000000001"
+    p = _mirror(Path(tempfile.mkdtemp()) / f"{sid}.jsonl", sid, {
+        "portkey/gpt-5.4": {"input": 10, "output": 5, "cost": 0.0},
+        "portkey/glm-5.1": {"input": 10, "output": 1}})
+    evs = {e.model: e for e in EXTRACTORS["opencode"](p, sid)}
+    assert evs["portkey/gpt-5.4"].source_usd == 0.0
+    assert evs["portkey/glm-5.1"].source_usd is None
+    assert all(e.is_aggregate and e.cli_source == "opencode" for e in evs.values()), evs
+    print("  ok  opencode adapter: a recorded $0 stays 0.0, a missing cost stays None")
+
+
+def _cost_pass_env(home: Path, config: str) -> dict:
+    (home / "config.toml").write_text(config)
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("XDG_DATA_HOME", "OPENCODE_DB", "CLAUDE_CONFIG_DIR", "CODEX_HOME")}
+    env.update({"HOME": str(home), "SB_CONFIG": str(home / "config.toml"),
+                "SB_DB": str(home / ".session-browser" / "registry.db")})
+    return env
+
+
+# config.toml as written before this plan: no per-source [billing.*], no cost_provider.
+_PRE_PLAN_CONFIG = """
+[billing]
+mode = "subscription"
+plan = "Max"
+monthly_usd = 200
+
+[enrichment]
+provider = "auto"
+
+[sources.claude]
+enabled = true
+"""
+
+
+def test_config_without_new_keys_runs_the_cost_pass():
+    home = Path(tempfile.mkdtemp())
+    proj = home / ".claude" / "projects" / "-x"
+    sid = "0a1b2c3d-1111-4222-8333-444455556666"
+    _write_jsonl(proj / f"{sid}.jsonl", [
+        {"type": "user", "cwd": "/x", "timestamp": "2026-11-29T10:00:00Z",
+         "promptSource": "typed", "message": {"role": "user", "content": "hello"}},
+        _asst("msg_A", _USAGE_A)])
+    env = _cost_pass_env(home, _PRE_PLAN_CONFIG)
+    db = home / ".session-browser" / "registry.db"
+    db.parent.mkdir(parents=True)
+    c = indexer.connect(db)
+    c.execute("INSERT INTO sessions (session_id, cli_source) VALUES (?, 'claude')", (sid,))
+    c.commit()
+    c.close()
+    p = subprocess.run([sys.executable, str(_REPO / "scripts" / "compute-costs.py")],
+                       env=env, capture_output=True, text=True, timeout=120)
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert "Traceback" not in p.stderr, p.stderr
+    assert "Sessions recorded: 1" in p.stdout and "incomplete: 0" in p.stdout, p.stdout
+    c = sqlite3.connect(db)
+    assert c.execute("SELECT cost_usd, cost_basis FROM sessions").fetchone() == (0.00714, "subscription")
+    print("  ok  compute-costs main(): a pre-plan config.toml runs the cost pass, exit 0")
+
+
+def test_main_reports_unpriced_models_once_each():
+    home = Path(tempfile.mkdtemp())
+    proj = home / ".claude" / "projects" / "-x"
+    env = _cost_pass_env(home, _PRE_PLAN_CONFIG)
+    db = home / ".session-browser" / "registry.db"
+    db.parent.mkdir(parents=True)
+    c = indexer.connect(db)
+    for i, sid in enumerate(("0a1b2c3d-1111-4222-8333-44445555666%d" % k for k in range(2))):
+        _write_jsonl(proj / f"{sid}.jsonl", [
+            {"type": "user", "cwd": "/x", "timestamp": "2026-11-29T10:00:00Z",
+             "promptSource": "typed", "message": {"role": "user", "content": "hello"}},
+            _asst(f"m{i}a", {"output_tokens": 1}, model="claude-fable-9"),
+            _asst(f"m{i}b", {"output_tokens": 1}, model="claude-fable-9")])
+        c.execute("INSERT INTO sessions (session_id, cli_source) VALUES (?, 'claude')", (sid,))
+    c.commit()
+    c.close()
+    p = subprocess.run([sys.executable, str(_REPO / "scripts" / "compute-costs.py")],
+                       env=env, capture_output=True, text=True, timeout=120)
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert "Sessions recorded: 2" in p.stdout and "incomplete: 2" in p.stdout, p.stdout
+    lines = [ln for ln in (p.stdout + p.stderr).splitlines() if "claude-fable-9" in ln]
+    assert len(lines) == 1 and "4 event" in lines[0], lines
+    print("  ok  compute-costs main(): one line per unpriced model with its event count")
+
+
 if __name__ == "__main__":
     print("Session Browser cost-accounting tests")
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]

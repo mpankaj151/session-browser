@@ -17,7 +17,7 @@ paths in config.toml); indexer.py, watcher.py, backfill.py, the MCP server and t
 shell helper then go through the SessionSource protocol. Everything here is READ-ONLY: no
 file under ~/.codex is written, and the `codex` binary is never executed (has_binary()
 is a UI hint for the Resume button, nothing more). reasoning.py and
-scripts/compute-costs.py import open_rollout()/ROLLOUT_ERRORS from here so that rollout
+usage_extractors.py import open_rollout()/ROLLOUT_ERRORS from here so that rollout
 I/O lives in exactly one place.
 
 Sessions: ~/.codex/sessions/YYYY/MM/DD/rollout-<ts>-<uuid>.jsonl
@@ -69,7 +69,8 @@ Other records, unchanged across dialects:
   - title: payload.type "thread_name_updated" (also ~/.codex/session_index.jsonl)
   - tokens: payload.type "token_count", payload.info.total_token_usage (cumulative)
     — a *token* is the word-piece unit models read and write in, and what vendors bill
-    by; scripts/compute-costs.py turns these counts into a dollar figure
+    by; scripts/compute-costs.py (via usage_extractors.py) turns these counts into a
+    dollar figure
 """
 from __future__ import annotations
 
@@ -189,7 +190,7 @@ def _rollout_errors() -> tuple:
     return errs
 
 
-# Public: scripts/compute-costs.py catches these around its own open_rollout() loop.
+# Public: usage_extractors.py (the cost pass) catches these around its own open_rollout() loop.
 ROLLOUT_ERRORS = _rollout_errors()
 
 
@@ -695,6 +696,6 @@ class CodexSource:
         return self.sessions_dir.exists() or self.archived_dir.exists()
 
 
-# open_rollout used to be private. reasoning.py and scripts/compute-costs.py now import
+# open_rollout used to be private. reasoning.py and usage_extractors.py now import
 # the public name; this alias keeps an older checkout or a stray import working.
 _open_rollout = open_rollout  # backwards-compatible alias

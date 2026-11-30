@@ -32,10 +32,10 @@ Matching is exact on purpose. There is no substring or family fallback: an id pr
 does not list is unpriced (None), never priced at a similar-looking model's rate. A new
 model release therefore shows up as a visible gap instead of a quietly wrong figure.
 
-Who uses this module: scripts/compute-costs.py walks every transcript and writes the USD
-figure into the registry; session-ui/app.py reads it back for its usage panels. Nothing
-here touches the network or the database — it is pure arithmetic over pricing.json, so it
-is cheap to call in a loop.
+Who uses this module: usage.record_session() — run over every transcript by
+scripts/compute-costs.py — prices each stored event with price_event() and rolls the
+session's figures up in the registry. Nothing here touches the network or the database —
+it is pure arithmetic over pricing.json, so it is cheap to call in a loop.
 
 Caveat worth repeating to a newcomer: under a flat monthly subscription no money is
 actually billed per session, so the figure is the public list-price *equivalent* and the

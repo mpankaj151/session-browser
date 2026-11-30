@@ -110,7 +110,7 @@ def _window(conn, label: str, sql_filter: str):
     Returns the formatted line; the caller prints it. Read-only.
     """
     row = conn.execute(
-        f"SELECT COUNT(*) c, COALESCE(SUM({_TOK}),0) t, COALESCE(SUM(cost_usd),0) cost "
+        f"SELECT COUNT(*) c, COALESCE(SUM({_TOK}),0) t, COALESCE(SUM({indexer.DISPLAY_COST}),0) cost "
         f"FROM sessions WHERE {indexer.VISIBLE} {sql_filter}"
     ).fetchone()
     return f"  {label:<8} {row['c']:>4} sessions   {_h(row['t']):>7} tok   {PFX}${row['cost']:>10,.2f}"
@@ -132,7 +132,8 @@ def _table(conn, title: str, col: str, expr: str, limit: int):
     own call sites; never pass user input. Prints directly; returns None.
     """
     rows = conn.execute(
-        f"SELECT {expr} AS k, COUNT(*) c, COALESCE(SUM({_TOK}),0) t, COALESCE(SUM(cost_usd),0) cost "
+        f"SELECT {expr} AS k, COUNT(*) c, COALESCE(SUM({_TOK}),0) t, "
+        f"COALESCE(SUM({indexer.DISPLAY_COST}),0) cost "
         f"FROM sessions WHERE {indexer.VISIBLE} GROUP BY k ORDER BY cost DESC LIMIT {limit}"
     ).fetchall()
     print(f"\n{_bold(title)}")

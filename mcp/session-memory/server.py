@@ -159,7 +159,8 @@ def get_session_summary(session_id: str) -> dict:
     try:
         r = conn.execute(
             "SELECT summary, title, topics, outcome, session_type, turn_count, "
-            "model_used, cost_usd FROM sessions WHERE session_id = ?", (session_id,)
+            f"model_used, {indexer.DISPLAY_COST} AS cost_usd FROM sessions "
+            "WHERE session_id = ?", (session_id,)
         ).fetchone()
         if not r:
             return {"error": "not found"}

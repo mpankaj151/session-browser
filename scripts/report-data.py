@@ -239,7 +239,10 @@ def build_report(conn, lo: date, hi: date, label: str,
     # Filtering by date in Python, not in SQL: the window is a range of LOCAL
     # calendar dates and the column is UTC text, so the comparison can only be made
     # after converting each row — and SQLite does not know the machine's zone.
-    for r in conn.execute(f"SELECT * FROM sessions WHERE {indexer.VISIBLE} ORDER BY start_time"):
+    # display_cost: indexer.DISPLAY_COST — list price, or a source-billed session's
+    # recorded cost (OpenCode), which has no list price for a model pricing.json lacks.
+    for r in conn.execute(f"SELECT *, {indexer.DISPLAY_COST} AS display_cost FROM sessions "
+                          f"WHERE {indexer.VISIBLE} ORDER BY start_time"):
         local = _local(r["start_time"], tz)
         if local and lo <= local.date() <= hi:
             rows.append((local, r))
@@ -276,7 +279,7 @@ def build_report(conn, lo: date, hi: date, label: str,
         # Notional under a flat subscription: the public list-price equivalent of
         # the session's tokens, not money actually billed. `cost_is_notional` in
         # the output says which reading applies.
-        cost += r["cost_usd"] or 0.0
+        cost += r["display_cost"] or 0.0
         day = local.strftime("%Y-%m-%d")
         active_days.add(day)
         # ISO week numbering: isocalendar() returns (year, week, weekday), and the

@@ -133,9 +133,20 @@ searchable by commit SHA.
 **Cost is notional under a subscription.** Token totals are real; the dollar
 figure is the public-API list-price equivalent. Under a flat plan (`[billing]
 mode = "subscription"`) it's shown with `≈` as an intensity signal, not money
-billed. `pricing.json` keeps one tier per model generation, matched by the
-longest substring alias (`opus-5` before `opus`); a model with no alias is
-priced at $0 with a stderr line and never overwrites a previously stored cost.
+billed. The unit priced is one *usage event* — one billed API response — stored
+in `usage_events` (`usage.py`): Claude Code responses are keyed by message id,
+so a response its transcript writes as several lines counts once, and subagent
+transcripts roll into the parent session. Codex, Copilot and OpenCode are, for
+now, one whole-session aggregate event per model. `costs.price_event()` matches
+the exact model id in `pricing.json` (no substring or family fallback) and takes
+the dated price row in force on the event's day, per-request prompt-size tiers
+and modifiers (fast, batch, US inference, web search) included; an aggregate
+event takes the first tier. Each session row then carries `cost_usd` (list
+price), `cost_billed_usd` and `cost_basis` (`subscription`, `source` — the
+CLI's own recorded cost, as OpenCode's — `list-price`, `free`, or `legacy` for a
+pre-v3 figure not yet re-costed), and `cost_complete` = 0 when anything could not
+be priced; an unknown model is NULL, never $0. Screens show
+`indexer.DISPLAY_COST`: the recorded cost for a `source` row, else `cost_usd`.
 
 **Works on any laptop.** `is_available()` means transcripts on disk, never
 the binary (`has_binary()` is a separate, optional hint for resume/bridge);

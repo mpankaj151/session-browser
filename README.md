@@ -88,10 +88,14 @@ flat plan.
 
 ![Usage dashboard](docs/screenshot-usage.png)
 
-Prices come from `pricing.json`, one tier per model generation (Claude 5 family
-incl. Fable/Mythos, Opus/Sonnet/Haiku 4.x, GPT-5.x; list prices as of
-2026-09). An unknown model is reported, never guessed. OpenCode sessions carry
-their own per-message USD for every provider, so those figures are exact.
+Prices come from `pricing.json`: each model listed by its exact id, with dated
+price rows so a price change applies from the day it took effect (Claude 5 family
+incl. Fable/Mythos, Opus/Sonnet/Haiku 4.x, GPT-5.x). Claude Code sessions are
+priced per API response — each response counted once, however many transcript
+lines repeat it — and include the subagents they spawned. An unknown model is
+left unpriced and the session marked incomplete, never guessed. OpenCode sessions
+carry their own per-message USD for every provider; that recorded cost is shown
+as-is (cost basis "source"), even for models `pricing.json` does not list.
 
 Also available in the terminal: `sb stats` (today / 7d / 30d / all).
 

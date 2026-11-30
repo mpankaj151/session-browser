@@ -772,8 +772,9 @@ class OpenCodeSource:
             "model_used": max(models, key=lambda k: (models[k]["output"], models[k]["input"])) if models else None,
             "models": models,
             # OpenCode's own dollar figure, summed. Real money for a pay-per-use
-            # provider; scripts/compute-costs.py takes it as authoritative rather than
-            # re-pricing it, because OpenCode knows providers pricing.json does not.
+            # provider; the cost pass bills each model's `cost` above as-is (cost_basis
+            # 'source') rather than re-pricing it, because OpenCode knows providers
+            # pricing.json does not.
             "cost_usd": round(sum(a["cost"] for a in models.values()), 6),
             # Epoch milliseconds, as OpenCode stores them; to_iso_utc converts when a
             # SessionHeader is built.

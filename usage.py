@@ -112,11 +112,12 @@ def replace_session_events(conn, session_id: str, events: list[UsageEvent]) -> i
     stderr line for the call, so one corrupt record never costs the session its other
     events; a list of nothing but such events counts as empty.
     """
-    bad = [ev.event_id for ev in events if not _storable(ev)]
-    if bad:
+    storable = [ev for ev in events if _storable(ev)]
+    if len(storable) < len(events):
+        bad = [ev.event_id for ev in events if not _storable(ev)]
         print(f"  ! usage: skipped {len(bad)} event(s) of {session_id} with a count too "
               f"large to store (first: {bad[0]})", file=sys.stderr)
-        events = [ev for ev in events if _storable(ev)]
+    events = storable
     if events:
         conn.execute("DELETE FROM usage_events WHERE session_id = ?", (session_id,))
         # Stored under the session being written, whatever the event says: this call is
@@ -268,7 +269,8 @@ def record_session(path: Path, adapter, conn, billing: dict | None = None) -> di
 
     None — with nothing written — when there is no extractor for this CLI (the
     usage_extractors module or its entry for adapter.name is absent) or the transcript's
-    header does not parse. `billing` defaults to default_billing(adapter.name); an
+    header does not parse. An aggregate event with no timestamp is dated by the header's
+    last_activity. `billing` defaults to default_billing(adapter.name); an
     unknown mode or cost provider raises ValueError before anything is written, so a bad
     config never leaves events replaced under a stale roll-up. Does not commit.
     """
@@ -294,6 +296,10 @@ def record_session(path: Path, adapter, conn, billing: dict | None = None) -> di
     events = extract(path, header.session_id)
     pricing = costs.load_pricing()
     for ev in events:
+        # An aggregate covers a whole session and has no one time of its own: it is
+        # dated by the session's last activity, which picks the price row in force.
+        if ev.is_aggregate and not ev.ts:
+            ev.ts = getattr(header, "last_activity", "") or ""
         ev.list_usd = costs.price_event(ev, pricing)
         ev.price_version = pricing.get("version", "")
     replace_session_events(conn, header.session_id, events)

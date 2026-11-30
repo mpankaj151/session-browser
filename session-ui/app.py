@@ -132,6 +132,11 @@ def _check_host():
 
 
 # --- helpers ------------------------------------------------------------------
+# Every query whose rows go through _row_to_dict selects this: the whole row plus the
+# dollar figure to display (indexer.DISPLAY_COST), which _row_to_dict moves into `cost`.
+_SESSION_ROW = f"*, {indexer.DISPLAY_COST} AS display_cost"
+
+
 def _row_to_dict(row, raw_index: dict | None = None) -> dict:
     """Turn one `sessions` row into the JSON object the SPA expects.
 
@@ -179,12 +184,14 @@ def _row_to_dict(row, raw_index: dict | None = None) -> dict:
     d["restore_blocker"] = (None if not d.get("archived") or d["restorable"]
                             else "no-raw-copy" if not has_raw else "unsupported")
     # One nested object so the SPA can render usage without knowing four column names.
-    # The four token counts are what the CLI reported; `usd` is what compute-costs.py
-    # derived from them at public list prices. `notional` carries the caveat with the
-    # number: under a flat monthly subscription no per-session money is actually billed,
-    # so the UI shows the figure prefixed with "≈" as an intensity signal, not a bill.
+    # The four token counts are what the CLI reported; `usd` is the session's display
+    # figure (indexer.DISPLAY_COST, selected via _SESSION_ROW): the public list-price
+    # value compute-costs.py derived from them, or — for a session billed by its own
+    # record, as OpenCode is — the cost the CLI recorded. `notional` carries the caveat
+    # with the number: under a flat monthly subscription no per-session money is actually
+    # billed, so the UI shows the figure prefixed with "≈" as an intensity signal, not a bill.
     d["cost"] = {
-        "usd": d.get("cost_usd"),
+        "usd": d.pop("display_cost", None),
         "input": d.get("input_tokens"), "output": d.get("output_tokens"),
         "cache_read": d.get("cache_read_tokens"), "cache_write": d.get("cache_write_tokens"),
         "notional": sbconfig.COST_IS_NOTIONAL,
@@ -386,7 +393,7 @@ def api_sessions():
 
     # Newest activity first: the session you were just in is the one you want to find.
     order = "last_activity DESC"
-    clause = "SELECT * FROM sessions WHERE " + " AND ".join(where)
+    clause = f"SELECT {_SESSION_ROW} FROM sessions WHERE " + " AND ".join(where)
     # One row past the page: a hard cap with no marker made the header count
     # 602 sessions while the list showed 500 and the oldest 102 — the very rows
     # the archive protects — were unreachable from any UI path.
@@ -610,7 +617,8 @@ def _build_context(conn, sid: str) -> tuple[str, str] | None:
     `conn` is passed in (never opened here) so callers can share one connection and so
     tests can hand it a temporary registry.
     """
-    r = conn.execute("SELECT * FROM sessions WHERE session_id = ?", (sid,)).fetchone()
+    r = conn.execute(f"SELECT {_SESSION_ROW} FROM sessions WHERE session_id = ?",
+                     (sid,)).fetchone()
     if not r:
         return None
     d = _row_to_dict(r)
@@ -939,7 +947,7 @@ def api_thread(sid: str):
         # segment, so two unrelated checkouts both called "api" would look like one thread.
         if row["cwd"]:
             rows = conn.execute(
-                "SELECT * FROM sessions WHERE cwd = ? AND session_id <> ? "
+                f"SELECT {_SESSION_ROW} FROM sessions WHERE cwd = ? AND session_id <> ? "
                 f"AND {indexer.VISIBLE} ORDER BY last_activity DESC LIMIT 50",
                 (row["cwd"], sid),
             ).fetchall()
@@ -947,7 +955,7 @@ def api_thread(sid: str):
             # No cwd recorded (some older rows, some sources): fall back to the folder
             # name. Less precise, but better than showing no thread at all.
             rows = conn.execute(
-                "SELECT * FROM sessions WHERE folder_name = ? AND session_id <> ? "
+                f"SELECT {_SESSION_ROW} FROM sessions WHERE folder_name = ? AND session_id <> ? "
                 f"AND {indexer.VISIBLE} ORDER BY last_activity DESC LIMIT 50",
                 (row["folder_name"], sid),
             ).fetchall()
@@ -1018,7 +1026,8 @@ def api_stats_timeseries():
         anything + NULL is NULL, so one missing column would zero a whole session's tokens;
       * `indexer.VISIBLE` everywhere, so aged-out sessions still count (that spend really
         happened) while subagent noise never does;
-      * `cost` is the public list-price equivalent, and `notional` in the response says
+      * `cost` sums indexer.DISPLAY_COST: the public list-price equivalent, or a
+        source-billed session's recorded cost (OpenCode). `notional` in the response says
         whether it is money actually billed — under a flat subscription it is not, and the
         UI prefixes it with "≈".
 
@@ -1034,7 +1043,7 @@ def api_stats_timeseries():
         per_day = [dict(r) for r in conn.execute(
             "SELECT substr(last_activity,1,10) AS day, COUNT(*) AS sessions, "
             "COALESCE(SUM(COALESCE(input_tokens,0)+COALESCE(output_tokens,0)+COALESCE(cache_read_tokens,0)+COALESCE(cache_write_tokens,0)),0) AS tokens, "
-            "COALESCE(SUM(cost_usd),0) AS cost "
+            f"COALESCE(SUM({indexer.DISPLAY_COST}),0) AS cost "
             f"FROM sessions WHERE {indexer.VISIBLE} AND last_activity!='' "
             "GROUP BY day ORDER BY day"
         ).fetchall()]
@@ -1043,7 +1052,7 @@ def api_stats_timeseries():
         by_model = [dict(r) for r in conn.execute(
             "SELECT COALESCE(model_used,'unknown') AS model, COUNT(*) AS sessions, "
             "COALESCE(SUM(COALESCE(input_tokens,0)+COALESCE(output_tokens,0)+COALESCE(cache_read_tokens,0)+COALESCE(cache_write_tokens,0)),0) AS tokens, "
-            f"COALESCE(SUM(cost_usd),0) AS cost FROM sessions WHERE {indexer.VISIBLE} "
+            f"COALESCE(SUM({indexer.DISPLAY_COST}),0) AS cost FROM sessions WHERE {indexer.VISIBLE} "
             "GROUP BY model ORDER BY cost DESC LIMIT 20"
         ).fetchall()]
         # Per project, top 15 by cost. NULLIF(folder_name,'') turns the empty string into
@@ -1052,28 +1061,28 @@ def api_stats_timeseries():
         by_project = [dict(r) for r in conn.execute(
             "SELECT COALESCE(NULLIF(folder_name,''),'—') AS project, COUNT(*) AS sessions, "
             "COALESCE(SUM(COALESCE(input_tokens,0)+COALESCE(output_tokens,0)+COALESCE(cache_read_tokens,0)+COALESCE(cache_write_tokens,0)),0) AS tokens, "
-            f"COALESCE(SUM(cost_usd),0) AS cost FROM sessions WHERE {indexer.VISIBLE} "
+            f"COALESCE(SUM({indexer.DISPLAY_COST}),0) AS cost FROM sessions WHERE {indexer.VISIBLE} "
             "GROUP BY project ORDER BY cost DESC LIMIT 15"
         ).fetchall()]
         # Per CLI — no LIMIT, there are only a handful of them.
         by_source = [dict(r) for r in conn.execute(
             "SELECT cli_source AS source, COUNT(*) AS sessions, "
             "COALESCE(SUM(COALESCE(input_tokens,0)+COALESCE(output_tokens,0)+COALESCE(cache_read_tokens,0)+COALESCE(cache_write_tokens,0)),0) AS tokens, "
-            f"COALESCE(SUM(cost_usd),0) AS cost FROM sessions WHERE {indexer.VISIBLE} "
+            f"COALESCE(SUM({indexer.DISPLAY_COST}),0) AS cost FROM sessions WHERE {indexer.VISIBLE} "
             "GROUP BY source ORDER BY cost DESC"
         ).fetchall()]
         # Grand totals across everything visible — the same sums with no GROUP BY.
         totals = dict(conn.execute(
             "SELECT COUNT(*) AS sessions, "
             "COALESCE(SUM(COALESCE(input_tokens,0)+COALESCE(output_tokens,0)+COALESCE(cache_read_tokens,0)+COALESCE(cache_write_tokens,0)),0) AS tokens, "
-            f"COALESCE(SUM(cost_usd),0) AS cost FROM sessions WHERE {indexer.VISIBLE}"
+            f"COALESCE(SUM({indexer.DISPLAY_COST}),0) AS cost FROM sessions WHERE {indexer.VISIBLE}"
         ).fetchone())
         # this-calendar-month cost (the headline "≈$X of API-equivalent" number)
         # strftime('%Y-%m-01','now') is the 1st of the current month, '2026-09-01'. That is
         # a prefix of the stored 'YYYY-MM-DDT...' spelling, and '2026-09-01' sorts at or
         # below every stamp on that day, so the whole 1st is included.
         month_cost = conn.execute(
-            f"SELECT COALESCE(SUM(cost_usd),0) FROM sessions WHERE {indexer.VISIBLE} "
+            f"SELECT COALESCE(SUM({indexer.DISPLAY_COST}),0) FROM sessions WHERE {indexer.VISIBLE} "
             "AND last_activity >= strftime('%Y-%m-01', 'now')"
         ).fetchone()[0]
     finally:

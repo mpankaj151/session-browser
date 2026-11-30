@@ -60,13 +60,23 @@ each term. Terms are grouped by theme; **bold** marks the defined term.
   a long conversation on their side. Writing to that cache costs a little more than a
   normal input token; reading from it costs about a tenth. Long sessions are mostly cache
   reads, which is why they are cheaper than their raw size suggests.
-- **Cost (USD)** — the public list price for a session's tokens, computed from
-  `pricing.json` by `scripts/compute-costs.py`. Under a flat subscription nothing is
-  actually billed per session; the figure is then shown with `≈` as a measure of
-  intensity, not money spent. OpenCode records a per-message cost itself, which is used
-  as-is.
-- **Pricing tier** — one row in `pricing.json`: the per-million-token prices for a model
-  generation, matched to a session's model name by the longest matching alias.
+- **Usage event** — the usage one billed API response reported (a row of
+  `usage_events`), the unit a cost is computed over. A Claude Code response is one event
+  however many transcript lines repeat it, and a subagent's events belong to the session
+  that spawned it. An *aggregate* event is a whole session's total for one model, for
+  sources not yet read per response.
+- **Cost (USD)** — the public list price for a session's tokens (`cost_usd`), summed
+  over its usage events priced from `pricing.json` by `scripts/compute-costs.py`. Under a
+  flat subscription nothing is actually billed per session; the figure is then shown
+  with `≈` as a measure of intensity, not money spent. OpenCode records a per-message
+  cost itself, which is used as-is as the billed figure.
+- **Cost basis** — where a session's billed figure comes from: `subscription` (nothing
+  billed per session), `source` (the CLI's own recorded cost), `list-price`, `free`, or
+  `legacy` (a figure from before per-event pricing, kept until it is re-costed).
+  `cost_complete` is 0 when any event could not be priced.
+- **Pricing tier** — one price row in `pricing.json`: the per-million-token prices for a
+  model, listed under its exact id and in force from a dated `from` day. A few models
+  split a row into prompt-size tiers, chosen per request.
 
 ## What this tool derives from a session
 

@@ -301,7 +301,7 @@ def test_cost_mapping():
 
 
 def test_copilot_cost_extraction():
-    cc = _load_script("compute-costs")
+    import usage_extractors as ux
     event = {"type": "session.shutdown", "data": {"modelMetrics": {
         "gpt-5.4": {"usage": {"inputTokens": 1000, "outputTokens": 100,
                               "cacheReadTokens": 500, "cacheWriteTokens": 0, "reasoningTokens": 40}},
@@ -312,7 +312,7 @@ def test_copilot_cost_extraction():
         fh.write(json.dumps({"type": "user.message", "data": {"content": "hi"}}) + "\n")
         fh.write(json.dumps(event) + "\n")
         path = fh.name
-    totals, per_model = cc._usage_copilot(Path(path))
+    totals, per_model = ux._usage_copilot(Path(path))
     assert per_model["gpt-5.4"]["output"] == 140, "reasoningTokens should fold into output"
     assert totals["input"] == 1200 and totals["cache_read"] == 500
     # Copilot spells Claude ids with a dot; both models still price at their exact rows.
@@ -1758,64 +1758,73 @@ def test_opencode_available_without_binary_on_path():
 def test_opencode_cost_extractor_returns_authoritative_cost():
     """OpenCode stores per-message USD (from its models.dev catalogue) for
     every provider — GLM, Qwen, MiniMax, Kimi are unpriceable by pricing.json.
-    The extractor returns that cost as authoritative (3-tuple) and process()
-    writes it without an 'unknown model' warning. Reasoning tokens fold into
-    output, the copilot precedent."""
-    import io
-    from contextlib import redirect_stderr
+    The extractor carries each model's recorded cost as the event's source_usd, and
+    the cost pass (usage.record_session) bills it as-is: cost_basis 'source', the
+    recorded 0.0185 as cost_billed_usd, while the list price stays NULL for a model
+    pricing.json does not list. Reasoning tokens fold into output, the copilot
+    precedent; cache writes count as 5-minute."""
+    import usage_extractors as ux
     cc = _load_script("compute-costs")
     with tempfile.TemporaryDirectory() as td:
         src = _oc_source(Path(td))
         path = next(iter(src.discover()))
-        totals, per_model, cost = cc._usage_opencode(path)
+        totals, per_model, recorded = ux._usage_opencode(path)
         assert dict(totals) == {"input": 1500, "output": 400, "cache_read": 50, "cache_write": 10}, totals
         assert {k: dict(v) for k, v in per_model.items()} == {
             "opencode/minimax-m2.5-free": {"input": 1500, "output": 400, "cache_read": 50, "cache_write": 10}}
-        assert abs(cost - 0.0185) < 1e-9
+        assert recorded.keys() == {"opencode/minimax-m2.5-free"}
+        assert abs(recorded["opencode/minimax-m2.5-free"] - 0.0185) < 1e-9, recorded
         conn = _temp_db()
         try:
             indexer.upsert(src.parse_header(path), conn=conn)
-            err = io.StringIO()
-            with redirect_stderr(err):
-                out = cc.process(path, src, conn)
-            assert out and abs(out["cost"] - 0.0185) < 1e-9, out
-            assert "unknown model" not in err.getvalue(), err.getvalue()
+            out = cc.process(path, src, conn)
+            assert out and abs(out["cost_billed_usd"] - 0.0185) < 1e-9, out
+            assert out["cost_basis"] == "source" and out["cost_usd"] is None, out
             row = conn.execute("SELECT input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, "
-                               "model_used, models_used, cost_usd FROM sessions WHERE session_id=?",
-                               (_OC_ROOT,)).fetchone()
+                               "model_used, models_used, cost_usd, cost_billed_usd, cost_basis "
+                               "FROM sessions WHERE session_id=?", (_OC_ROOT,)).fetchone()
             assert tuple(row)[:4] == (1500, 400, 50, 10), tuple(row)
             assert row["model_used"] == "opencode/minimax-m2.5-free"
             assert json.loads(row["models_used"]) == ["opencode/minimax-m2.5-free"]
-            assert abs(row["cost_usd"] - 0.0185) < 1e-9
+            assert row["cost_usd"] is None and row["cost_basis"] == "source"
+            assert abs(row["cost_billed_usd"] - 0.0185) < 1e-9
+            shown = conn.execute(f"SELECT {indexer.DISPLAY_COST} FROM sessions").fetchone()[0]
+            assert abs(shown - 0.0185) < 1e-9, shown
         finally:
             conn.close()
-    print("  ok  compute-costs: opencode extractor is authoritative (3-tuple), no pricing warning")
+    print("  ok  compute-costs: opencode's recorded cost is the billed (and displayed) figure")
 
 
-def test_cost_process_accepts_two_tuple_extractors():
-    """The three existing extractors return (totals, per_model) and are priced
-    via pricing.json; that contract must survive the 3-tuple extension."""
+def test_cost_process_returns_record_session_values():
+    """process() is a thin wrapper over usage.record_session(): it dispatches on
+    usage_extractors.EXTRACTORS — there is no second extractor table or tuple contract in
+    compute-costs.py any more — and returns the values the roll-up wrote."""
+    import usage_extractors as ux
     cc = _load_script("compute-costs")
+    assert not hasattr(cc, "_EXTRACTORS") and not hasattr(cc, "_usage_claude")
 
     class Fake:
         name = "fake"
 
         def parse_header(self, path):
             return _header("fk-1", cli_source="fake", model_used=None)
-    toks = {"input": 1_000_000, "output": 100_000, "cache_read": 0, "cache_write": 0}
-    cc._EXTRACTORS["fake"] = lambda path: (dict(toks), {"claude-sonnet-5": dict(toks)})
+    ux.EXTRACTORS["fake"] = lambda path, sid: [UsageEvent(
+        event_id="fk-e1", session_id=sid, cli_source="fake", ts="2026-01-01T00:00:00Z",
+        model="claude-sonnet-5", input_tokens=1_000_000, output_tokens=100_000)]
     conn = _temp_db()
     try:
         indexer.upsert(_header("fk-1", cli_source="fake"), conn=conn)
         out = cc.process(Path("/nowhere"), Fake(), conn)
-        expected = _usd("claude-sonnet-5", day="2026-01-01", input_tokens=toks["input"],
-                        output_tokens=toks["output"])
-        assert expected > 0 and abs(out["cost"] - round(expected, 4)) < 1e-6, (out, expected)
-        assert conn.execute("SELECT model_used FROM sessions WHERE session_id='fk-1'").fetchone()[0] == "claude-sonnet-5"
+        expected = _usd("claude-sonnet-5", day="2026-01-01", input_tokens=1_000_000,
+                        output_tokens=100_000)
+        assert expected > 0 and out["cost_usd"] == expected, (out, expected)
+        row = conn.execute("SELECT model_used, cost_usd, cost_basis FROM sessions "
+                           "WHERE session_id='fk-1'").fetchone()
+        assert tuple(row) == ("claude-sonnet-5", expected, "subscription"), tuple(row)
     finally:
-        cc._EXTRACTORS.pop("fake", None)
+        ux.EXTRACTORS.pop("fake", None)
         conn.close()
-    print("  ok  compute-costs: 2-tuple extractors still priced via pricing.json")
+    print("  ok  compute-costs: process() returns record_session's roll-up values")
 
 
 def test_opencode_reasoning_extract_real_text():
@@ -2874,8 +2883,8 @@ def test_archive_raw_keeps_zst_representation_and_readers_decompress():
     with plain open(), losing reasoning and cost for every rollout older than
     a week. The archive keeps the real suffix; every reader decompresses."""
     import restore as _restore
+    import usage_extractors as ux
     from dataclasses import asdict
-    cc = _load_script("compute-costs")
     old_archive = reasoning.ARCHIVE
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
@@ -2886,7 +2895,7 @@ def test_archive_raw_keeps_zst_representation_and_readers_decompress():
             plain = _cx_tree(root, text, root="sessions")
             cold = _cx_tree(root / "cold", text, root="sessions", compress=True)
             assert reasoning.extract_codex(cold) and len(reasoning.extract_codex(cold)) == len(reasoning.extract_codex(plain))
-            assert cc._usage_codex(cold)[0]["input"] == cc._usage_codex(plain)[0]["input"] == 600, cc._usage_codex(cold)
+            assert ux._usage_codex(cold)[0]["input"] == ux._usage_codex(plain)[0]["input"] == 600, ux._usage_codex(cold)
             header = asdict(cx.parse_header(cold))
             dest = reasoning.archive_raw(cold, header)
             assert dest.name == f"{_CX_ID}.jsonl.zst", dest
@@ -3159,8 +3168,9 @@ def test_codex_cost_extractor_reads_model_from_top_level_turn_context():
     "turn_context", "payload": {"model": "gpt-5.5", ...}}); the adapter reads it
     there, so rows say gpt-5.5, but the cost extractor only looked for
     payload.type == "turn_context", never saw a model, and silently billed every
-    Codex session at its "gpt-5" fallback tier. Both spellings must resolve."""
-    cc = _load_script("compute-costs")
+    Codex session at its "gpt-5" fallback tier. Both spellings must resolve — in the
+    usage events the cost pass stores, too."""
+    import usage_extractors as ux
     usage = {"type": "token_count", "info": {"total_token_usage": {
         "input_tokens": 1000, "cached_input_tokens": 400, "output_tokens": 250,
         "reasoning_output_tokens": 0}}}
@@ -3176,9 +3186,12 @@ def test_codex_cost_extractor_reads_model_from_top_level_turn_context():
         for label, recs in (("top-level", top_level), ("payload.type", in_payload)):
             p = Path(td) / f"{label}.jsonl"
             p.write_text("".join(json.dumps(r) + "\n" for r in recs))
-            totals, per_model = cc._usage_codex(p)
+            totals, per_model = ux._usage_codex(p)
             assert totals["input"] == 600 and totals["cache_read"] == 400, totals
             assert list(per_model) == ["gpt-5.5"], (label, dict(per_model))
+            (ev,) = ux.EXTRACTORS["codex"](p, _CX_ID)
+            assert (ev.event_id, ev.model, ev.input_tokens, ev.cache_read_tokens) == (
+                f"{_CX_ID}:gpt-5.5", "gpt-5.5", 600, 400), (label, ev)
     print("  ok  codex cost extractor attributes tokens to the rollout's real model (both dialects)")
 
 
@@ -3682,7 +3695,7 @@ def test_codex_corrupt_zst_rollout_is_not_a_session():
     a zstd frame raised straight out of parse_header/parse_full (and the
     reasoning and cost readers) instead of returning None — a restore that had
     already copied the file then 500'd in the UI."""
-    cc = _load_script("compute-costs")
+    import usage_extractors as ux
     with tempfile.TemporaryDirectory() as td:
         cx = _cx_source(Path(td))
         day = Path(td) / "sessions" / "2026" / "08" / "01"
@@ -3691,8 +3704,9 @@ def test_codex_corrupt_zst_rollout_is_not_a_session():
         bad.write_bytes(b"this is not a zstd frame at all")
         assert cx.parse_header(bad) is None and cx.parse_full(bad) is None
         assert reasoning.extract_codex(bad) == []
-        totals, per_model = cc._usage_codex(bad)
+        totals, per_model = ux._usage_codex(bad)
         assert not totals and not per_model
+        assert ux.EXTRACTORS["codex"](bad, _CX_ID) == []
     print("  ok  codex: a corrupt .zst rollout is 'not a session' in every reader, never a traceback")
 
 
@@ -3828,14 +3842,17 @@ def test_archive_paths_never_leave_the_vault():
 
 def test_compute_costs_never_overwrites_a_price_with_zero_for_unpriced_models():
     """cost_usd was written unconditionally, so a Copilot session on a model
-    with no pricing alias — or a run with an unreadable pricing.json — zeroed
-    a previously correct cost. When nothing in the session is priced, the
-    stored cost is left alone (and the unknown-model line still warns)."""
+    with no pricing entry — or a run with an unreadable pricing.json — zeroed
+    a previously correct cost. Now an unpriced model is NULL plus cost_complete 0
+    (never $0), and with no usable pricing table at all the pass writes nothing,
+    so every stored cost is kept."""
+    import usage_extractors as ux
+    import sbconfig
     cc = _load_script("compute-costs")
     conn = _temp_db()
     try:
         indexer.upsert(_header(sid="cp1", cli_source="copilot"), conn=conn)
-        conn.execute("UPDATE sessions SET cost_usd=1.5 WHERE session_id='cp1'")
+        conn.execute("UPDATE sessions SET cost_usd=1.5, cost_basis='legacy' WHERE session_id='cp1'")
         conn.commit()
 
         class Ad:
@@ -3843,18 +3860,33 @@ def test_compute_costs_never_overwrites_a_price_with_zero_for_unpriced_models():
 
             def parse_header(self, p):
                 return _header(sid="cp1", cli_source="copilot")
-        cc._EXTRACTORS["copilot"] = lambda p: ({"input": 1000, "output": 10, "cache_read": 0, "cache_write": 0},
-                                              {"gemini-9-ultra": {"input": 1000, "output": 10,
-                                                                  "cache_read": 0, "cache_write": 0}})
+        saved = ux.EXTRACTORS["copilot"]
+        ux.EXTRACTORS["copilot"] = lambda p, sid: ux._aggregate_events(
+            sid, "copilot", {"gemini-9-ultra": {"input": 1000, "output": 10,
+                                                "cache_read": 0, "cache_write": 0}})
+        old_path, old_cache = sbconfig.PRICING_PATH, dict(costs._cache)
         try:
+            with tempfile.TemporaryDirectory() as td:
+                sbconfig.PRICING_PATH = Path(td) / "missing.json"
+                assert cc.process(Path("/x/cp1"), Ad(), conn) is None
+                row = conn.execute("SELECT cost_usd, cost_basis FROM sessions "
+                                   "WHERE session_id='cp1'").fetchone()
+                assert tuple(row) == (1.5, "legacy"), tuple(row)
+                assert conn.execute("SELECT COUNT(*) FROM usage_events").fetchone()[0] == 0
+            sbconfig.PRICING_PATH = old_path
+            costs._cache.update({"mtime": 0, "data": None})
             r = cc.process(Path("/x/cp1"), Ad(), conn)
         finally:
-            cc._EXTRACTORS["copilot"] = cc._usage_copilot
-        assert r is not None and r["cost"] is None, r
-        assert conn.execute("SELECT cost_usd FROM sessions WHERE session_id='cp1'").fetchone()[0] == 1.5
+            ux.EXTRACTORS["copilot"] = saved
+            sbconfig.PRICING_PATH = old_path
+            costs._cache.clear()
+            costs._cache.update(old_cache)
+        assert r and r["cost_usd"] is None and r["cost_complete"] == 0, r
+        row = conn.execute("SELECT cost_usd, cost_complete FROM sessions WHERE session_id='cp1'").fetchone()
+        assert tuple(row) == (None, 0), tuple(row)
     finally:
         conn.close()
-    print("  ok  compute-costs: an unpriced session keeps its stored cost instead of being zeroed")
+    print("  ok  compute-costs: unpriced is NULL + incomplete, never $0; no pricing table writes nothing")
 
 
 def test_restore_session_batch_survives_one_failure_and_exits_nonzero():
