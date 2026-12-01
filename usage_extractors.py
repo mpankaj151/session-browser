@@ -148,14 +148,17 @@ _CODEX_FIELDS = ("input_tokens", "cached_input_tokens", "output_tokens")
 
 def _codex_count(val) -> int:
     """One running-total field as an int: 0 when absent, ValueError when present but not
-    a finite number. Unlike as_int, a garbled count must not read as 0 — in a running
-    total a 0 looks like a counter reset, and the next good record would then be counted
-    again from zero."""
+    a finite, non-negative number. Unlike as_int, a garbled count must not read as 0 —
+    in a running total a 0 (or a negative) looks like a counter reset, and the next good
+    record would then be counted again from zero."""
     if val is None:
         return 0
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         raise ValueError(f"not a token count: {val!r}")
-    return int(val)          # ValueError / OverflowError for NaN and Infinity
+    n = int(val)             # ValueError / OverflowError for NaN and Infinity
+    if n < 0:
+        raise ValueError(f"negative token count: {val!r}")
+    return n
 
 
 def extract_codex(path: Path, session_id: str) -> list[UsageEvent]:
@@ -193,8 +196,9 @@ def extract_codex(path: Path, session_id: str) -> list[UsageEvent]:
     event_id is "<session_id>:<n>", n counting the events emitted so far: a rollout is
     append-only, so the same response keeps the same id on every re-read. Plain and
     zstd rollouts are both read (sources.codex.open_rollout); a record that does not
-    parse, or carries a count that is not a finite number, is skipped (the baseline stays
-    the last good total), and a read that fails part-way keeps the events read before it.
+    parse, carries a count that is not a finite non-negative number, or lacks a field the
+    previous total had counted, is skipped (the baseline stays the last good total), and
+    a read that fails part-way keeps the events read before it.
     """
     from sources.codex import ROLLOUT_ERRORS, open_rollout   # plain or zstd — never a bare open()
     events: list[UsageEvent] = []
@@ -222,6 +226,10 @@ def extract_codex(path: Path, session_id: str) -> list[UsageEvent]:
                 total = info.get("total_token_usage") if isinstance(info, dict) else None
                 if not isinstance(total, dict):
                     continue          # the first token_count of a session has info: null
+                # A field the previous total counted that this one lacks would read as 0,
+                # i.e. a reset: the total is unreadable, not a fresh baseline.
+                if any(total.get(k) is None and prev[k] for k in _CODEX_FIELDS):
+                    continue
                 try:
                     cur = {k: _codex_count(total.get(k)) for k in _CODEX_FIELDS}
                 except (ValueError, OverflowError):

@@ -1400,7 +1400,8 @@ def test_vault_pass_commits_each_row_and_rolls_back_a_failed_one():
                 c, {"claude": _VaultAdapter(None)}))
     finally:
         usage.rollup_session = real_rollup
-    assert n == 2 and "boom after replace" in err.getvalue(), (n, err.getvalue())
+    assert n == 2 and err.getvalue().splitlines() == ["  ! vb: boom after replace"], (
+        n, err.getvalue())
     # A separate connection sees only what was committed; the pass itself committed it.
     fresh = sqlite3.connect(db)
     owners = sorted(tuple(r) for r in fresh.execute("SELECT session_id, event_id FROM usage_events"))
@@ -1765,6 +1766,51 @@ def test_codex_per_turn_events_price_each_turn_at_its_own_tier():
     assert _ids(conn, sid) == [f"{sid}:0", f"{sid}:1"], _ids(conn, sid)
     assert (r["input_tokens"], r["cost_usd"], r["cost_complete"]) == (400_000, 2.0, 1), r
     print("  ok  codex: per-turn events price at their own prompt tier; the session is complete")
+
+
+# --- Task 7: Copilot and OpenCode extractors ---
+# Carry-overs from the Task 6 review first: Codex running totals that lack a field or
+# carry a negative count, and a grown rollout re-read through the event store.
+def test_codex_total_missing_a_field_keeps_the_baseline():
+    """An empty total ({}) would read as all zeros — a counter reset — and the next total
+    would then be counted again from zero. It is unreadable instead: skipped, baseline
+    kept."""
+    p = _cx_write([_cx_ctx("gpt-5.5"), _cx_total(1000, 800, 50),
+                   {"timestamp": "2026-11-29T10:00:02Z", "type": "event_msg", "payload": {
+                       "type": "token_count", "info": {"total_token_usage": {}}}},
+                   _cx_total(1200, 900, 60)])
+    evs = extract_codex(p, "C")
+    assert (sum(e.input_tokens for e in evs), sum(e.cache_read_tokens for e in evs),
+            sum(e.output_tokens for e in evs)) == (300, 900, 60), evs
+    assert [e.event_id for e in evs] == ["C:0", "C:1"], evs
+    print("  ok  codex: a total missing a field the last one had is skipped, the baseline kept")
+
+
+def test_codex_negative_count_is_unreadable():
+    p = _cx_write([_cx_ctx("gpt-5.5"), _cx_total(1000, 800, 50),
+                   _cx_total(1100, -5, 55), _cx_total(1200, 900, 60)])
+    got = [(e.event_id, e.input_tokens, e.cache_read_tokens, e.output_tokens)
+           for e in extract_codex(p, "C")]
+    assert got == [("C:0", 200, 800, 50), ("C:1", 100, 100, 10)], got
+    print("  ok  codex: a total with a negative count is skipped, the baseline kept")
+
+
+def test_codex_grown_rollout_reread_keeps_ids_unique():
+    """A rollout stored while short, then re-read once it has grown: the ids of the
+    first read are the same responses again, so the stored events are C:0..C:n with no
+    duplicates and their tokens sum to the last running total."""
+    totals = [(1000, 800, 50), (1000, 800, 50), (3000, 2600, 120), (5000, 4200, 300),
+              (5200, 4300, 310)]
+    recs = [_cx_ctx("gpt-5.5")] + [_cx_total(*t) for t in totals]
+    conn = _db_with_session("C", "codex")
+    usage.replace_session_events(conn, "C", extract_codex(_cx_write(recs[:4]), "C"))
+    assert _ids(conn, "C") == ["C:0", "C:1"], _ids(conn, "C")
+    usage.replace_session_events(conn, "C", extract_codex(_cx_write(recs), "C"))
+    assert _ids(conn, "C") == ["C:0", "C:1", "C:2", "C:3"], _ids(conn, "C")
+    got = _one(conn, "SELECT SUM(input_tokens + cache_read_tokens), SUM(cache_read_tokens), "
+                     "SUM(output_tokens), COUNT(DISTINCT event_id), COUNT(*) FROM usage_events")
+    assert got == (5200, 4300, 310, 4, 4), got
+    print("  ok  codex: a grown rollout re-read stores C:0..C:n once; tokens = the last total")
 
 
 if __name__ == "__main__":
