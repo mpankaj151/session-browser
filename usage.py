@@ -341,7 +341,14 @@ def record_session(path: Path, adapter, conn, billing: dict | None = None) -> di
     return rollup_session(conn, header.session_id, billing, missing_events=skipped)
 
 
-def record_session_safely(path: Path, adapter) -> None:
+# The live paths price a session at most once a minute: a long turn makes the watcher
+# re-read a large live transcript at every quiet spell, and Claude's Stop hook fires after
+# every reply. A figure under a minute old is current enough while the session runs; the
+# session's final figure comes from a forced pass (SessionEnd) or the nightly run.
+PRICE_MIN_INTERVAL_S = 60
+
+
+def record_session_safely(path: Path, adapter, *, force: bool = False) -> None:
     """record_session() for one transcript as its own committed unit of work, for the
     live paths — the hooks' detached tier and the watcher — where a failure must never
     reach the caller.
@@ -354,6 +361,17 @@ def record_session_safely(path: Path, adapter) -> None:
     so the session keeps its previous events and figures. The nightly cost pass will try
     again.
 
+    Three guards keep the live paths from piling up on one session, each silent:
+      * minimum interval — unless `force`, a session whose cost_computed_at is under
+        PRICE_MIN_INTERVAL_S old is skipped (one SELECT, before any parsing);
+      * one pass per session at a time, across processes — a non-blocking lock on
+        <registry dir>/price-locks/<session>.lock (see _price_lock); when another pass
+        holds it, this one returns. The OS drops the lock when its process dies, so a
+        crashed pass never blocks the next;
+      * latest state wins — if the transcript changed while it was being priced (its
+        mtime moved), the pass runs once more, forced, so a pass skipped meanwhile
+        cannot leave an older figure behind. At most one re-run.
+
     The lock is never held while the transcript is read: record_session() extracts and
     prices before its first write, and this connection has no transaction open until
     then. With no usable pricing table (pricing.json missing or empty) nothing is done,
@@ -362,18 +380,129 @@ def record_session_safely(path: Path, adapter) -> None:
     """
     try:
         import costs    # here, not at the top: costs imports this module for UsageEvent
-        import indexer  # here: indexer is not needed by anything else in this module
         if not costs.load_pricing().get("models"):
             return
-        conn = indexer.connect()
-        try:
-            record_session(path, adapter, conn)
-            conn.commit()
-        finally:
-            conn.close()    # without a commit, closing discards the session's writes
+        for attempt in range(2):
+            started = _priced_pass(path, adapter, force=force or attempt > 0)
+            after = _mtime(path)
+            if started is None or after is None or after <= started:
+                return
     except Exception as e:  # noqa: BLE001 — a live path must never fail on a cost pass
         try:
             # One line, whatever the error text holds.
             print(f"[usage] {path}: {e}".replace("\n", " "), file=sys.stderr)
         except Exception:  # noqa: BLE001
             pass            # a closed stderr must not turn into an exception either
+
+
+def _mtime(path) -> int | None:
+    """The file's mtime in ns, or None when it cannot be read."""
+    try:
+        return Path(path).stat().st_mtime_ns
+    except (OSError, ValueError):
+        return None
+
+
+def _session_key(path, adapter) -> str:
+    """The session id the live guards key on: the adapter's id for the path (no read
+    of the file), else the file name's stem."""
+    fn = getattr(adapter, "session_id_for_path", None)
+    sid = None
+    if callable(fn):
+        try:
+            sid = fn(Path(path))
+        except Exception:  # noqa: BLE001
+            sid = None
+    return str(sid or Path(path).stem)
+
+
+def _priced_recently(conn, session_id: str) -> bool:
+    """True when the session's cost was computed under PRICE_MIN_INTERVAL_S ago. A plain
+    SELECT (no transaction); any value that does not parse, or lies in the future,
+    counts as not recent."""
+    import sqlite3
+    try:
+        row = conn.execute("SELECT cost_computed_at FROM sessions WHERE session_id = ?",
+                           (session_id,)).fetchone()
+    except sqlite3.Error:
+        return False
+    if not row or not row[0]:
+        return False
+    try:
+        at = datetime.fromisoformat(str(row[0]).replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if at.tzinfo is None:
+        at = at.replace(tzinfo=timezone.utc)
+    age = (datetime.now(timezone.utc) - at).total_seconds()
+    return 0 <= age < PRICE_MIN_INTERVAL_S
+
+
+def _price_lock(conn, session_id: str):
+    """Take the session's pricing lock without waiting, in a price-locks/ directory
+    beside the registry file `conn` has open — so the lock is scoped to the registry
+    being written (a throwaway `sb demo` registry, or a test's, never contends with the
+    real one). Returns (handle, busy):
+
+      (open file, False)  taken; closing the handle releases it
+      (None, True)        another pass holds it
+      (None, False)       no lock is possible — no fcntl (Windows), a registry with no
+                          file (in-memory), or a lock file that cannot be created or
+                          locked — and the caller prices unlocked, as before this guard
+
+    Lock files are never deleted: removing one a live pass holds would let a second
+    pass lock a new file of the same name."""
+    try:
+        import fcntl
+    except ImportError:
+        return None, False
+    import re
+    safe = re.sub(r"[^A-Za-z0-9_-]", "_", session_id)[:200]
+    if not safe:
+        return None, False
+    try:
+        # PRAGMA database_list: (seq, name, file) per attached database; "main" first.
+        db_file = conn.execute("PRAGMA database_list").fetchone()[2]
+        if not db_file:
+            return None, False
+        locks = Path(db_file).parent / "price-locks"
+        locks.mkdir(parents=True, exist_ok=True)
+        fh = open(locks / f"{safe}.lock", "a")
+    except Exception:  # noqa: BLE001
+        return None, False
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fh, False
+    except BlockingIOError:
+        fh.close()
+        return None, True
+    except Exception:  # noqa: BLE001 — e.g. a filesystem without locks
+        fh.close()
+        return None, False
+
+
+def _priced_pass(path, adapter, *, force: bool) -> int | None:
+    """One guarded pass. Returns the transcript's mtime (ns) captured just before it was
+    read — 0 when it cannot be stat'ed — or None when the pass was skipped (priced too
+    recently, or another pass holds the lock). Errors propagate to the caller."""
+    import indexer  # here: indexer is not needed by anything else in this module
+    sid = _session_key(path, adapter)
+    conn = indexer.connect()
+    try:
+        # The interval check comes before the lock, so the lock is only ever held by a
+        # pass that will actually read the transcript.
+        if not force and _priced_recently(conn, sid):
+            return None
+        lock, busy = _price_lock(conn, sid)
+        if busy:
+            return None
+        try:
+            started = _mtime(path) or 0
+            record_session(path, adapter, conn)
+            conn.commit()
+            return started
+        finally:
+            if lock is not None:
+                lock.close()        # releases the flock
+    finally:
+        conn.close()    # without a commit, closing discards the session's writes

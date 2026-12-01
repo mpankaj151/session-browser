@@ -1536,14 +1536,16 @@ def _pinned_connect(db_path: str, busy_ms: int | None = None):
     return connect
 
 
-def _safely(db_path: str, path, adapter, extractors, busy_ms: int | None = None):
+def _safely(db_path: str, path, adapter, extractors, busy_ms: int | None = None,
+            force: bool = False):
     """usage.record_session_safely() over `db_path` with `extractors`; (result, stderr)."""
     saved = indexer.connect
     indexer.connect = _pinned_connect(db_path, busy_ms)
     err = io.StringIO()
     try:
         with redirect_stderr(err):
-            r = _with_extractors(extractors, lambda: usage.record_session_safely(path, adapter))
+            r = _with_extractors(extractors, lambda: usage.record_session_safely(
+                path, adapter, force=force))
     finally:
         indexer.connect = saved
     return r, err.getvalue()
@@ -1676,8 +1678,13 @@ def test_session_end_hook_prices_the_session():
         assert len(price) == 1, (event, spawns)
         argv, kw = price[0]
         assert argv[0] == sys.executable and argv[1].endswith("session-hook.py"), argv
-        assert argv[2:] == ["--price", str(path)], argv
+        # SessionEnd's figure is the session's final one: it bypasses the minimum interval.
+        assert argv[2:] == ["--price", str(path)] + (["--force"] if event == "SessionEnd" else []), argv
         assert kw.get("start_new_session") is True and kw.get("stdin") == subprocess.DEVNULL, kw
+        # Real log files, never the CLI's own pipes (None) or a PIPE nobody reads.
+        for stream in ("stdout", "stderr"):
+            f = kw.get(stream)
+            assert isinstance(f, io.TextIOWrapper) and f.name.endswith("usage-hook.log"), (stream, f)
         c = sqlite3.connect(db)
         assert c.execute("SELECT cost_usd, cost_basis FROM sessions WHERE session_id = ?",
                          (_CLAUDE_SID,)).fetchone() == (None, None), event
@@ -2167,6 +2174,124 @@ def test_doctor_reports_opencode_v2_only_sessions():
         else:
             assert lines == [], p.stdout
     print("  ok  doctor: OpenCode sessions only in the v2 tables are reported (none without a DB)")
+
+
+def _counting(calls: list, on_call=None):
+    """An extractor that records each call (and runs on_call(path) first); one $20 event."""
+    def extract(path, sid):
+        calls.append(sid)
+        if on_call:
+            on_call(path)
+        return _one_event(path, sid)
+    return extract
+
+
+def _db_in_own_dir(*sids: str) -> str:
+    """A committed registry alone in a fresh temp directory (its price-locks/ lives
+    beside it), holding a bare `sessions` row per sid; its path."""
+    path = Path(tempfile.mkdtemp()) / "registry.db"
+    conn = indexer.connect(path)
+    migrate(conn)
+    conn.executemany("INSERT INTO sessions (session_id, cli_source) VALUES (?, 'claude')",
+                     [(s,) for s in sids])
+    conn.commit()
+    conn.close()
+    return str(path)
+
+
+def _cost(db: str, sid: str = "s1"):
+    c = sqlite3.connect(db)
+    try:
+        return c.execute("SELECT cost_usd FROM sessions WHERE session_id = ?", (sid,)).fetchone()[0]
+    finally:
+        c.close()
+
+
+def test_held_price_lock_skips_silently_and_a_dead_one_does_not_block():
+    import fcntl
+    db, calls = _db_in_own_dir("s1"), []
+    lock = Path(db).parent / "price-locks" / "s1.lock"
+    lock.parent.mkdir(parents=True)
+    holder = open(lock, "a")
+    fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)      # another pass is running
+    try:
+        r, err = _safely(db, Path("/t/s1.jsonl"), _FakeAdapter("claude", "s1"),
+                         {"claude": _counting(calls)})
+    finally:
+        holder.close()                                       # ... and dies: released
+    assert (r, err, calls, _cost(db)) == (None, "", [], None), (r, err, calls)
+    assert lock.exists()                                     # left behind, unlocked
+    _, err = _safely(db, Path("/t/s1.jsonl"), _FakeAdapter("claude", "s1"),
+                     {"claude": _counting(calls)})
+    assert (err, calls, _cost(db)) == ("", ["s1"], 20.0), (err, calls)
+    print("  ok  pricing lock: a held lock skips silently; a dead holder's file does not block")
+
+
+def test_pricing_without_fcntl_still_prices():
+    db, calls = _db_in_own_dir("s1"), []
+    saved = sys.modules.get("fcntl", _MISSING)
+    sys.modules["fcntl"] = None                              # `import fcntl` raises
+    try:
+        _, err = _safely(db, Path("/t/s1.jsonl"), _FakeAdapter("claude", "s1"),
+                         {"claude": _counting(calls)})
+    finally:
+        if saved is _MISSING:
+            sys.modules.pop("fcntl", None)
+        else:
+            sys.modules["fcntl"] = saved
+    assert (err, calls, _cost(db)) == ("", ["s1"], 20.0), (err, calls)
+    assert not (Path(db).parent / "price-locks").exists()
+    print("  ok  pricing lock: without fcntl (Windows) the pass runs unlocked, as before")
+
+
+def test_unusable_lock_dir_does_not_prevent_pricing():
+    db, calls = _db_in_own_dir("s1"), []
+    (Path(db).parent / "price-locks").write_text("a file where the lock directory should be")
+    _, err = _safely(db, Path("/t/s1.jsonl"), _FakeAdapter("claude", "s1"),
+                     {"claude": _counting(calls)})
+    assert (err, calls, _cost(db)) == ("", ["s1"], 20.0), (err, calls)
+    print("  ok  pricing lock: a lock file that cannot be created never stops the pass")
+
+
+def test_transcript_growing_during_a_pass_is_priced_once_more():
+    import os
+    import time
+
+    def grow(path):
+        with open(path, "a") as fh:
+            fh.write("{}\n")
+        st = os.stat(path)
+        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+
+    db, calls = _committed_db("s1"), []
+    path = Path(tempfile.mkdtemp()) / "s1.jsonl"
+    path.write_text("{}\n")
+    _safely(db, path, _FakeAdapter("claude", "s1"), {"claude": _counting(calls, grow)})
+    assert calls == ["s1", "s1"], calls                      # grew every time: still 2 passes
+    calls.clear()
+    time.sleep(0.01)
+    _safely(db, path, _FakeAdapter("claude", "s1"), {"claude": _counting(calls)}, force=True)
+    assert calls == ["s1"], calls                            # unchanged: one pass
+    print("  ok  pricing: a transcript that grows mid-pass gets exactly one more pass")
+
+
+def test_minimum_interval_skips_unless_forced():
+    db, calls = _committed_db("s1"), []
+    adapter, path = _FakeAdapter("claude", "s1"), Path("/t/s1.jsonl")
+    _safely(db, path, adapter, {"claude": _counting(calls)})
+    _safely(db, path, adapter, {"claude": _counting(calls)})           # within 60 s: skipped
+    assert calls == ["s1"], calls
+    _safely(db, path, adapter, {"claude": _counting(calls)}, force=True)
+    assert calls == ["s1", "s1"], calls
+    old = (datetime.now(timezone.utc) - timedelta(seconds=usage.PRICE_MIN_INTERVAL_S + 5)
+           ).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    c = sqlite3.connect(db)
+    c.execute("UPDATE sessions SET cost_computed_at = ?", (old,))
+    c.commit()
+    c.close()
+    _safely(db, path, adapter, {"claude": _counting(calls)})           # older: priced
+    assert calls == ["s1", "s1", "s1"] and usage.PRICE_MIN_INTERVAL_S == 60, calls
+    print("  ok  pricing: a session priced under 60 s ago is skipped unless forced")
 
 
 if __name__ == "__main__":

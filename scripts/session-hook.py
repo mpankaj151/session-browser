@@ -30,7 +30,8 @@ Two tiers so perceived latency stays in the tens of milliseconds:
   Deferred (detached, not waited): spawn extract-reasoning.py to archive the raw
                    transcript and render the readable decision trail, and
                    `session-hook.py --price <transcript>` to price the session
-                   (usage events, list-price cost, billed figure). On
+                   (usage events, list-price cost, billed figure; --force on
+                   SessionEnd so the final figure is always computed). On
                    SessionEnd ONLY, additionally spawn
                    `enrich-sessions.py --session <id>` so the session gets its
                    journal-grade summary the moment it ends. (Stop fires after
@@ -92,20 +93,22 @@ ENRICH = _REPO / "scripts" / "enrich-sessions.py"
 # Code fires this hook -> the hook spawns enrichment again. Any value counts as "on".
 _SUPPRESS_ENV = "SESSION_BROWSER_SUPPRESS_HOOK"
 
-# `session-hook.py --price <transcript>` is the deferred pricing worker: the hook spawns
-# this same file with the flag, detached, rather than pricing in its own process.
+# `session-hook.py --price <transcript> [--force]` is the deferred pricing worker: the
+# hook spawns this same file with the flag, detached, rather than pricing in its own
+# process. --force (SessionEnd only) bypasses usage.PRICE_MIN_INTERVAL_S.
 _PRICE_FLAG = "--price"
+_FORCE_FLAG = "--force"
 
 
-def _price(path: Path) -> None:
+def _price(path: Path, force: bool = False) -> None:
     """Price one Claude transcript's session: extract its usage events, price them and
     roll the session up (usage.record_session_safely). Runs only in the detached child
     started by main(); never raises, and a failure is one `[usage] ...` stderr line in
     <log dir>/usage-hook.log. A transcript with no registry row (one the index excludes)
-    records nothing."""
+    records nothing. Without `force` a session priced under a minute ago is skipped."""
     import usage
     from sources.registry import _make_claude
-    usage.record_session_safely(path, _make_claude())
+    usage.record_session_safely(path, _make_claude(), force=force)
 
 
 def _read_payload() -> dict:
@@ -157,7 +160,7 @@ def main() -> None:
     # The detached pricing child this hook spawns (see the deferred tier below).
     if len(sys.argv) > 1 and sys.argv[1] == _PRICE_FLAG:
         if len(sys.argv) > 2:
-            _price(Path(sys.argv[2]).expanduser())
+            _price(Path(sys.argv[2]).expanduser(), force=_FORCE_FLAG in sys.argv[3:])
         return
 
     payload = _read_payload()
@@ -218,12 +221,16 @@ def main() -> None:
     # session — so it runs as its own detached child (this same file in --price mode),
     # exactly like the archive above, never before this process returns. Stop as well as
     # SessionEnd so the cost shown during a session follows it turn by turn; a re-run on
-    # unchanged usage rewrites the same figures.
-    if payload.get("hook_event_name") in ("Stop", "SessionEnd"):
+    # unchanged usage rewrites the same figures. A Stop within a minute of the last pass
+    # is skipped by the child (usage.PRICE_MIN_INTERVAL_S); SessionEnd forces the pass,
+    # because the session's final figure must always be computed.
+    event = payload.get("hook_event_name")
+    if event in ("Stop", "SessionEnd"):
         try:
             plog = open(sbconfig.LOG_DIR / "usage-hook.log", "a")
             subprocess.Popen(
-                [sys.executable, str(Path(__file__).resolve()), _PRICE_FLAG, str(path)],
+                [sys.executable, str(Path(__file__).resolve()), _PRICE_FLAG, str(path)]
+                + ([_FORCE_FLAG] if event == "SessionEnd" else []),
                 stdin=subprocess.DEVNULL, stdout=plog, stderr=plog,
                 start_new_session=True,
             )

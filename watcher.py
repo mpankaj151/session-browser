@@ -365,6 +365,8 @@ class _Handler(FileSystemEventHandler):
         # Indexed: now price it, still on this Timer thread and so still behind the
         # debounce. Only after a successful upsert — record_session needs the row — and
         # never from on_deleted. It never raises; a failure is one `[usage]` stderr line.
+        # Not forced: a session priced under usage.PRICE_MIN_INTERVAL_S ago is skipped,
+        # and a pass another process is running (a hook's child) is not duplicated.
         self._price(path)
 
     def _price(self, path: Path):
