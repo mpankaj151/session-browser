@@ -2105,6 +2105,141 @@ def test_opencode_stored_aggregates_give_way_to_message_events():
     print("  ok  opencode: stored aggregates give way to per-message events; billed unchanged")
 
 
+# Fix round 1: a full OpenCode extraction is authoritative; skipped and undated messages.
+def _oc_recorded(conn, tmp: Path, sid: str, models: dict):
+    """(Re)write `sid`'s mirror under tmp/mirror with `models`, index its header into
+    `conn` and run the cost pass on it. Returns (roll-up values, mirror path)."""
+    from sources.opencode import OpenCodeSource
+    path = _mirror(tmp / "mirror" / f"{sid}.jsonl", sid, models)
+    src = OpenCodeSource(data_dir=tmp / "data", mirror_dir=tmp / "mirror")
+    indexer.upsert(src.parse_header(path), conn=conn)
+    return usage.record_session(path, src, conn), path
+
+
+def test_opencode_reverted_message_leaves_the_store():
+    """OpenCode's undo deletes the reverted messages from its database and the mirror is
+    re-projected without them: the next pass drops their stored events, so the billed
+    figure follows the header down instead of keeping the reverted spend forever."""
+    sid = "ses_" + "undoneTurn".ljust(26, "0")
+    tmp, conn = Path(tempfile.mkdtemp()), _temp_db()
+    two = {"portkey/gpt-5.4": {"input": 10, "output": 5, "cost": 0.04},
+           "portkey/glm-5.1": {"input": 20, "output": 6, "cost": 0.0185}}
+    r, _ = _oc_recorded(conn, tmp, sid, two)
+    assert r["cost_billed_usd"] == 0.0585, r
+    r, path = _oc_recorded(conn, tmp, sid, {"portkey/gpt-5.4": two["portkey/gpt-5.4"]})
+    head = json.loads(path.read_text().splitlines()[0])
+    assert _ids(conn, sid) == [f"msg_{sid[4:]}_0"], _ids(conn, sid)
+    assert r["cost_billed_usd"] == head["stats"]["cost_usd"] == 0.04, r
+    assert _session_row(conn, sid, "cost_billed_usd", "input_tokens") == (0.04, 10)
+    print("  ok  opencode: a reverted message's event leaves the store; billed = the new header")
+
+
+def test_claude_reread_without_a_message_keeps_it():
+    """Claude stays non-authoritative: a session spans several files, and a read that
+    misses one must not erase the usage stored from it."""
+    sid = "0a1b2c3d-1111-4222-8333-444455556666"
+    path = Path(tempfile.mkdtemp()) / f"{sid}.jsonl"
+    conn = _db_with_session(sid)
+    for recs in ([_asst("msg_A", _USAGE_A), _asst("msg_B", {"output_tokens": 7})],
+                 [_asst("msg_A", _USAGE_A)]):
+        _write_jsonl(path, recs)
+        usage.record_session(path, _FakeAdapter("claude", sid), conn)
+    assert _ids(conn, sid) == ["msg_A", "msg_B"], _ids(conn, sid)
+    print("  ok  claude: a re-read missing a message keeps its stored event")
+
+
+def test_authoritative_reextraction_never_touches_another_sessions_event():
+    conn = _db_with_session("A")
+    conn.execute("INSERT INTO sessions (session_id) VALUES ('B')")
+    usage.replace_session_events(conn, "A", [_stored("e1", "claude-opus-5-5", "A", output_tokens=1)])
+    usage.replace_session_events(conn, "B", [_stored("e1", "claude-opus-5-5", "B", output_tokens=9),
+                                             _stored("e2", "claude-opus-5-5", "B", output_tokens=9)],
+                                 authoritative=True)
+    usage.replace_session_events(conn, "B", [_stored("e2", "claude-opus-5-5", "B", output_tokens=9)],
+                                 authoritative=True)
+    rows = sorted(tuple(r) for r in conn.execute(
+        "SELECT event_id, session_id, output_tokens FROM usage_events"))
+    assert rows == [("e1", "A", 1), ("e2", "B", 9)], rows
+    print("  ok  event store: an authoritative re-read never deletes another session's event")
+
+
+def test_empty_opencode_extraction_keeps_stored_events():
+    """An unreadable mirror extracts nothing; nothing stored is deleted or re-figured."""
+    sid = "ses_" + "goneMirror".ljust(26, "0")
+    tmp, conn = Path(tempfile.mkdtemp()), _temp_db()
+    _oc_recorded(conn, tmp, sid, {"portkey/glm-5.1": {"input": 20, "output": 6, "cost": 0.0185}})
+    before = _session_row(conn, sid, "cost_billed_usd", "input_tokens", "cost_complete")
+    with redirect_stderr(io.StringIO()):
+        usage.record_session(tmp / "nonexistent.jsonl", _FakeAdapter("opencode", sid), conn)
+    assert _ids(conn, sid) == [f"msg_{sid[4:]}_0"], _ids(conn, sid)
+    assert _session_row(conn, sid, "cost_billed_usd", "input_tokens", "cost_complete") == before
+    assert before[:2] == (0.0185, 20), before
+    print("  ok  opencode: an empty extraction keeps the stored events and figures")
+
+
+def test_authoritative_reextraction_with_many_ids():
+    conn = _db_with_session("S", "opencode")
+    evs = [_stored(f"msg_{k:05d}", "claude-opus-5-5", "S", output_tokens=1) for k in range(1500)]
+    assert usage.replace_session_events(conn, "S", evs, authoritative=True) == 1500
+    assert usage.replace_session_events(conn, "S", evs[:700] + evs[701:], authoritative=True) == 1499
+    assert "msg_00700" not in _ids(conn, "S") and len(set(_ids(conn, "S"))) == 1499
+    print("  ok  event store: an authoritative re-read over 1,500 ids drops exactly the missing one")
+
+
+def test_opencode_message_without_id_marks_the_session_incomplete():
+    sid = "ses_" + "idlessMsg".ljust(26, "0")
+    model = {"portkey/gpt-5.4": {"input": 10, "output": 5, "cost": 0.04}}
+    tmp, conn = Path(tempfile.mkdtemp()), _temp_db()
+    r, path = _oc_recorded(conn, tmp, sid, model)
+    assert r["cost_complete"] == 1, r            # complete without the id-less message
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"type": "message", "session": sid, "info": {
+            "role": "assistant", "providerID": "portkey", "modelID": "gpt-5.4", "cost": 0.5,
+            "tokens": {"input": 3}}}) + "\n")
+    from sources.opencode import OpenCodeSource
+    err = io.StringIO()
+    with redirect_stderr(err):
+        r = usage.record_session(path, OpenCodeSource(data_dir=tmp / "data",
+                                                      mirror_dir=tmp / "mirror"), conn)
+    assert r["cost_complete"] == 0 and r["cost_billed_usd"] == 0.04, r
+    assert _session_row(conn, sid, "cost_complete") == (0,)
+    assert err.getvalue().splitlines() == [
+        f"  ! usage: skipped 1 OpenCode message(s) of {sid} with no id"], err.getvalue()
+    print("  ok  opencode: a message skipped for having no id leaves the session incomplete")
+
+
+def test_undated_message_is_priced_by_the_header_date():
+    """A per-message event with no time.created is dated by the session's last activity,
+    as an aggregate is, so it still finds its price row."""
+    sid = "ses_" + "undatedMsg".ljust(26, "0")
+    tmp = Path(tempfile.mkdtemp())
+    path = _mirror(tmp / "mirror" / f"{sid}.jsonl", sid,
+                   {"portkey/gpt-5.4": {"input": 100_000, "output": 0, "cost": 0.25}})
+    lines = [json.loads(ln) for ln in path.read_text().splitlines()]
+    del lines[2]["info"]["time"]
+    path.write_text("".join(json.dumps(ln) + "\n" for ln in lines))
+    from sources.opencode import OpenCodeSource
+    src = OpenCodeSource(data_dir=tmp / "data", mirror_dir=tmp / "mirror")
+    conn = _temp_db()
+    indexer.upsert(src.parse_header(path), conn=conn)
+    r = usage.record_session(path, src, conn)
+    ev = _one(conn, "SELECT ts, list_usd, is_aggregate FROM usage_events")
+    assert ev == (src.parse_header(path).last_activity, 0.25, 0), ev
+    assert (r["cost_usd"], r["cost_complete"]) == (0.25, 1), r
+    print("  ok  record_session: an undated per-message event is dated by the header and priced")
+
+
+def test_unpriced_summary_skips_models_with_a_recorded_cost():
+    conn = _db_with_session("S", "opencode")
+    usage.replace_session_events(conn, "S", [
+        UsageEvent(event_id="m1", session_id="S", cli_source="opencode", model="portkey/glm-x",
+                   input_tokens=10, source_usd=0.01),
+        UsageEvent(event_id="m2", session_id="S", cli_source="opencode", model="ollama/qwen-x",
+                   input_tokens=10)])
+    assert cc._unpriced_models(conn, ["opencode"]) == [("ollama/qwen-x", 1)]
+    print("  ok  compute-costs: a model with a recorded cost is not listed as unpriced")
+
+
 if __name__ == "__main__":
     print("Session Browser cost-accounting tests")
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]

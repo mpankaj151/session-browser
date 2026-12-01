@@ -102,7 +102,8 @@ def _storable(ev: UsageEvent) -> bool:
                if isinstance(v, int) and not isinstance(v, bool))
 
 
-def replace_session_events(conn, session_id: str, events: list[UsageEvent]) -> int:
+def replace_session_events(conn, session_id: str, events: list[UsageEvent], *,
+                           authoritative: bool = False) -> int:
     """Store `events` as `session_id`'s usage. Returns how many rows the session owns
     afterwards.
 
@@ -124,6 +125,15 @@ def replace_session_events(conn, session_id: str, events: list[UsageEvent]) -> i
     short, a format the extractor no longer reads) must not wipe events stored from an
     earlier, fuller read.
 
+    `authoritative` lifts the never-shrink rule for a source whose extraction is always
+    the whole session (usage_extractors.AUTHORITATIVE — OpenCode, whose mirror is one
+    file read whole, and whose undo deletes the reverted messages): a non-empty
+    extraction then also deletes this session's stored per-response events whose id it
+    no longer contains, so the session's usage is exactly what the source now records.
+    Only this session's rows are deleted — never an event another session owns — and an
+    empty extraction still changes nothing. An id present but unstorable this time is
+    not "missing": its stored row is kept.
+
     An event with a count SQLite cannot store (beyond 64 bits) is skipped, with one
     stderr line for the call, so one corrupt record never costs the session its other
     events; a list of nothing but such events counts as empty.
@@ -133,10 +143,20 @@ def replace_session_events(conn, session_id: str, events: list[UsageEvent]) -> i
         bad = [ev.event_id for ev in events if not _storable(ev)]
         print(f"  ! usage: skipped {len(bad)} event(s) of {session_id} with a count too "
               f"large to store (first: {bad[0]})", file=sys.stderr)
+    seen = {ev.event_id for ev in events}
     events = storable
     if events:
         conn.execute("DELETE FROM usage_events WHERE session_id = ? AND is_aggregate = 1",
                      (session_id,))
+        if authoritative:
+            gone = [r[0] for r in conn.execute(
+                "SELECT event_id FROM usage_events WHERE session_id = ? AND is_aggregate = 0",
+                (session_id,)) if r[0] not in seen]
+            # In chunks: one bound parameter per id, under SQLite's variable limit.
+            for i in range(0, len(gone), 500):
+                chunk = gone[i:i + 500]
+                conn.execute(f"DELETE FROM usage_events WHERE session_id = ? AND event_id IN "
+                             f"({', '.join('?' * len(chunk))})", (session_id, *chunk))
         # Stored under the session being written, whatever the event says: this call is
         # what decides ownership (a subagent's events belong to the parent session).
         conn.executemany(_INSERT_SQL, [{**asdict(ev), "session_id": session_id}
@@ -321,9 +341,14 @@ def record_session(path: Path, adapter, conn, billing: dict | None = None) -> di
     header does not parse, or the registry has no `sessions` row for its session (events
     stored for a row that does not exist would claim their ids before the real owner's
     pass). Extraction and pricing finish before the first write, so a caller that commits
-    per transcript never holds the write lock while one is read. An aggregate event with
-    no timestamp is dated by the header's last_activity (start_time when that is empty).
-    An event too large to store is skipped and leaves the session incomplete. `billing` defaults to default_billing(adapter.name); an
+    per transcript never holds the write lock while one is read. An event with no
+    timestamp (an aggregate, or a message whose time was not recorded) is dated by the
+    header's last_activity (start_time when that is empty). An event too large to store
+    is skipped and leaves the session incomplete, and so do records the extractor itself
+    had to skip: it may return a list carrying a `skipped` count
+    (usage_extractors.Extraction), which feeds the roll-up's missing_events. A source in
+    usage_extractors.AUTHORITATIVE has its events stored with authoritative=True (see
+    replace_session_events). `billing` defaults to default_billing(adapter.name); an
     unknown mode or cost provider raises ValueError before anything is written, so a bad
     config never leaves events replaced under a stale roll-up. Does not commit.
     """
@@ -333,6 +358,7 @@ def record_session(path: Path, adapter, conn, billing: dict | None = None) -> di
         # Imported here so this module works (and its tests run) without the extractor
         # table; only the module itself being absent counts as "no extractor" — an
         # import error inside it is a bug and propagates.
+        import usage_extractors
         from usage_extractors import EXTRACTORS
     except ModuleNotFoundError as e:
         if e.name != "usage_extractors":
@@ -352,15 +378,19 @@ def record_session(path: Path, adapter, conn, billing: dict | None = None) -> di
     events = extract(path, header.session_id)
     pricing = costs.load_pricing()
     for ev in events:
-        # An aggregate covers a whole session and has no one time of its own: it is
-        # dated by the session's last activity, which picks the price row in force.
-        if ev.is_aggregate and not ev.ts:
+        # An aggregate covers a whole session and has no one time of its own, and a
+        # response whose time was not recorded has lost its own: either is dated by the
+        # session's last activity, which picks the price row in force.
+        if not ev.ts:
             ev.ts = (getattr(header, "last_activity", "")
                      or getattr(header, "start_time", "") or "")
         ev.list_usd = costs.price_event(ev, pricing)
         ev.price_version = pricing.get("version", "")
     # Counted here rather than returned by replace_session_events (which reports the
     # rows the session owns): a skipped event is usage the roll-up cannot see.
-    skipped = sum(1 for ev in events if not _storable(ev))
-    replace_session_events(conn, header.session_id, events)
+    skipped = (sum(1 for ev in events if not _storable(ev))
+               + getattr(events, "skipped", 0))
+    replace_session_events(conn, header.session_id, events,
+                           authoritative=adapter.name in getattr(
+                               usage_extractors, "AUTHORITATIVE", ()))
     return rollup_session(conn, header.session_id, billing, missing_events=skipped)

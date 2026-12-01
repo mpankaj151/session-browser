@@ -30,6 +30,14 @@ from costs import as_int
 from usage import UsageEvent
 
 
+class Extraction(list):
+    """A list of UsageEvents that also says how many usage records the extractor had to
+    skip (`skipped`): records it saw but could not turn into an event, such as an
+    OpenCode message with no id. usage.record_session() adds the count to the roll-up's
+    missing_events, so such a session is marked incomplete. A plain list means none."""
+    skipped: int = 0
+
+
 def _s(val) -> str:
     """A text field as a str; "" for null or any non-string value (a dict, a number)."""
     return val if isinstance(val, str) else ""
@@ -361,13 +369,16 @@ def extract_opencode(path: Path, session_id: str) -> list[UsageEvent]:
        "parts":[…]}
 
     Each assistant message is one model response, so its event is not an aggregate and
-    its own prompt picks the price tier. Fields are read exactly as the adapter's roll-up
-    reads them for line 1's stats.models (_project_root), so the events always add up to
-    that header: model is "provider/model" (sources.opencode._model_key), output is output
-    plus reasoning, cache writes count as 5-minute, and a message with spend but no model
-    is bucketed under "unknown/unknown". A message on a child session (its line's
-    "session" is not the root's id) has is_subagent=True. ts is the message's creation
-    time.
+    its own prompt picks the price tier. The events must add up to line 1's
+    stats.models, which the adapter's roll-up (_project_root) builds from the same
+    messages. What is shared with it is the model key: the same helper,
+    sources.opencode._model_key ("provider/model"; spend with no model is bucketed under
+    "unknown/unknown", as there). The token and cost reads are re-implemented here to
+    the same rules — input; output plus reasoning; cache read; cache write, counted as
+    5-minute; cost — and a test plus the real-file check hold the two to each other.
+    A message on a child session (its line's "session" is not the root's id) has
+    is_subagent=True. ts is the message's creation time ("" when not recorded:
+    record_session then dates it by the session).
 
     source_usd is the message's recorded cost — what a metered or gateway-routed provider
     (Portkey on the office laptop) actually billed, including models pricing.json will
@@ -375,10 +386,19 @@ def extract_opencode(path: Path, session_id: str) -> list[UsageEvent]:
     message carrying neither tokens nor a recorded cost is no event.
 
     event_id is the message's own id (OpenCode's are globally unique, "msg_…"). A message
-    without one is skipped and counted in one stderr line: an id made up from its
+    without one is skipped, counted in one stderr line and in the result's `skipped`
+    (see Extraction), so the session is marked incomplete: an id made up from its
     position would change whenever the file is re-projected. An unparseable line is
-    skipped, and a read that fails part-way keeps the events read before it.
+    skipped.
+
+    The extraction is the session's whole usage (OpenCode is in AUTHORITATIVE): events
+    stored from messages that are no longer in the mirror are deleted on the next pass.
+    So a read that fails part-way returns nothing at all — the events before the failure
+    are not the whole session, and an empty extraction leaves the stored ones alone.
     """
+    # TODO: move a shared message_spend(info) helper into sources/opencode.py, used by
+    # both _project_root and this extractor, once that file is free to edit, so the token
+    # and cost rules live in one place.
     from sources.base import to_iso_utc
     from sources.opencode import _model_key
     events: dict[str, UsageEvent] = {}
@@ -430,11 +450,13 @@ def extract_opencode(path: Path, session_id: str) -> list[UsageEvent]:
                     cache_read_tokens=read, cache_write_5m_tokens=write,
                     source_usd=source_usd)
     except OSError:
-        pass
+        return Extraction()
     if no_id:
         print(f"  ! usage: skipped {no_id} OpenCode message(s) of {session_id} with no id",
               file=sys.stderr)
-    return list(events.values())
+    out = Extraction(events.values())
+    out.skipped = no_id
+    return out
 
 
 EXTRACTORS: dict[str, Callable[[Path, str], list[UsageEvent]]] = {
@@ -443,3 +465,14 @@ EXTRACTORS: dict[str, Callable[[Path, str], list[UsageEvent]]] = {
     "copilot": extract_copilot,
     "opencode": extract_opencode,
 }
+
+# Sources whose extraction is the session's whole usage, every time: their events are
+# stored with replace_session_events(authoritative=True), so an event no longer in the
+# transcript is deleted. OpenCode belongs here: its mirror is one file, read whole, and
+# OpenCode's undo deletes the reverted messages from its database (the mirror is then
+# re-projected without them), so keeping their stored events would bill spend OpenCode no
+# longer records. Claude and Codex do not: a Claude session spans several files (its
+# subagent transcripts can vanish or fail to open while the main one survives) and a
+# Codex rollout only grows, so a partial read must never erase usage stored from a
+# fuller one. Copilot's aggregates are replaced on every read anyway.
+AUTHORITATIVE = {"opencode"}

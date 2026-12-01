@@ -169,12 +169,17 @@ def recost_legacy_from_vault(conn, registry: dict) -> int:
 
 
 def _unpriced_models(conn, sources: list[str]) -> list[tuple[str, int]]:
-    """(model, event count) for every model with tokens but no list price, in `sources`."""
+    """(model, event count) for every model with tokens but no list price, in `sources`.
+
+    An event that carries a cost the source recorded itself (source_usd, OpenCode) is
+    not counted: its cost is known, so a missing list price there is no pricing gap —
+    on a gateway setup such models are most of the list, and the lines were noise."""
     if not sources:
         return []
     marks = ",".join("?" * len(sources))
     return [tuple(r) for r in conn.execute(
         "SELECT model, COUNT(*) FROM usage_events WHERE list_usd IS NULL "
+        "AND source_usd IS NULL "
         "AND input_tokens + output_tokens + cache_read_tokens + cache_write_5m_tokens "
         f"    + cache_write_1h_tokens > 0 AND cli_source IN ({marks}) "
         "GROUP BY model ORDER BY model", sources)]
