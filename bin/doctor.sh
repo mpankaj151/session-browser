@@ -13,7 +13,8 @@
 #             --lite install, Claude Code not installed here). Not a problem to fix.
 #   red   ✗   actually broken: fix this.
 #
-# SECTIONS, in order: the venv and its libraries; the registry database; "resume sync"
+# SECTIONS, in order: the venv and its libraries; the registry database; costs (price
+# table age, unpriced models, legacy figures); "resume sync"
 # (duplicate Claude transcripts); which CLIs have transcripts on disk; the enrichment
 # summariser; the Claude hook and the OpenCode plugin; the background jobs and the web UI.
 #
@@ -78,6 +79,71 @@ try:
     print(f"  \033[32m✓\033[0m {n} sessions · {e} embedded · {r} with reasoning trails")
 except Exception as ex:
     print(f"  \033[31m✗\033[0m db error: {ex}")
+PYEOF
+
+echo "[costs]"
+# Three checks on the cost figures (docs/ARCHITECTURE.md has the cost model):
+#   pricing.json age  — list prices are copied by hand from the vendors' pages, and its
+#                       "version" is the date they were checked; past 60 days, re-check.
+#   unpriced models   — a model used in the last 30 days that pricing.json does not list
+#                       by its exact id has no list-price cost (never a guessed one).
+#   legacy rows       — costs written before per-event pricing; compute-costs can re-cost
+#                       the ones whose transcript is gone from their raw-vault copy.
+# Read-only: the registry is opened with mode=ro, and a registry that does not exist yet,
+# or predates the usage_events table (schema v2), simply skips the two registry checks.
+"$PY" - "$REPO" <<'PYEOF'
+import json, sqlite3, sys; sys.path.insert(0, sys.argv[1])
+from datetime import date, datetime, timedelta, timezone
+import sbconfig
+AMBER, GREEN, RED = "\033[33m∼\033[0m", "\033[32m✓\033[0m", "\033[31m✗\033[0m"
+try:
+    with open(sbconfig.PRICING_PATH) as fh:
+        version = str(json.load(fh).get("version", ""))
+except Exception as ex:
+    version = None
+    print(f"  {RED} pricing.json unreadable ({ex}) — the cost pass is skipped until it is fixed")
+if version is not None:
+    try:
+        age = (date.today() - date.fromisoformat(version[:10])).days
+    except ValueError:
+        print(f"  {AMBER} pricing.json version {version!r} is not a YYYY-MM-DD date — cannot tell its age")
+    else:
+        if age > 60:
+            print(f"  {AMBER} pricing.json is {age} days old (version {version}) — check vendor price pages")
+        else:
+            print(f"  {GREEN} pricing.json version {version} ({age} days old)")
+def registry_checks(conn):
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "usage_events" not in tables:
+        return                        # a v2 registry: nothing priced per event yet
+    since = (datetime.now(timezone.utc) - timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%S")
+    unpriced = conn.execute(
+        "SELECT COALESCE(NULLIF(model, ''), '(no model)'), COUNT(*) FROM usage_events "
+        "WHERE list_usd IS NULL AND ts >= ? AND input_tokens + output_tokens "
+        "+ cache_read_tokens + cache_write_5m_tokens + cache_write_1h_tokens > 0 "
+        "GROUP BY 1 ORDER BY 2 DESC, 1", (since,)).fetchall()
+    if unpriced:
+        print(f"  {AMBER} {len(unpriced)} model(s) used in the last 30 days have no list price in pricing.json:")
+        for model, n in unpriced:
+            print(f"      {model} ({n} events)")
+        print("      -> add each exact id to pricing.json if it has a public list price "
+              "(a cost the CLI recorded itself, as OpenCode does, is still shown)")
+    else:
+        print(f"  {GREEN} every model used in the last 30 days is priced")
+    legacy = conn.execute("SELECT COUNT(*) FROM sessions WHERE cost_basis = 'legacy'").fetchone()[0]
+    if legacy:
+        print(f"  {AMBER} {legacy} session(s) keep a legacy cost figure (written before per-event "
+              "pricing) — re-cost from the raw vault: .venv/bin/python scripts/compute-costs.py --legacy-from-vault")
+# No registry yet (a fresh install): nothing to check, and nothing is created here.
+if sbconfig.DB_PATH.is_file():
+    try:
+        conn = sqlite3.connect(sbconfig.DB_PATH.resolve().as_uri() + "?mode=ro", uri=True)
+        try:
+            registry_checks(conn)
+        finally:
+            conn.close()
+    except sqlite3.Error as ex:
+        print(f"  {AMBER} cost checks skipped: {ex}")
 PYEOF
 
 echo "[resume sync]"

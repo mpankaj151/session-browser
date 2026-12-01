@@ -93,7 +93,8 @@ def run(session_id: str, *, adapter=None, conn=None, deleted: bool = False, spaw
       spawn    False suppresses the detached reasoning-extraction child (tests, dry runs).
 
     Side effects: rewrites one mirror JSONL, upserts one registry row, writes the race-guard
-    mark, and (unless spawn=False) starts one detached subprocess.
+    mark, prices the session (only when it opened its own connection), and (unless
+    spawn=False) starts one detached subprocess.
     """
     # Imported here, not at module level: an import failure at module scope would make the
     # process exit nonzero before main()'s guard could catch it.
@@ -138,6 +139,19 @@ def run(session_id: str, *, adapter=None, conn=None, deleted: bool = False, spaw
     # Mark the ROOT (the id that was indexed): within 30 s the watcher will see the mirror
     # file change and must skip it rather than index the same session again.
     hookstate.mark(root)
+    # Price the root now that its row is committed: usage events from the mirror, with
+    # OpenCode's own recorded cost as the billed figure. In-process is fine here — the
+    # plugin already spawned this script detached, so OpenCode never waits on it — and
+    # record_session_safely never raises (a failure is one `[usage]` stderr line). Only
+    # when this call owns its connection: a caller that passed one still holds the
+    # upsert uncommitted, so a second connection could neither see the row nor write.
+    if own:
+        try:
+            import usage
+            usage.record_session_safely(path, adapter)
+        except Exception as e:  # noqa: BLE001 — e.g. usage.py itself failing to import
+            # The nightly compute-costs pass prices the session anyway.
+            print(f"[opencode-hook] price error: {e}", file=sys.stderr)
     if spawn:
         import subprocess
         import sbconfig

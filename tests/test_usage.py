@@ -1509,6 +1509,435 @@ def test_record_session_without_a_registry_row_stores_nothing():
     print("  ok  record_session: a transcript with no `sessions` row stores no events")
 
 
+# --- Task 11: session-end pricing, doctor, OpenCode drift ---
+import re  # noqa: E402
+import shutil  # noqa: E402
+from datetime import date, datetime, timedelta, timezone  # noqa: E402
+
+
+def _load_test_module(name: str):
+    """Import a sibling test file as a module, for its fixtures (nothing runs on import)."""
+    spec = _ilu.spec_from_file_location(f"_{name}", _REPO / "tests" / f"{name}.py")
+    mod = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _pinned_connect(db_path: str, busy_ms: int | None = None):
+    """A stand-in for indexer.connect that always opens `db_path` (optionally with a
+    shorter busy_timeout), so nothing under test can reach the configured registry."""
+    orig = indexer.connect
+
+    def connect(*a, **k):
+        c = orig(db_path)
+        if busy_ms is not None:
+            c.execute(f"PRAGMA busy_timeout = {int(busy_ms)}")
+        return c
+    return connect
+
+
+def _safely(db_path: str, path, adapter, extractors, busy_ms: int | None = None):
+    """usage.record_session_safely() over `db_path` with `extractors`; (result, stderr)."""
+    saved = indexer.connect
+    indexer.connect = _pinned_connect(db_path, busy_ms)
+    err = io.StringIO()
+    try:
+        with redirect_stderr(err):
+            r = _with_extractors(extractors, lambda: usage.record_session_safely(path, adapter))
+    finally:
+        indexer.connect = saved
+    return r, err.getvalue()
+
+
+class _ReadingAdapter(_FakeAdapter):
+    """Reads the transcript the way a real adapter does — so an unreadable one raises."""
+    def parse_header(self, path):
+        Path(path).read_text()
+        return _FakeHeader(self._sid)
+
+
+def test_record_session_safely_never_raises():
+    db = _committed_db("s1")
+    # 1. An unreadable transcript (a directory where the file should be): one line, None.
+    r, err = _safely(db, Path(tempfile.mkdtemp()), _ReadingAdapter("claude", "s1"),
+                     {"claude": _one_event})
+    assert r is None, r
+    assert len(err.splitlines()) == 1 and err.startswith("[usage] "), repr(err)
+    # 2. A registry another process holds the write lock on, past busy_timeout.
+    holder = sqlite3.connect(db, isolation_level=None)
+    holder.execute("BEGIN IMMEDIATE")
+    try:
+        r, err = _safely(db, Path("/t/s1.jsonl"), _FakeAdapter("claude", "s1"),
+                         {"claude": _one_event}, busy_ms=50)
+    finally:
+        holder.execute("ROLLBACK")
+        holder.close()
+    assert r is None, r
+    assert len(err.splitlines()) == 1 and err.startswith("[usage] ") and "locked" in err, repr(err)
+    c = sqlite3.connect(db)
+    assert c.execute("SELECT cost_usd FROM sessions").fetchone() == (None,)
+    assert c.execute("SELECT COUNT(*) FROM usage_events").fetchone() == (0,)
+    c.close()
+    # 3. The normal case: committed, visible to a fresh connection, silent.
+    r, err = _safely(db, Path("/t/s1.jsonl"), _FakeAdapter("claude", "s1"), {"claude": _one_event})
+    assert r is None and err == "", (r, err)
+    c = sqlite3.connect(db)
+    assert c.execute("SELECT cost_usd, cost_basis FROM sessions").fetchone() == (20.0, "subscription")
+    c.close()
+    print("  ok  record_session_safely: unreadable path / locked DB -> None and one [usage] line")
+
+
+def test_record_session_safely_holds_no_write_lock_while_parsing():
+    db = _committed_db("s1")
+    probes = []
+
+    def extract(path, sid):
+        probe = sqlite3.connect(db, timeout=0, isolation_level=None)
+        try:
+            probe.execute("PRAGMA busy_timeout = 0")
+            probe.execute("BEGIN IMMEDIATE")
+            probe.execute("COMMIT")
+            probes.append("ok")
+        except sqlite3.OperationalError as e:
+            probes.append(str(e))
+        finally:
+            probe.close()
+        return _one_event(path, sid)
+
+    _, err = _safely(db, Path("/t/s1.jsonl"), _FakeAdapter("claude", "s1"), {"claude": extract})
+    assert probes == ["ok"] and err == "", (probes, err)
+    print("  ok  record_session_safely: another writer can lock the registry during extraction")
+
+
+def test_record_session_safely_skips_without_a_pricing_table():
+    """No pricing.json: pricing against an empty table would overwrite stored figures
+    with NULL, so — as in the nightly pass — nothing is recorded."""
+    db = _committed_db("s1")
+    c = sqlite3.connect(db)
+    c.execute("UPDATE sessions SET cost_usd = 3.5, cost_basis = 'legacy'")
+    c.commit()
+    c.close()
+    missing = Path(tempfile.mkdtemp()) / "pricing.json"
+    _, err = _with_pricing_path(missing, lambda: _safely(
+        db, Path("/t/s1.jsonl"), _FakeAdapter("claude", "s1"), {"claude": _one_event}))
+    assert err == "", err
+    c = sqlite3.connect(db)
+    assert c.execute("SELECT cost_usd, cost_basis FROM sessions").fetchone() == (3.5, "legacy")
+    assert c.execute("SELECT COUNT(*) FROM usage_events").fetchone() == (0,)
+    c.close()
+    print("  ok  record_session_safely: no pricing table -> nothing written, stored cost kept")
+
+
+_CLAUDE_SID = "0a1b2c3d-1111-4222-8333-444455556666"
+
+
+def _claude_transcript(root: Path, sid: str = _CLAUDE_SID) -> Path:
+    """A one-turn Claude Code transcript under <root>/-x/: one typed prompt, msg_A."""
+    return _write_jsonl(root / "-x" / f"{sid}.jsonl", [
+        {"type": "user", "cwd": "/x", "timestamp": "2026-11-29T10:00:00Z",
+         "promptSource": "typed", "message": {"role": "user", "content": "hello"}},
+        _asst("msg_A", _USAGE_A)])
+
+
+def _run_session_hook(db: str, payload: dict, tmp: Path) -> list:
+    """Run scripts/session-hook.py main() in-process with every side channel pinned to
+    `tmp`: the registry to `db`, logs and the race-guard file under tmp, and
+    subprocess.Popen replaced by a recorder. Returns the recorded (argv, kwargs) spawns."""
+    import hookstate  # noqa: F401 — main() imports it; make sure HOOK_STATE is ours
+    hook = _load_script("session-hook")
+    spawns = []
+    saved = (indexer.connect, subprocess.Popen, sys.stdin, sbconfig.LOG_DIR,
+             sbconfig.HOOK_STATE, sbconfig.ensure_dirs)
+    indexer.connect = _pinned_connect(db)
+    subprocess.Popen = lambda argv, **kw: spawns.append((list(argv), kw)) or types.SimpleNamespace(pid=1)
+    sys.stdin = io.StringIO(json.dumps(payload))
+    sbconfig.LOG_DIR = tmp / "logs"
+    sbconfig.LOG_DIR.mkdir(exist_ok=True)
+    sbconfig.HOOK_STATE = tmp / "hook-state.json"
+    sbconfig.ensure_dirs = lambda: None
+    try:
+        hook.main()
+    finally:
+        (indexer.connect, subprocess.Popen, sys.stdin, sbconfig.LOG_DIR,
+         sbconfig.HOOK_STATE, sbconfig.ensure_dirs) = saved
+    return spawns
+
+
+def test_session_end_hook_prices_the_session():
+    """SessionEnd and Stop each spawn the pricing pass as a detached child (never inline:
+    the row has no cost when the hook returns); running that child's exact command prices
+    the session. A transcript the index excludes spawns nothing."""
+    tmp = Path(tempfile.mkdtemp())
+    path = _claude_transcript(tmp / "projects")
+    db = _committed_db()
+    for event in ("SessionEnd", "Stop"):
+        spawns = _run_session_hook(db, {"transcript_path": str(path), "hook_event_name": event}, tmp)
+        price = [(a, kw) for a, kw in spawns if "--price" in a]
+        assert len(price) == 1, (event, spawns)
+        argv, kw = price[0]
+        assert argv[0] == sys.executable and argv[1].endswith("session-hook.py"), argv
+        assert argv[2:] == ["--price", str(path)], argv
+        assert kw.get("start_new_session") is True and kw.get("stdin") == subprocess.DEVNULL, kw
+        c = sqlite3.connect(db)
+        assert c.execute("SELECT cost_usd, cost_basis FROM sessions WHERE session_id = ?",
+                         (_CLAUDE_SID,)).fetchone() == (None, None), event
+        c.close()
+    # The detached command itself, run to completion under a pre-plan config.toml.
+    home = tmp / "home"
+    home.mkdir()
+    env = {**_cost_pass_env(home, _PRE_PLAN_CONFIG), "SB_DB": db}
+    p = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=120)
+    assert p.returncode == 0 and "Traceback" not in p.stderr, p.stdout + p.stderr
+    c = sqlite3.connect(db)
+    assert c.execute("SELECT cost_usd, cost_basis FROM sessions WHERE session_id = ?",
+                     (_CLAUDE_SID,)).fetchone() == (0.00714, "subscription")
+    c.close()
+    # A headless run the index excludes: no row, no spawn of any kind.
+    sdk = _write_jsonl(tmp / "projects" / "-x" / "11111111-2222-4333-8444-555555555555.jsonl", [
+        {"type": "user", "entrypoint": "sdk-cli", "cwd": "/x", "timestamp": "2026-11-29T10:00:00Z",
+         "message": {"role": "user", "content": "summarise"}}])
+    assert _run_session_hook(db, {"transcript_path": str(sdk),
+                                  "hook_event_name": "SessionEnd"}, tmp) == []
+    print("  ok  session hook: SessionEnd/Stop price in a detached child; the child prices the row")
+
+
+def test_session_hook_price_mode_always_exits_zero():
+    """`session-hook.py --price` with a missing file, no path, or an unreadable registry
+    exits 0 and prints no traceback — the same contract as the hook itself."""
+    tmp = Path(tempfile.mkdtemp())
+    env = {**_cost_pass_env(tmp, _PRE_PLAN_CONFIG), "SB_DB": str(tmp / "no" / "such" / "r.db")}
+    hook = str(_REPO / "scripts" / "session-hook.py")
+    for extra in (["--price", str(tmp / "gone.jsonl")], ["--price"],
+                  ["--price", str(_claude_transcript(tmp / "projects"))]):
+        p = subprocess.run([sys.executable, hook, *extra], env=env, capture_output=True,
+                           text=True, timeout=60, stdin=subprocess.DEVNULL)
+        assert p.returncode == 0 and "Traceback" not in p.stderr, (extra, p.stderr)
+        assert len(p.stderr.splitlines()) <= 1, (extra, p.stderr)
+    print("  ok  session-hook --price exits 0 on every failure path")
+
+
+class _WatchedAdapter:
+    """A watcher source: every .jsonl is a session named by its stem, header from a fixed
+    template (cli_source codex), so the handler's real upsert path runs."""
+    name = "codex"
+
+    def session_id_for_path(self, p):
+        return Path(p).stem if str(p).endswith(".jsonl") else None
+
+    def parse_header(self, path):
+        from sources.base import SessionHeader
+        return SessionHeader(session_id=Path(path).stem, cli_source="codex",
+                             project_path=str(Path(path).parent),
+                             cwd="/x", folder_name="x", start_time="2026-11-29T09:00:00Z",
+                             last_activity="2026-11-29T10:00:00Z", first_message="hi",
+                             turn_count=1)
+
+
+def _codex_event(path, sid):
+    return [UsageEvent(event_id=f"{sid}:claude-opus-5-5", session_id=sid, cli_source="codex",
+                       ts="2026-11-29T10:00:00Z", model="claude-opus-5-5", output_tokens=M,
+                       is_aggregate=True)]
+
+
+def test_watcher_prices_after_upsert_and_never_on_delete():
+    import watcher
+    tmp = Path(tempfile.mkdtemp())
+    db = _committed_db()
+    logged = []
+    saved = (indexer.connect, watcher._log, sbconfig.HOOK_STATE)
+    indexer.connect = _pinned_connect(db)
+    watcher._log = logged.append
+    sbconfig.HOOK_STATE = tmp / "hook-state.json"
+    err = io.StringIO()
+    try:
+        h = watcher._Handler(_WatchedAdapter())
+        live = tmp / "cx-live.jsonl"
+        live.write_text("{}\n")
+        with redirect_stderr(err):
+            _with_extractors({"codex": _codex_event}, lambda: h._process(str(live)))
+        c = sqlite3.connect(db)
+        assert c.execute("SELECT cost_usd, cost_basis FROM sessions WHERE session_id = 'cx-live'"
+                         ).fetchone() == (20.0, "subscription"), logged
+        c.close()
+        # A failing cost pass costs one stderr line; the row is still indexed and the
+        # handler returns normally (the daemon keeps running).
+        def boom(path, sid):
+            raise RuntimeError("extractor exploded")
+        bad = tmp / "cx-bad.jsonl"
+        bad.write_text("{}\n")
+        with redirect_stderr(err):
+            _with_extractors({"codex": boom}, lambda: h._process(str(bad)))
+        assert [ln for ln in err.getvalue().splitlines() if "extractor exploded" in ln] == [
+            "[usage] " + str(bad) + ": extractor exploded"], err.getvalue()
+        c = sqlite3.connect(db)
+        assert c.execute("SELECT cost_usd FROM sessions WHERE session_id = 'cx-bad'"
+                         ).fetchone() == (None,)
+        c.close()
+        # A delete is an archive, never a cost pass.
+        calls = []
+        saved_safe = usage.record_session_safely
+        usage.record_session_safely = lambda *a, **k: calls.append(a)
+        try:
+            live.unlink()
+            h.on_deleted(types.SimpleNamespace(is_directory=False, src_path=str(live)))
+        finally:
+            usage.record_session_safely = saved_safe
+        assert calls == [], calls
+        assert any("archive [codex] cx-live" in ln for ln in logged), logged
+    finally:
+        indexer.connect, watcher._log, sbconfig.HOOK_STATE = saved
+    print("  ok  watcher: prices after a successful upsert, survives a failing pass, not on delete")
+
+
+def test_watcher_never_runs_two_passes_for_one_path_at_once():
+    """A live transcript settles again while its (slow) pass is still running: the second
+    settle does not start a parallel parse — it re-runs once the first finishes."""
+    import threading
+    import watcher
+    h = watcher._Handler(_WatchedAdapter())
+    started, release = threading.Event(), threading.Event()
+    runs, active, peak = [], [0], [0]
+
+    def slow(path, adapter):
+        active[0] += 1
+        peak[0] = max(peak[0], active[0])
+        runs.append(path)
+        if len(runs) == 1:
+            started.set()
+            release.wait(10)
+        active[0] -= 1
+
+    saved = usage.record_session_safely
+    usage.record_session_safely = slow
+    try:
+        t = threading.Thread(target=h._price, args=(Path("/t/a.jsonl"),))
+        t.start()
+        assert started.wait(10)
+        h._price(Path("/t/a.jsonl"))      # arrives mid-pass: queued, returns at once
+        h._price(Path("/t/a.jsonl"))      # a second one folds into the same re-run
+        release.set()
+        t.join(10)
+    finally:
+        usage.record_session_safely = saved
+    assert runs == [Path("/t/a.jsonl")] * 2 and peak[0] == 1, (runs, peak)
+    print("  ok  watcher: one cost pass per path at a time; a settle mid-pass re-runs once")
+
+
+def test_opencode_hook_prices_after_its_upsert():
+    """The real hook (owning its connection) prices the root right after the upsert, with
+    OpenCode's own recorded cost as the billed figure. A caller that passes its own
+    connection holds the transaction, so the hook leaves pricing to it."""
+    smoke = _load_test_module("test_smoke")
+    hook = _load_script("opencode-hook")
+    tmp = Path(tempfile.mkdtemp())
+    src = smoke._oc_source(tmp)
+    db = _committed_db()
+    caller = _temp_db()              # opened before indexer.connect is pinned to `db`
+    saved = (indexer.connect, sbconfig.HOOK_STATE)
+    indexer.connect = _pinned_connect(db)
+    sbconfig.HOOK_STATE = tmp / "hook-state.json"
+    try:
+        assert hook.run(smoke._OC_ROOT, adapter=src, spawn=False) == smoke._OC_ROOT
+        c = sqlite3.connect(db)
+        assert c.execute("SELECT cost_basis, cost_billed_usd FROM sessions WHERE session_id = ?",
+                         (smoke._OC_ROOT,)).fetchone() == ("source", 0.0185)
+        assert c.execute("SELECT COUNT(*) FROM usage_events").fetchone() == (1,)
+        c.close()
+        assert hook.run(smoke._OC_ROOT, adapter=src, conn=caller, spawn=False) == smoke._OC_ROOT
+        caller.commit()
+        row = tuple(caller.execute("SELECT cost_basis, cost_billed_usd FROM sessions").fetchone())
+        assert row == (None, None), row
+        assert caller.execute("SELECT COUNT(*) FROM usage_events").fetchone()[0] == 0
+    finally:
+        indexer.connect, sbconfig.HOOK_STATE = saved
+        caller.close()
+    print("  ok  opencode hook: prices the root after its own upsert, billed at OpenCode's cost")
+
+
+def _fake_repo(tmp: Path, pricing_version: str) -> Path:
+    """A copy of the repo layout doctor.sh can run from without a .venv: every top-level
+    entry linked to the real one, except bin/doctor.sh and sbconfig.py (copied, so the
+    script's REPO and sbconfig's pricing.json resolve here), a pricing.json carrying
+    `pricing_version`, and .venv/bin/python as a wrapper around this interpreter."""
+    repo = tmp / "repo"
+    repo.mkdir()
+    for entry in _REPO.iterdir():
+        if entry.name not in (".venv", ".git", "bin", "sbconfig.py", "pricing.json"):
+            (repo / entry.name).symlink_to(entry)
+    (repo / "bin").mkdir()
+    shutil.copy(_REPO / "bin" / "doctor.sh", repo / "bin" / "doctor.sh")
+    shutil.copy(_REPO / "sbconfig.py", repo / "sbconfig.py")
+    table = json.loads((_REPO / "pricing.json").read_text())
+    table["version"] = pricing_version
+    (repo / "pricing.json").write_text(json.dumps(table))
+    py = repo / ".venv" / "bin" / "python"
+    py.parent.mkdir(parents=True)
+    py.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
+    py.chmod(0o755)
+    return repo
+
+
+def _iso_days_ago(days: int) -> str:
+    return (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def test_doctor_reports_unpriced_recent_models():
+    tmp = Path(tempfile.mkdtemp())
+    stale = (date.today() - timedelta(days=75)).isoformat()
+    repo = _fake_repo(tmp, stale)
+    home = tmp / "home"
+    home.mkdir()
+    db = _committed_db("s1", "s2", "old")
+    conn = sqlite3.connect(db)
+    conn.execute("UPDATE sessions SET cost_usd = 1.0, cost_basis = 'legacy' WHERE session_id = 's2'")
+    recent, old = _iso_days_ago(2), _iso_days_ago(45)
+    rows = [("e1", "s1", "acme/mystery-1", recent, 10, None), ("e2", "s1", "acme/mystery-1", recent, 5, None),
+            ("e3", "s1", "claude-opus-5-5", recent, 10, 0.1),            # priced
+            ("e4", "s1", "acme/no-tokens", recent, 0, None),            # nothing billed
+            ("e5", "old", "acme/ancient", old, 10, None)]               # outside 30 days
+    conn.executemany("INSERT INTO usage_events (event_id, session_id, cli_source, model, ts, "
+                     "output_tokens, list_usd) VALUES (?, ?, 'claude', ?, ?, ?, ?)", rows)
+    conn.commit()
+    conn.close()
+    env = {**_cost_pass_env(home, _PRE_PLAN_CONFIG), "SB_DB": db}
+    p = subprocess.run(["bash", str(repo / "bin" / "doctor.sh")], env=env, capture_output=True,
+                       text=True, timeout=180)
+    out = p.stdout
+    assert p.returncode == 0 and "Traceback" not in out + p.stderr, out + p.stderr
+    days = (date.today() - date.fromisoformat(stale)).days
+    assert (f"pricing.json is {days} days old (version {stale}) — check vendor price pages"
+            in out), out
+    assert "acme/mystery-1 (2 events)" in out, out
+    assert "acme/no-tokens" not in out and "acme/ancient" not in out and "claude-opus-5-5 (" not in out, out
+    assert re.search(r"1 session\(s\).*legacy.*\.venv/bin/python scripts/compute-costs\.py "
+                     r"--legacy-from-vault", out), out
+    print("  ok  doctor: stale pricing.json, unpriced recent models and legacy rows reported")
+
+
+def _doctor_costs_block() -> str:
+    """The Python of doctor.sh's [costs] section, as its heredoc holds it."""
+    text = (_REPO / "bin" / "doctor.sh").read_text()
+    blocks = re.findall(r"<<'PYEOF'\n(.*?)\nPYEOF", text, re.S)
+    (block,) = [b for b in blocks if "usage_events" in b]
+    return block
+
+
+def test_doctor_cost_checks_skip_a_missing_or_v2_registry():
+    tmp = Path(tempfile.mkdtemp())
+    v2 = _v2_db_with_row("s1", cost_usd=2.0)
+    v2_path = v2.execute("PRAGMA database_list").fetchone()[2]
+    v2.close()
+    for db in (str(tmp / "no" / "such" / "registry.db"), v2_path):
+        env = {**_cost_pass_env(tmp, _PRE_PLAN_CONFIG), "SB_DB": db}
+        p = subprocess.run([sys.executable, "-", str(_REPO)], input=_doctor_costs_block(),
+                           env=env, capture_output=True, text=True, timeout=60)
+        assert p.returncode == 0 and p.stderr == "", (db, p.stderr)
+        assert "✗" not in p.stdout and "legacy" not in p.stdout and "events)" not in p.stdout, p.stdout
+        assert "pricing.json version" in p.stdout, p.stdout
+    assert not (tmp / "no").exists()
+    print("  ok  doctor: cost checks skip silently with no registry or a v2 one")
+
+
 if __name__ == "__main__":
     print("Session Browser cost-accounting tests")
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]

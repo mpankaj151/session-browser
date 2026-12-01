@@ -2,10 +2,11 @@
 """Filesystem watcher daemon — covers every enabled source.
 
 watchdog Observer over each source directory with a 500ms per-path debounce.
-On create/modify -> resolve owning adapter -> parse_header -> indexer.upsert.
-On delete -> indexer.archive. For Claude files it consults .hook-state.json and
-skips any session the Stop hook indexed within the last 30s (race-guard), so the
-two indexing paths never double-process the same file.
+On create/modify -> resolve owning adapter -> parse_header -> indexer.upsert ->
+price the session (usage.record_session_safely). On delete -> indexer.archive.
+For Claude files it consults .hook-state.json and skips any session the Stop
+hook indexed within the last 30s (race-guard), so the two indexing paths never
+double-process the same file.
 
 --- What this process is --------------------------------------------------------------
 
@@ -20,6 +21,7 @@ the registry through here. Terms: see docs/GLOSSARY.md.
 Its whole job is three lines of logic per event:
 
     file created/changed  ->  adapter.parse_header(path)  ->  indexer.upsert(header)
+                                                          ->  usage.record_session_safely
     file deleted          ->  adapter.session_id_for_path(path) -> indexer.archive(...)
     database write        ->  adapter.sync()  (a source with no per-session file)
 
@@ -80,6 +82,7 @@ sys.path.insert(0, str(_REPO))
 import hookstate  # noqa: E402
 import indexer  # noqa: E402
 import sbconfig  # noqa: E402
+import usage  # noqa: E402
 from sources.registry import build_source_registry  # noqa: E402
 
 # How long a path must stay quiet before it is parsed. Long enough to collapse the
@@ -300,6 +303,8 @@ class _Handler(FileSystemEventHandler):
         self.adapter = adapter
         # path (or _SYNC_KEY) -> the pending threading.Timer for it.
         self._timers: dict[str, threading.Timer] = {}
+        # path -> "re-run when done": the cost passes in flight (see _price).
+        self._pricing: dict[str, bool] = {}
         self._lock = threading.Lock()
 
     def _schedule(self, path: str):
@@ -356,6 +361,43 @@ class _Handler(FileSystemEventHandler):
             _log(f"index [{self.adapter.name}] {header.session_id} ({header.turn_count} turns)")
         except Exception as e:  # noqa: BLE001
             _log(f"error {path.name}: {e}")
+            return
+        # Indexed: now price it, still on this Timer thread and so still behind the
+        # debounce. Only after a successful upsert — record_session needs the row — and
+        # never from on_deleted. It never raises; a failure is one `[usage]` stderr line.
+        self._price(path)
+
+    def _price(self, path: Path):
+        """Run the cost pass (usage.record_session_safely) for one transcript, at most one
+        at a time per path.
+
+        A long live transcript can take seconds to price and settles again every time its
+        writer pauses, so a second Timer for the same path can fire while the first pass is
+        still reading. Rather than start a parallel parse of the same file, it marks the
+        path for one more pass and returns; the running pass then repeats once, so the
+        figures always end on the transcript's latest state.
+        """
+        key = str(path)
+        with self._lock:
+            if key in self._pricing:
+                self._pricing[key] = True       # a pass is running: ask it to go again
+                return
+            self._pricing[key] = False
+        try:
+            while True:
+                usage.record_session_safely(path, self.adapter)
+                with self._lock:
+                    # Checked and released under one lock hold, so a request that arrives
+                    # now either lands before this check (and is honoured) or finds the
+                    # path free and runs its own pass — it is never dropped.
+                    if not self._pricing.get(key):
+                        self._pricing.pop(key, None)
+                        return
+                    self._pricing[key] = False
+        except BaseException:
+            with self._lock:
+                self._pricing.pop(key, None)    # never leave the path marked busy
+            raise
 
     def _schedule_sync(self):
         """Same debounce, but for "the source database changed" rather than one path.

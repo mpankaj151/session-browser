@@ -339,3 +339,41 @@ def record_session(path: Path, adapter, conn, billing: dict | None = None) -> di
     skipped = sum(1 for ev in events if not _storable(ev))
     replace_session_events(conn, header.session_id, events)
     return rollup_session(conn, header.session_id, billing, missing_events=skipped)
+
+
+def record_session_safely(path: Path, adapter) -> None:
+    """record_session() for one transcript as its own committed unit of work, for the
+    live paths — the hooks' detached tier and the watcher — where a failure must never
+    reach the caller.
+
+    Opens its own registry connection (indexer.connect, so a busy registry is waited on
+    for at most its 5-second busy_timeout), records, commits and closes. Any exception —
+    an unreadable transcript, a registry still locked after the timeout, a bad price
+    table, a bug in an extractor — is swallowed and reported as exactly one stderr line,
+    `[usage] <path>: <error>`; the uncommitted writes are discarded with the connection,
+    so the session keeps its previous events and figures. The nightly cost pass will try
+    again.
+
+    The lock is never held while the transcript is read: record_session() extracts and
+    prices before its first write, and this connection has no transaction open until
+    then. With no usable pricing table (pricing.json missing or empty) nothing is done,
+    as in scripts/compute-costs.py: re-costing against an empty table would replace
+    stored figures with NULL. Makes no network call.
+    """
+    try:
+        import costs    # here, not at the top: costs imports this module for UsageEvent
+        import indexer  # here: indexer is not needed by anything else in this module
+        if not costs.load_pricing().get("models"):
+            return
+        conn = indexer.connect()
+        try:
+            record_session(path, adapter, conn)
+            conn.commit()
+        finally:
+            conn.close()    # without a commit, closing discards the session's writes
+    except Exception as e:  # noqa: BLE001 — a live path must never fail on a cost pass
+        try:
+            # One line, whatever the error text holds.
+            print(f"[usage] {path}: {e}".replace("\n", " "), file=sys.stderr)
+        except Exception:  # noqa: BLE001
+            pass            # a closed stderr must not turn into an exception either
