@@ -312,15 +312,18 @@ def test_copilot_cost_extraction():
         fh.write(json.dumps({"type": "user.message", "data": {"content": "hi"}}) + "\n")
         fh.write(json.dumps(event) + "\n")
         path = fh.name
-    totals, per_model = ux._usage_copilot(Path(path))
-    assert per_model["gpt-5.4"]["output"] == 140, "reasoningTokens should fold into output"
-    assert totals["input"] == 1200 and totals["cache_read"] == 500
+    evs = {e.model: e for e in ux.extract_copilot(Path(path), "cp")}
+    g, c = evs["gpt-5.4"], evs["claude-sonnet-4.6"]
+    # inputTokens include the cache reads and writes; reasoningTokens are part of output.
+    assert (g.input_tokens, g.cache_read_tokens, g.output_tokens) == (500, 500, 100), g
+    assert (c.input_tokens, c.cache_write_5m_tokens, c.output_tokens) == (170, 30, 50), c
+    assert g.is_aggregate and c.is_aggregate
     # Copilot spells Claude ids with a dot; both models still price at their exact rows.
-    assert _usd("claude-sonnet-4.6", input_tokens=200, output_tokens=50,
-                cache_write_5m_tokens=30) == round((200 * 3 + 50 * 15 + 30 * 3.75) / 1e6, 6)
-    assert _usd("gpt-5.4", input_tokens=1000, output_tokens=140,
-                cache_read_tokens=500) == round((1000 * 2.5 + 140 * 15 + 500 * 0.25) / 1e6, 6)
-    print("  ok  copilot cost extraction (modelMetrics + reasoning-as-output, dotted ids priced)")
+    assert _usd("claude-sonnet-4.6", input_tokens=170, output_tokens=50,
+                cache_write_5m_tokens=30) == round((170 * 3 + 50 * 15 + 30 * 3.75) / 1e6, 6)
+    assert _usd("gpt-5.4", input_tokens=500, output_tokens=100,
+                cache_read_tokens=500) == round((500 * 2.5 + 100 * 15 + 500 * 0.25) / 1e6, 6)
+    print("  ok  copilot cost extraction (modelMetrics, fresh input, dotted ids priced)")
 
 
 # --- timestamps -----------------------------------------------------------------
@@ -1761,19 +1764,25 @@ def test_opencode_cost_extractor_returns_authoritative_cost():
     The extractor carries each model's recorded cost as the event's source_usd, and
     the cost pass (usage.record_session) bills it as-is: cost_basis 'source', the
     recorded 0.0185 as cost_billed_usd, while the list price stays NULL for a model
-    pricing.json does not list. Reasoning tokens fold into output, the copilot
-    precedent; cache writes count as 5-minute."""
+    pricing.json does not list. One event per assistant message, the child's included;
+    reasoning tokens fold into output as the mirror's roll-up does; cache writes count
+    as 5-minute."""
     import usage_extractors as ux
     cc = _load_script("compute-costs")
     with tempfile.TemporaryDirectory() as td:
         src = _oc_source(Path(td))
         path = next(iter(src.discover()))
-        totals, per_model, recorded = ux._usage_opencode(path)
-        assert dict(totals) == {"input": 1500, "output": 400, "cache_read": 50, "cache_write": 10}, totals
-        assert {k: dict(v) for k, v in per_model.items()} == {
-            "opencode/minimax-m2.5-free": {"input": 1500, "output": 400, "cache_read": 50, "cache_write": 10}}
-        assert recorded.keys() == {"opencode/minimax-m2.5-free"}
-        assert abs(recorded["opencode/minimax-m2.5-free"] - 0.0185) < 1e-9, recorded
+        evs = ux.extract_opencode(path, _OC_ROOT)
+        # msg_a3 is the aborted turn: no tokens, but a recorded $0.
+        assert sorted((e.event_id, e.is_subagent, e.source_usd) for e in evs) == [
+            ("msg_a1", False, 0.0125), ("msg_a2", False, 0.001), ("msg_a3", False, 0.0),
+            ("msg_c2", True, 0.005)], evs
+        sums = tuple(sum(getattr(e, f) for e in evs) for f in (
+            "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_5m_tokens"))
+        assert sums == (1500, 400, 50, 10), sums
+        assert {e.model for e in evs} == {"opencode/minimax-m2.5-free"}
+        assert not any(e.is_aggregate for e in evs)
+        assert abs(sum(e.source_usd for e in evs) - 0.0185) < 1e-9, evs
         conn = _temp_db()
         try:
             indexer.upsert(src.parse_header(path), conn=conn)
@@ -3859,9 +3868,9 @@ def test_compute_costs_never_overwrites_a_price_with_zero_for_unpriced_models():
             def parse_header(self, p):
                 return _header(sid="cp1", cli_source="copilot")
         saved = ux.EXTRACTORS["copilot"]
-        ux.EXTRACTORS["copilot"] = lambda p, sid: ux._aggregate_events(
-            sid, "copilot", {"gemini-9-ultra": {"input": 1000, "output": 10,
-                                                "cache_read": 0, "cache_write": 0}})
+        ux.EXTRACTORS["copilot"] = lambda p, sid: [UsageEvent(
+            event_id=f"{sid}:gemini-9-ultra", session_id=sid, cli_source="copilot",
+            model="gemini-9-ultra", is_aggregate=True, input_tokens=1000, output_tokens=10)]
         old_path, old_cache = sbconfig.PRICING_PATH, dict(costs._cache)
         try:
             with tempfile.TemporaryDirectory() as td:

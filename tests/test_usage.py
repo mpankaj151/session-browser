@@ -896,7 +896,10 @@ def test_legacy_row_with_vault_copy_is_recomputed():
 
 
 def _mirror(path: Path, sid: str, models: dict, last_ms: int = 1_785_542_460_000) -> Path:
-    """A minimal OpenCode mirror file: line 1 header with stats.models, one message line."""
+    """A minimal OpenCode mirror file: line 1 header with stats.models, one user message,
+    then one assistant message per model carrying that model's tokens and (when the
+    entry has one) its recorded cost, as the adapter projects them. Message ids are
+    "msg_<sid without ses_>_<n>", globally unique as OpenCode's own are."""
     path.parent.mkdir(parents=True, exist_ok=True)
     head = {"type": "session", "schema": 1,
             "info": {"id": sid, "directory": "/Users/x/proj", "version": "1.18.15",
@@ -910,7 +913,20 @@ def _mirror(path: Path, sid: str, models: dict, last_ms: int = 1_785_542_460_000
                       "message_count": 2, "child_count": 0, "recognised_parts": 2}}
     msg = {"type": "message", "session": sid, "info": {"id": "msg_1", "role": "user"},
            "parts": [{"type": "text", "text": "hello"}]}
-    path.write_text(json.dumps(head) + "\n" + json.dumps(msg) + "\n")
+    lines = [head, msg]
+    for n, (key, m) in enumerate(models.items()):
+        provider, model = key.split("/", 1) if "/" in key else ("", key)
+        info = {"id": f"msg_{sid[4:]}_{n}", "sessionID": sid, "role": "assistant",
+                "providerID": provider, "modelID": model,
+                "time": {"created": last_ms - 30_000 + n, "completed": last_ms - 29_000 + n},
+                "tokens": {"input": m.get("input", 0), "output": m.get("output", 0),
+                           "reasoning": m.get("reasoning", 0),
+                           "cache": {"read": m.get("cache_read", 0),
+                                     "write": m.get("cache_write", 0)}}}
+        if m.get("cost") is not None:
+            info["cost"] = m["cost"]
+        lines.append({"type": "message", "session": sid, "info": info, "parts": []})
+    path.write_text("".join(json.dumps(ln) + "\n" for ln in lines))
     return path
 
 
@@ -933,7 +949,7 @@ def test_opencode_recorded_cost_survives_upgrade():
         None, 0.0185, "source")
     ev = _one(conn, "SELECT event_id, is_aggregate, source_usd, output_tokens, "
                     "cache_write_5m_tokens FROM usage_events")
-    assert ev == (f"{sid}:portkey/glm-5.1", 1, 0.0185, 940, 300), ev
+    assert ev == (f"msg_{sid[4:]}_0", 0, 0.0185, 940, 300), ev
     shown = _app_view(db_path)
     assert [s["cost"]["usd"] for s in shown["sessions"]] == [0.0185], shown["sessions"]
     assert abs(shown["usage"]["totals"]["cost"] - 0.0185) < 1e-9, shown["usage"]["totals"]
@@ -1010,8 +1026,8 @@ def test_opencode_adapter_keeps_zero_and_missing_costs_apart():
     evs = {e.model: e for e in EXTRACTORS["opencode"](p, sid)}
     assert evs["portkey/gpt-5.4"].source_usd == 0.0
     assert evs["portkey/glm-5.1"].source_usd is None
-    assert all(e.is_aggregate and e.cli_source == "opencode" for e in evs.values()), evs
-    print("  ok  opencode adapter: a recorded $0 stays 0.0, a missing cost stays None")
+    assert all(not e.is_aggregate and e.cli_source == "opencode" for e in evs.values()), evs
+    print("  ok  opencode extractor: a recorded $0 stays 0.0, a missing cost stays None")
 
 
 def _cost_pass_env(home: Path, config: str) -> dict:
@@ -1811,6 +1827,282 @@ def test_codex_grown_rollout_reread_keeps_ids_unique():
                      "SUM(output_tokens), COUNT(DISTINCT event_id), COUNT(*) FROM usage_events")
     assert got == (5200, 4300, 310, 4, 4), got
     print("  ok  codex: a grown rollout re-read stores C:0..C:n once; tokens = the last total")
+
+
+# Copilot: still one aggregate per model (it records nothing finer), with fresh input
+# and premium requests read correctly.
+from usage_extractors import extract_copilot, extract_opencode  # noqa: E402
+
+
+def _copilot_file(records: list) -> Path:
+    d = Path(tempfile.mkdtemp()) / "session-state" / "c0ffee00-1111-4222-8333-444455556666"
+    return _write_jsonl(d / "events.jsonl", records)
+
+
+_CP_METRICS = {
+    "claude-haiku-4.5": {"requests": {"count": 66, "cost": 0},
+                         "usage": {"inputTokens": 2609127, "outputTokens": 39810,
+                                   "cacheReadTokens": 2412219, "cacheWriteTokens": 194758,
+                                   "reasoningTokens": 0}},
+    "gpt-5.4": {"requests": {"count": 908, "cost": 22},
+                "usage": {"inputTokens": 1000, "outputTokens": 465, "cacheReadTokens": 600,
+                          "cacheWriteTokens": 0, "reasoningTokens": 444}}}
+
+
+def test_copilot_input_is_inclusive_of_cache():
+    """Copilot's inputTokens already include the cache reads and writes: the fresh input
+    is what is left. reasoningTokens are part of outputTokens, not added to them. The
+    last shutdown carrying modelMetrics wins; the events are aggregates dated by it."""
+    early = {"type": "session.shutdown", "timestamp": "2026-11-29T09:00:00.000Z",
+             "data": {"modelMetrics": {"gpt-5.4": {"usage": {"inputTokens": 1}}}}}
+    last = {"type": "session.shutdown", "timestamp": "2026-11-29T10:05:00.000Z",
+            "data": {"totalPremiumRequests": 22, "modelMetrics": _CP_METRICS}}
+    p = _copilot_file([{"type": "user.message", "data": {"content": "hi"}}, early, last])
+    evs = extract_copilot(p, "S")
+    by_model = {e.model: e for e in evs}
+    assert set(by_model) == {"claude-haiku-4.5", "gpt-5.4"}, evs
+    h = by_model["claude-haiku-4.5"]
+    assert (h.input_tokens, h.cache_read_tokens, h.cache_write_5m_tokens) == (2150, 2412219, 194758)
+    assert (h.output_tokens, h.premium_requests) == (39810, 0), h
+    g = by_model["gpt-5.4"]
+    assert (g.input_tokens, g.output_tokens, g.premium_requests) == (400, 465, 22)
+    for e in evs:
+        assert (e.event_id, e.session_id, e.cli_source, e.ts, e.is_aggregate,
+                e.cache_write_1h_tokens) == (f"S:{e.model}", "S", "copilot",
+                                             "2026-11-29T10:05:00.000Z", True, 0), e
+    assert EXTRACTORS["copilot"] is extract_copilot
+    print("  ok  copilot: fresh input = input - cache read - cache write; reasoning stays in "
+          "output; premium requests per model")
+
+
+def test_copilot_without_shutdown_event_yields_nothing():
+    p = _copilot_file([{"type": "session.model_change", "data": {"newModel": "gpt-5.4"}},
+                       {"type": "user.message", "data": {"content": "hi"}},
+                       {"type": "assistant.message", "data": {"content": "ok",
+                                                              "outputTokens": 12}}])
+    assert extract_copilot(p, "S") == []
+    assert extract_copilot(Path("/nonexistent/events.jsonl"), "S") == []
+    conn = _db_with_session("S", "copilot")
+    r = _with_extractors({"copilot": extract_copilot}, lambda: usage.record_session(
+        p, _FakeAdapter("copilot", "S"), conn))
+    assert r == {}, r
+    assert _session_row(conn, "S", "input_tokens", "output_tokens", "cost_usd") == (
+        None, None, None)
+    print("  ok  copilot: no shutdown event, no events; the row keeps NULL tokens")
+
+
+def test_copilot_premium_requests_never_split_from_the_session_total():
+    """A per-model requests.cost that is absent leaves that model's premium_requests
+    None. With none of them recorded, the session's totalPremiumRequests is not split
+    across models: every event stays None."""
+    metrics = {"gpt-5.4": {"usage": {"inputTokens": 10, "outputTokens": 1}},
+               "claude-haiku-4.5": {"requests": {"count": 3},
+                                    "usage": {"inputTokens": 20, "outputTokens": 2}}}
+    p = _copilot_file([{"type": "session.shutdown",
+                        "data": {"totalPremiumRequests": 5, "modelMetrics": metrics}}])
+    evs = extract_copilot(p, "S")
+    assert sorted((e.model, e.premium_requests, e.ts) for e in evs) == [
+        ("claude-haiku-4.5", None, ""), ("gpt-5.4", None, "")], evs
+    metrics["gpt-5.4"]["requests"] = {"count": 4, "cost": 1.5}
+    p = _copilot_file([{"type": "session.shutdown", "data": {"modelMetrics": metrics}}])
+    got = {e.model: e.premium_requests for e in extract_copilot(p, "S")}
+    assert got == {"gpt-5.4": 1.5, "claude-haiku-4.5": None}, got
+    print("  ok  copilot: premium requests are per model or None, never a split of the total")
+
+
+# OpenCode: one event per assistant message, carrying the cost OpenCode recorded.
+_OC_T = 1_785_542_400_000          # 2026-08-01T00:00:00.000Z, epoch ms
+
+
+def _oc_mixed_source(tmp: Path):
+    """An OpenCode database holding one Portkey-routed session with a sub-agent child —
+    a GPT, a Claude and a GLM model, each with recorded costs — projected to its mirror
+    file by the real adapter (so line 1's stats are the adapter's own roll-up). Returns
+    (source, mirror path, root id, child id)."""
+    import test_smoke
+    from sources.opencode import OpenCodeSource
+    root, child = ("ses_" + t.ljust(26, "0") for t in ("mixPortkeyRoot", "mixPortkeyKid"))
+    data = tmp / "data"
+    data.mkdir(parents=True)
+    conn = sqlite3.connect(str(data / "opencode.db"))
+    test_smoke._oc_schema(conn)
+    T = _OC_T
+    conn.execute("INSERT INTO project VALUES ('p', '/Users/x/proj', 'git', 'proj', ?, ?)", (T, T))
+    for sid, parent, title in ((root, None, "compare models"), (child, root, "scan")):
+        conn.execute("INSERT INTO session (id, project_id, parent_id, slug, directory, path, "
+                     "title, version, time_created, time_updated) VALUES (?, 'p', ?, 's', "
+                     "'/Users/x/proj', 'Users/x/proj', ?, '1.18.15', ?, ?)",
+                     (sid, parent, title, T, T + 60_000))
+
+    def msg(sid, mid, t, data):
+        conn.execute("INSERT INTO message VALUES (?, ?, ?, ?, ?)", (mid, sid, t, t, json.dumps(data)))
+
+    def asst(model, t, cost, inp, out, reasoning=0, cr=0, cw=0):
+        return {"role": "assistant", "providerID": "portkey", "modelID": model, "cost": cost,
+                "tokens": {"input": inp, "output": out, "reasoning": reasoning,
+                           "cache": {"read": cr, "write": cw}},
+                "time": {"created": t, "completed": t + 500}}
+    msg(root, "msg_mixu1", T + 1000, {"role": "user", "time": {"created": T + 1000}})
+    conn.execute("INSERT INTO part VALUES ('prt_mix1', 'msg_mixu1', ?, ?, ?, ?)",
+                 (root, T + 1000, T + 1000, json.dumps({"type": "text", "text": "compare"})))
+    msg(root, "msg_mixa1", T + 2000, asst("gpt-5.4", T + 2000, 0.0412, 1200, 300, 20, 9000, 400))
+    msg(root, "msg_mixa2", T + 3000, asst("claude-sonnet-4-6", T + 3000, 0.0733, 2000, 500, 0,
+                                          15000, 600))
+    msg(root, "msg_mixa3", T + 4000, asst("glm-5.1", T + 4000, 0.0185, 800, 200, 40))
+    msg(child, "msg_mixc1", T + 2500, {"role": "user", "time": {"created": T + 2500}})
+    msg(child, "msg_mixc2", T + 2600, asst("gpt-5.4", T + 2600, 0.001234, 50, 10, 5))
+    msg(child, "msg_mixc3", T + 2700, asst("glm-5.1", T + 2700, 0.000987, 30, 7))
+    conn.commit()
+    conn.close()
+    src = OpenCodeSource(data_dir=data, mirror_dir=tmp / "mirror")
+    (path,) = list(src.discover())
+    return src, path, root, child
+
+
+def test_opencode_one_event_per_message_with_source_cost():
+    sid = "ses_" + "threeMessages".ljust(26, "0")
+    p = _mirror(Path(tempfile.mkdtemp()) / f"{sid}.jsonl", sid, {
+        "portkey/gpt-5.4": {"input": 10, "output": 5, "cost": 0.01},
+        "portkey/glm-5.1": {"input": 20, "output": 6, "cost": 0.0085}})
+    head = json.loads(p.read_text().splitlines()[0])
+    child = {"type": "message", "session": "ses_" + "child".ljust(26, "0"),
+             "info": {"id": "msg_m3", "role": "assistant", "providerID": "portkey",
+                      "modelID": "glm-5.1", "cost": 0.002, "time": {"created": _OC_T},
+                      "tokens": {"input": 3, "output": 1, "reasoning": 0,
+                                 "cache": {"read": 0, "write": 0}}}}
+    head["stats"]["models"]["portkey/glm-5.1"].update(input=23, output=7, cost=0.0105)
+    head["stats"]["cost_usd"] = 0.0205
+    rest = p.read_text().splitlines()[1:]
+    p.write_text("\n".join([json.dumps(head), *rest, json.dumps(child)]) + "\n")
+    evs = extract_opencode(p, sid)
+    assert len(evs) == 3, evs
+    sub = [e for e in evs if e.is_subagent]
+    assert [e.event_id for e in sub] == ["msg_m3"], evs
+    assert sub[0].ts == "2026-08-01T00:00:00.000Z", sub[0]
+    assert round(sum(e.source_usd for e in evs), 6) == 0.0205 == head["stats"]["cost_usd"]
+    assert all(not e.is_aggregate and e.session_id == sid for e in evs), evs
+    assert EXTRACTORS["opencode"] is extract_opencode
+    print("  ok  opencode: one event per assistant message, children as subagent; costs sum "
+          "to line 1")
+
+
+def test_opencode_mixed_portkey_models_match_the_mirror_header():
+    """Through the real projection: a root and a sub-agent child, a GPT, a Claude and a
+    GLM model behind Portkey. The events' recorded costs sum to line 1's cost_usd and
+    their tokens to its per-model totals; the cost pass bills exactly that sum, with a
+    list price only where pricing.json has the model."""
+    from sources.base import to_iso_utc
+    src, path, root, child = _oc_mixed_source(Path(tempfile.mkdtemp()))
+    st = json.loads(path.read_text().splitlines()[0])["stats"]
+    evs = extract_opencode(path, root)
+    assert sorted((e.event_id, e.model, e.is_subagent) for e in evs) == [
+        ("msg_mixa1", "portkey/gpt-5.4", False), ("msg_mixa2", "portkey/claude-sonnet-4-6", False),
+        ("msg_mixa3", "portkey/glm-5.1", False), ("msg_mixc2", "portkey/gpt-5.4", True),
+        ("msg_mixc3", "portkey/glm-5.1", True)], evs
+    assert st["cost_usd"] == 0.135221, st
+    assert round(sum(e.source_usd for e in evs), 6) == st["cost_usd"], evs
+    per_model: dict = {}
+    for e in evs:
+        acc = per_model.setdefault(e.model, [0, 0, 0, 0, 0.0])
+        for i, v in enumerate((e.input_tokens, e.output_tokens, e.cache_read_tokens,
+                               e.cache_write_5m_tokens, e.source_usd)):
+            acc[i] += v
+    assert {m: a[:4] + [round(a[4], 6)] for m, a in per_model.items()} == {
+        m: [t["input"], t["output"] + t["reasoning"], t["cache_read"], t["cache_write"], t["cost"]]
+        for m, t in st["models"].items()}, (per_model, st["models"])
+    a1 = next(e for e in evs if e.event_id == "msg_mixa1")
+    assert (a1.ts, a1.input_tokens, a1.output_tokens, a1.cache_read_tokens,
+            a1.cache_write_5m_tokens, a1.source_usd) == (to_iso_utc(_OC_T + 2000), 1200, 320,
+                                                         9000, 400, 0.0412), a1
+    conn = _temp_db()
+    indexer.upsert(src.parse_header(path), conn=conn)
+    r = usage.record_session(path, src, conn)
+    assert (r["cost_billed_usd"], r["cost_basis"]) == (0.135221, "source"), r
+    priced = dict(conn.execute("SELECT event_id, list_usd IS NOT NULL FROM usage_events"))
+    assert priced == {"msg_mixa1": 1, "msg_mixa2": 1, "msg_mixa3": 0, "msg_mixc2": 1,
+                      "msg_mixc3": 0}, priced
+    print("  ok  opencode: Portkey GPT/Claude/GLM with a child — costs and tokens match line 1; "
+          "billed = the recorded sum")
+
+
+def test_opencode_local_model_is_unpriced_at_list_but_has_source_cost():
+    sid = "ses_" + "localOllama".ljust(26, "0")
+    p = _mirror(Path(tempfile.mkdtemp()) / f"{sid}.jsonl", sid, {
+        "ollama/qwen3.8-fast": {"input": 900, "output": 120, "cost": 0}})
+    (ev,) = extract_opencode(p, sid)
+    ev.list_usd = costs.price_event(ev, costs.load_pricing())
+    assert (ev.model, ev.list_usd, ev.source_usd, ev.input_tokens) == (
+        "ollama/qwen3.8-fast", None, 0.0, 900), ev
+    print("  ok  opencode: a local model has no list price but keeps its recorded $0")
+
+
+def test_opencode_skips_messages_without_id_or_spend():
+    """A message with no id is skipped and counted in one stderr line (never an id made
+    up from its position). User messages and assistant messages with neither tokens nor
+    a recorded cost are no events; spend with no model is bucketed as the roll-up does."""
+    sid = "ses_" + "edgeCases".ljust(26, "0")
+    p = _mirror(Path(tempfile.mkdtemp()) / f"{sid}.jsonl", sid, {
+        "portkey/gpt-5.4": {"input": 10, "output": 5, "cost": 0.01}})
+    tokens = {"input": 7, "output": 3, "reasoning": 0, "cache": {"read": 0, "write": 0}}
+    extra = [
+        {"role": "assistant", "providerID": "portkey", "modelID": "gpt-5.4", "cost": 0.5,
+         "tokens": tokens},                                                    # no id
+        {"id": "msg_empty", "role": "assistant", "providerID": "portkey", "modelID": "gpt-5.4",
+         "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}}},
+        {"id": "msg_nomodel", "role": "assistant", "tokens": tokens},
+        {"id": "msg_user", "role": "user", "cost": 1.0, "tokens": tokens}]
+    with open(p, "a", encoding="utf-8") as fh:
+        for info in extra:
+            fh.write(json.dumps({"type": "message", "session": sid, "info": info}) + "\n")
+        # A cost too large for a float (an integer literal json reads exactly) is no
+        # recorded cost, not a crash.
+        fh.write('{"type":"message","session":"' + sid + '","info":{"id":"msg_huge",'
+                 '"role":"assistant","providerID":"portkey","modelID":"gpt-5.4","cost":1'
+                 + "0" * 400 + ',"tokens":{"input":2}}}\n')
+        fh.write('{"type":"message","session":"' + sid + '","info":{"id":"msg_half')
+    err = io.StringIO()
+    with redirect_stderr(err):
+        evs = extract_opencode(p, sid)
+    got = sorted((e.event_id, e.model, e.input_tokens, e.source_usd) for e in evs)
+    assert got == [(f"msg_{sid[4:]}_0", "portkey/gpt-5.4", 10, 0.01),
+                   ("msg_huge", "portkey/gpt-5.4", 2, None),
+                   ("msg_nomodel", "unknown/unknown", 7, None)], got
+    assert err.getvalue().splitlines() == [
+        f"  ! usage: skipped 1 OpenCode message(s) of {sid} with no id"], err.getvalue()
+    print("  ok  opencode: no id -> skipped with one stderr line; no spend -> no event; "
+          "no model -> unknown/unknown")
+
+
+def test_opencode_stored_aggregates_give_way_to_message_events():
+    """A session the previous release stored as per-model aggregates
+    ("<sid>:<model>"): the next cost pass leaves only its per-message events, and the
+    billed figure is unchanged."""
+    from sources.opencode import OpenCodeSource
+    sid = "ses_" + "upgradeAggs".ljust(26, "0")
+    tmp = Path(tempfile.mkdtemp())
+    models = {"portkey/claude-sonnet-4-6": {"input": 2000, "output": 500, "cache_read": 15000,
+                                            "cache_write": 600, "cost": 0.0733},
+              "portkey/glm-5.1": {"input": 800, "output": 200, "reasoning": 40, "cost": 0.0185}}
+    path = _mirror(tmp / "mirror" / f"{sid}.jsonl", sid, models)
+    src = OpenCodeSource(data_dir=tmp / "data", mirror_dir=tmp / "mirror")
+    conn = _temp_db()
+    indexer.upsert(src.parse_header(path), conn=conn)
+    old = [UsageEvent(event_id=f"{sid}:{m}", session_id=sid, cli_source="opencode", model=m,
+                      is_aggregate=True, ts="2026-08-01T00:01:00.000Z",
+                      input_tokens=t["input"], output_tokens=t["output"] + t.get("reasoning", 0),
+                      cache_read_tokens=t.get("cache_read", 0),
+                      cache_write_5m_tokens=t.get("cache_write", 0), source_usd=t["cost"])
+           for m, t in models.items()]
+    usage.replace_session_events(conn, sid, old)
+    before = usage.rollup_session(conn, sid, usage.default_billing("opencode"))
+    r = usage.record_session(path, src, conn)
+    assert _ids(conn, sid) == [f"msg_{sid[4:]}_0", f"msg_{sid[4:]}_1"], _ids(conn, sid)
+    assert _one(conn, "SELECT SUM(is_aggregate) FROM usage_events") == (0,)
+    assert before["cost_billed_usd"] == r["cost_billed_usd"] == 0.0918, (before, r)
+    assert _session_row(conn, sid, "cost_billed_usd", "cost_basis") == (0.0918, "source")
+    assert (r["input_tokens"], r["output_tokens"]) == (before["input_tokens"],
+                                                       before["output_tokens"]), (before, r)
+    print("  ok  opencode: stored aggregates give way to per-message events; billed unchanged")
 
 
 if __name__ == "__main__":

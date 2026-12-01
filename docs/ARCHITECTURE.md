@@ -138,8 +138,9 @@ in `usage_events` (`usage.py`): Claude Code responses are keyed by message id,
 so a response its transcript writes as several lines counts once, and subagent
 transcripts roll into the parent session. Codex is read per response, as the
 differences between its running token totals, each on the model in force at the
-time. Copilot and OpenCode are, for now, one whole-session aggregate event per
-model. `costs.price_event()` matches the exact model id in `pricing.json` (no
+time. OpenCode is read per assistant message, each carrying the cost OpenCode
+recorded. Copilot records only whole-session totals, so it is one aggregate event
+per model. `costs.price_event()` matches the exact model id in `pricing.json` (no
 substring or family fallback) and takes the dated price row in force on the
 event's day, per-request prompt-size tiers and modifiers (fast, batch, US
 inference, web search) included; an aggregate event takes the first tier.

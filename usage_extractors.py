@@ -2,23 +2,26 @@
 
 Each extractor takes (transcript path, session id) and returns one `usage.UsageEvent`
 per billed API response — never per transcript line. Pricing is not done here: the
-events leave with list_usd, price_version and source_usd unset, and costs.price_event()
-fills them in later. EXTRACTORS maps a source name (the adapter's `name`) to its
-extractor so callers can dispatch without knowing the CLIs.
+events leave with list_usd and price_version unset, and costs.price_event() fills them
+in later; source_usd is set only where the CLI recorded a cost itself (OpenCode).
+EXTRACTORS maps a source name (the adapter's `name`) to its extractor so callers can
+dispatch without knowing the CLIs.
 
 Every extractor is read-only and tolerant: a file that cannot be opened contributes
 nothing, and a line that is not valid JSON (typically a half-written last line of a
 session still in progress) is skipped.
 
-Claude is read per response, and so is Codex (from the differences between its running
-totals). Copilot and OpenCode are, for now, read as whole-session totals turned into one
-aggregate event per model — see the "Temporary" note below for what that can and cannot
-tell the pricing.
+Claude and OpenCode are read per response (OpenCode per assistant message, with the
+cost it recorded), and so is Codex (from the differences between its running totals).
+Copilot records only whole-session totals per model, so each becomes one aggregate
+event (is_aggregate=True) — see extract_copilot for what that can and cannot tell the
+pricing.
 """
 from __future__ import annotations
 
 import json
-from collections import defaultdict
+import math
+import sys
 from pathlib import Path
 from typing import Callable
 
@@ -255,141 +258,183 @@ def extract_codex(path: Path, session_id: str) -> list[UsageEvent]:
     return events
 
 
-# --- Temporary: Copilot and OpenCode as whole-session aggregates ---------------------
-# These two readers predate usage events: each returns one session's token totals per
-# model, not one record per API response. Until they are rewritten per response, every
-# per-model total becomes ONE aggregate event (is_aggregate=True), so all four CLIs are
-# stored and rolled up the same way. What an aggregate cannot know, it does not guess:
-#   * its time — left empty; usage.record_session() dates it by the session's last
-#     activity, which is the price row the old per-session pricing used too;
-#   * which prompt-size tier each request fell in — costs.price_event() takes the first
-#     tier and the roll-up marks the session incomplete (a lower bound, not a figure);
-#   * the cache lifetime — every cache write counts as 5-minute, the default.
-# The token arithmetic inside the readers is unchanged from compute-costs.py.
-
-def _usage_copilot(path: Path) -> tuple[dict, dict]:
-    """Copilot persists complete per-model usage in the session.shutdown event's
-    data.modelMetrics.<model>.usage. reasoningTokens are billed as output.
-
-    So unlike Claude there is nothing to accumulate: one event holds the session's final
-    totals per model. Shape:
-
-      {"type":"session.shutdown","data":{"modelMetrics":{
-         "gpt-5.4":{"usage":{"inputTokens":1000,"outputTokens":100,
-                             "cacheReadTokens":500,"cacheWriteTokens":0,
-                             "reasoningTokens":40}}}}}
-
-    "Reasoning tokens" are the ones the model spent thinking before replying. They are
-    not shown to the user but they are generated, and vendors bill them at the output
-    rate — so they are folded into `output` rather than tracked separately.
-
-    A session that never shut down cleanly has no such event; that yields empty tallies
-    and no events, rather than a session reported as free.
-    """
-    totals = defaultdict(int)
-    per_model = defaultdict(lambda: defaultdict(int))
-    mm = None
+def _finite(val) -> float | None:
+    """A recorded number (a cost, a premium-request count) as a float; None when it is
+    absent or not a finite number. 0 stays 0.0: a recorded zero is a real figure."""
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
     try:
-        for line in open(path, "r", encoding="utf-8", errors="replace"):
-            if "modelMetrics" not in line:
-                continue
-            try:
-                rec = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            data = rec.get("data", {})
-            if isinstance(data, dict) and isinstance(data.get("modelMetrics"), dict):
-                # Keep the LAST one: a session that was resumed writes more than one
-                # shutdown event, and the final one carries the complete totals.
-                mm = data["modelMetrics"]  # keep the last one seen
-    except OSError:
-        return totals, per_model
-    if not mm:
-        return totals, per_model
-    for model, info in mm.items():
-        u = info.get("usage", {}) if isinstance(info, dict) else {}
-        mapped = {
-            "input": int(u.get("inputTokens", 0) or 0),
-            "output": int(u.get("outputTokens", 0) or 0) + int(u.get("reasoningTokens", 0) or 0),
-            "cache_read": int(u.get("cacheReadTokens", 0) or 0),
-            "cache_write": int(u.get("cacheWriteTokens", 0) or 0),
-        }
-        for k, v in mapped.items():
-            totals[k] += v
-            per_model[model][k] += v
-    return totals, per_model
-
-
-def _usage_opencode(path: Path) -> tuple[dict, dict, dict]:
-    """OpenCode stores per-message USD and tokens for EVERY provider (priced from
-    its models.dev catalogue, or recorded from a gateway such as Portkey), and the
-    adapter rolls them up per provider/model on line 1 of the mirror file. That cost
-    is what was billed — GLM, Qwen, Kimi, MiniMax are not in pricing.json and never
-    will be — so the third element maps each model to its recorded cost: a float
-    (0.0 is a real, free figure) or None when the header records none.
-    Reasoning tokens fold into output (the copilot precedent).
-
-    Everything is read from line 1 of the mirror file — the header the adapter writes,
-    whose `stats.models` maps each model to its rolled-up tokens and cost:
-
-      {"type":"session","info":{…},"stats":{"models":{
-         "anthropic/claude-sonnet-5":{"input":120,"output":900,"reasoning":40,
-                                      "cache_read":5000,"cache_write":300,"cost":0.0185}}}}
-
-    An unreadable or header-less mirror returns empty tallies, so no event is written.
-    """
-    totals = defaultdict(int)
-    per_model = defaultdict(lambda: defaultdict(int))
-    recorded: dict[str, float | None] = {}
-    try:
-        with open(path, "r", encoding="utf-8", errors="replace") as fh:
-            head = json.loads(fh.readline())
-    except (OSError, json.JSONDecodeError):
-        return totals, per_model, recorded
-    models = (head.get("stats") or {}).get("models") if isinstance(head, dict) else None
-    for model, tk in (models or {}).items():
-        mapped = {
-            "input": int(tk.get("input") or 0),
-            "output": int(tk.get("output") or 0) + int(tk.get("reasoning") or 0),
-            "cache_read": int(tk.get("cache_read") or 0),
-            "cache_write": int(tk.get("cache_write") or 0),
-        }
-        for k, v in mapped.items():
-            totals[k] += v
-            per_model[model][k] += v
-        c = tk.get("cost")
-        recorded[model] = float(c) if isinstance(c, (int, float)) and not isinstance(c, bool) else None
-    return totals, per_model, recorded
-
-
-def _aggregate_events(session_id: str, source: str, per_model: dict,
-                      recorded: dict | None = None) -> list[UsageEvent]:
-    """One aggregate UsageEvent per model of a whole-session tally (see the note above).
-
-    event_id is "<session_id>:<model>", stable across runs, so a re-read replaces the
-    same rows. `recorded` maps a model to the cost the source itself recorded (OpenCode);
-    it becomes that event's source_usd — None stays None, 0.0 stays 0.0.
-    """
-    recorded = recorded or {}
-    return [UsageEvent(event_id=f"{session_id}:{model}", session_id=session_id,
-                       cli_source=source, model=model, is_aggregate=True,
-                       input_tokens=toks.get("input", 0), output_tokens=toks.get("output", 0),
-                       cache_read_tokens=toks.get("cache_read", 0),
-                       cache_write_5m_tokens=toks.get("cache_write", 0),
-                       source_usd=recorded.get(model))
-            for model, toks in per_model.items()]
+        f = float(val)       # OverflowError: an integer too large for a float
+    except OverflowError:
+        return None
+    return f if math.isfinite(f) else None
 
 
 def extract_copilot(path: Path, session_id: str) -> list[UsageEvent]:
-    """A Copilot session's per-model shutdown totals as aggregate events (temporary)."""
-    return _aggregate_events(session_id, "copilot", _usage_copilot(path)[1])
+    """One aggregate event per model of a Copilot session, from its shutdown record.
+
+    Copilot never logs a response's usage on its own. When a session ends it writes a
+    session.shutdown event whose data.modelMetrics holds the WHOLE session's totals per
+    model; a resumed session writes another, so the last one carrying modelMetrics wins.
+    A real one, trimmed:
+
+      {"type":"session.shutdown","timestamp":"2026-05-12T20:12:23.336Z",
+       "data":{"totalPremiumRequests":5,"modelMetrics":{"claude-haiku-4.5":{
+         "requests":{"count":24,"cost":5},
+         "usage":{"inputTokens":579942,"outputTokens":4366,"cacheReadTokens":546060,
+                  "cacheWriteTokens":33786,"reasoningTokens":0}}}}}
+
+    Two traps in those numbers:
+      * inputTokens INCLUDES the cache reads and the cache writes: the fresh input is
+        inputTokens - cacheReadTokens - cacheWriteTokens (never below 0);
+      * reasoningTokens are a part of outputTokens — adding them bills them twice.
+
+    premium_requests is that model's requests.cost (Copilot's premium-request count,
+    0 for an included model, possibly fractional), None when the model records none.
+    The session's totalPremiumRequests is never split across models: with no per-model
+    figure there is no honest way to divide it, so every event is then None.
+
+    Each event is a total covering many requests (is_aggregate=True), so what it cannot
+    know it does not guess: costs.price_event() prices a model with prompt-size tiers at
+    the first tier and the roll-up marks the session incomplete, and every cache write
+    counts as 5-minute. event_id is "<session_id>:<model>", so a re-read replaces the
+    same rows. ts is the shutdown record's own timestamp; without one it stays "" and
+    usage.record_session() dates the event by the session's last activity.
+
+    A session that never shut down cleanly has no such record and yields no events —
+    its row keeps NULL tokens rather than being reported as free. So does a file that
+    cannot be read to the end: an earlier shutdown is not the session's total. A model
+    whose counts are not finite, non-negative numbers is skipped.
+    """
+    from sources.base import to_iso_utc
+    shutdown = None
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if "modelMetrics" not in line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except (ValueError, RecursionError):
+                    continue
+                data = rec.get("data") if isinstance(rec, dict) else None
+                if isinstance(data, dict) and isinstance(data.get("modelMetrics"), dict):
+                    shutdown = rec
+    except OSError:
+        return []
+    if shutdown is None:
+        return []
+    ts = to_iso_utc(shutdown.get("timestamp")) if isinstance(shutdown.get("timestamp"), str) else ""
+    events = []
+    for model, info in shutdown["data"]["modelMetrics"].items():
+        if not isinstance(info, dict):
+            continue
+        u = info.get("usage") if isinstance(info.get("usage"), dict) else {}
+        req = info.get("requests") if isinstance(info.get("requests"), dict) else {}
+        try:
+            inp, out, read, write = (as_int(u.get(k)) for k in (
+                "inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens"))
+        except (ValueError, OverflowError):
+            continue
+        if min(inp, out, read, write) < 0:
+            continue
+        events.append(UsageEvent(
+            event_id=f"{session_id}:{model}", session_id=session_id, cli_source="copilot",
+            ts=ts, model=model, is_aggregate=True,
+            input_tokens=max(0, inp - read - write), output_tokens=out,
+            cache_read_tokens=read, cache_write_5m_tokens=write,
+            premium_requests=_finite(req.get("cost"))))
+    return events
 
 
 def extract_opencode(path: Path, session_id: str) -> list[UsageEvent]:
-    """An OpenCode mirror's per-model totals as aggregate events, each carrying the cost
-    OpenCode recorded for that model as source_usd (temporary)."""
-    _, per_model, recorded = _usage_opencode(path)
-    return _aggregate_events(session_id, "opencode", per_model, recorded)
+    """One event per assistant message of an OpenCode mirror file, sub-agents included,
+    each carrying the cost OpenCode recorded for it.
+
+    The mirror (sources/opencode.py) is line 1, the session header, then one line per
+    message of the root session and of every sub-agent child embedded in it:
+
+      {"type":"message","session":"ses_…","info":{"id":"msg_…","role":"assistant",
+       "providerID":"portkey","modelID":"glm-5.1","cost":0.0185,
+       "time":{"created":1785542402000,"completed":1785542405000},
+       "tokens":{"input":800,"output":200,"reasoning":40,"cache":{"read":0,"write":0}}},
+       "parts":[…]}
+
+    Each assistant message is one model response, so its event is not an aggregate and
+    its own prompt picks the price tier. Fields are read exactly as the adapter's roll-up
+    reads them for line 1's stats.models (_project_root), so the events always add up to
+    that header: model is "provider/model" (sources.opencode._model_key), output is output
+    plus reasoning, cache writes count as 5-minute, and a message with spend but no model
+    is bucketed under "unknown/unknown". A message on a child session (its line's
+    "session" is not the root's id) has is_subagent=True. ts is the message's creation
+    time.
+
+    source_usd is the message's recorded cost — what a metered or gateway-routed provider
+    (Portkey on the office laptop) actually billed, including models pricing.json will
+    never list: a number is kept as is (0.0 included), a missing cost stays None. A
+    message carrying neither tokens nor a recorded cost is no event.
+
+    event_id is the message's own id (OpenCode's are globally unique, "msg_…"). A message
+    without one is skipped and counted in one stderr line: an id made up from its
+    position would change whenever the file is re-projected. An unparseable line is
+    skipped, and a read that fails part-way keeps the events read before it.
+    """
+    from sources.base import to_iso_utc
+    from sources.opencode import _model_key
+    events: dict[str, UsageEvent] = {}
+    root = session_id
+    no_id = 0
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for n, line in enumerate(fh):
+                # Line 1 names the root; after it, prefilter before the JSON parse —
+                # tool output inlined in the mirror makes most lines large and irrelevant.
+                if n and '"assistant"' not in line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except (ValueError, RecursionError):
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                if rec.get("type") == "session":
+                    head = rec.get("info") if isinstance(rec.get("info"), dict) else {}
+                    root = _s(head.get("id")) or root
+                    continue
+                info = rec.get("info")
+                if (rec.get("type") != "message" or not isinstance(info, dict)
+                        or info.get("role") != "assistant"):
+                    continue
+                tk = info.get("tokens") if isinstance(info.get("tokens"), dict) else {}
+                cache = tk.get("cache") if isinstance(tk.get("cache"), dict) else {}
+                try:
+                    inp, out, read, write = (as_int(tk.get("input")),
+                                             as_int(tk.get("output")) + as_int(tk.get("reasoning")),
+                                             as_int(cache.get("read")), as_int(cache.get("write")))
+                except (ValueError, OverflowError):
+                    continue
+                source_usd = _finite(info.get("cost"))
+                if source_usd is None and not any((inp, out, read, write)):
+                    continue
+                msg_id = _s(info.get("id"))
+                if not msg_id:
+                    no_id += 1
+                    continue
+                when = info.get("time") if isinstance(info.get("time"), dict) else {}
+                events[msg_id] = UsageEvent(
+                    event_id=msg_id, session_id=session_id, cli_source="opencode",
+                    ts=to_iso_utc(when.get("created")),
+                    model=_model_key(info) or "unknown/unknown",
+                    is_subagent=rec.get("session") != root,
+                    input_tokens=inp, output_tokens=out,
+                    cache_read_tokens=read, cache_write_5m_tokens=write,
+                    source_usd=source_usd)
+    except OSError:
+        pass
+    if no_id:
+        print(f"  ! usage: skipped {no_id} OpenCode message(s) of {session_id} with no id",
+              file=sys.stderr)
+    return list(events.values())
 
 
 EXTRACTORS: dict[str, Callable[[Path, str], list[UsageEvent]]] = {

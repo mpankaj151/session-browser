@@ -63,8 +63,8 @@ each term. Terms are grouped by theme; **bold** marks the defined term.
 - **Usage event** — the usage one billed API response reported (a row of
   `usage_events`), the unit a cost is computed over. A Claude Code response is one event
   however many transcript lines repeat it, and a subagent's events belong to the session
-  that spawned it. An *aggregate* event is a whole session's total for one model, for
-  sources not yet read per response.
+  that spawned it. An *aggregate* event is a whole session's total for one model, for a
+  source that records nothing finer (Copilot).
 - **Cost (USD)** — the public list price for a session's tokens (`cost_usd`), summed
   over its usage events priced from `pricing.json` by `scripts/compute-costs.py`. Under a
   flat subscription nothing is actually billed per session; the figure is then shown

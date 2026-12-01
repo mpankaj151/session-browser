@@ -300,14 +300,19 @@ def test_office_laptop_opencode_portkey_v2_registry():
         assert db.execute("PRAGMA user_version").fetchone()[0] == 3
         rows = {sid: (basis, billed, computed) for sid, basis, billed, computed in db.execute(
             "SELECT session_id, cost_basis, cost_billed_usd, cost_computed_at FROM sessions")}
-        events = db.execute("SELECT COUNT(*), SUM(is_aggregate) FROM usage_events").fetchone()
+        events = {sid: (eid, agg, usd) for sid, eid, agg, usd in db.execute(
+            "SELECT session_id, event_id, is_aggregate, source_usd FROM usage_events")}
+        n_events = db.execute("SELECT COUNT(*) FROM usage_events").fetchone()[0]
     finally:
         db.close()
     assert set(rows) == set(_OFFICE), rows
     for sid, (_, cost) in _OFFICE.items():
         basis, billed, computed = rows[sid]
         assert basis == "source" and billed == cost and computed, (sid, rows[sid])
-    assert events == (3, 3), events                  # the cost pass wrote the new tables
+    # The cost pass wrote the new tables: one per-message event per session (each mirror
+    # holds one assistant message), carrying the cost OpenCode recorded for it.
+    assert n_events == 3, events
+    assert events == {sid: (f"msg_{sid[4:]}_0", 0, c) for sid, (_, c) in _OFFICE.items()}, events
     p = lap.run(sys.executable, "-c", _SHOWN, str(_REPO))
     assert p.returncode == 0, _out(p)[-1500:]
     shown = json.loads(p.stdout.strip().splitlines()[-1])
