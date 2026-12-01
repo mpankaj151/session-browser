@@ -2001,6 +2001,7 @@ def test_opencode_mixed_portkey_models_match_the_mirror_header():
         ("msg_mixc3", "portkey/glm-5.1", True)], evs
     assert st["cost_usd"] == 0.135221, st
     assert round(sum(e.source_usd for e in evs), 6) == st["cost_usd"], evs
+    assert (evs.complete, evs.problem) == (True, ""), evs.problem
     per_model: dict = {}
     for e in evs:
         acc = per_model.setdefault(e.model, [0, 0, 0, 0, 0.0])
@@ -2037,8 +2038,8 @@ def test_opencode_local_model_is_unpriced_at_list_but_has_source_cost():
 
 
 def test_opencode_skips_messages_without_id_or_spend():
-    """A message with no id is skipped and counted in one stderr line (never an id made
-    up from its position). User messages and assistant messages with neither tokens nor
+    """A message with no id is skipped and counted on the result (never an id made up
+    from its position), which is then not complete. User messages and assistant messages with neither tokens nor
     a recorded cost are no events; spend with no model is bucketed as the roll-up does."""
     sid = "ses_" + "edgeCases".ljust(26, "0")
     p = _mirror(Path(tempfile.mkdtemp()) / f"{sid}.jsonl", sid, {
@@ -2067,9 +2068,10 @@ def test_opencode_skips_messages_without_id_or_spend():
     assert got == [(f"msg_{sid[4:]}_0", "portkey/gpt-5.4", 10, 0.01),
                    ("msg_huge", "portkey/gpt-5.4", 2, None),
                    ("msg_nomodel", "unknown/unknown", 7, None)], got
-    assert err.getvalue().splitlines() == [
-        f"  ! usage: skipped 1 OpenCode message(s) of {sid} with no id"], err.getvalue()
-    print("  ok  opencode: no id -> skipped with one stderr line; no spend -> no event; "
+    assert err.getvalue() == "", err.getvalue()     # record_session reports it, once
+    assert (evs.skipped, evs.complete, evs.problem) == (1, False, "1 message(s) with no id"), (
+        evs.skipped, evs.complete, evs.problem)
+    print("  ok  opencode: no id -> skipped and counted, not complete; no spend -> no event; "
           "no model -> unknown/unknown")
 
 
@@ -2204,29 +2206,35 @@ def test_opencode_message_without_id_marks_the_session_incomplete():
     assert r["cost_complete"] == 0 and r["cost_billed_usd"] == 0.04, r
     assert _session_row(conn, sid, "cost_complete") == (0,)
     assert err.getvalue().splitlines() == [
-        f"  ! usage: skipped 1 OpenCode message(s) of {sid} with no id"], err.getvalue()
+        f"  ! usage: {sid}: opencode transcript not verified complete (1 message(s) with "
+        "no id); stored events kept, session marked incomplete"], err.getvalue()
     print("  ok  opencode: a message skipped for having no id leaves the session incomplete")
 
 
 def test_undated_message_is_priced_by_the_header_date():
     """A per-message event with no time.created is dated by the session's last activity,
-    as an aggregate is, so it still finds its price row."""
-    sid = "ses_" + "undatedMsg".ljust(26, "0")
-    tmp = Path(tempfile.mkdtemp())
-    path = _mirror(tmp / "mirror" / f"{sid}.jsonl", sid,
-                   {"portkey/gpt-5.4": {"input": 100_000, "output": 0, "cost": 0.25}})
-    lines = [json.loads(ln) for ln in path.read_text().splitlines()]
-    del lines[2]["info"]["time"]
-    path.write_text("".join(json.dumps(ln) + "\n" for ln in lines))
+    as an aggregate is, so it still finds its price row — but that row is a guess, so
+    the session is incomplete. The same session with the time recorded is complete."""
     from sources.opencode import OpenCodeSource
-    src = OpenCodeSource(data_dir=tmp / "data", mirror_dir=tmp / "mirror")
-    conn = _temp_db()
-    indexer.upsert(src.parse_header(path), conn=conn)
-    r = usage.record_session(path, src, conn)
-    ev = _one(conn, "SELECT ts, list_usd, is_aggregate FROM usage_events")
-    assert ev == (src.parse_header(path).last_activity, 0.25, 0), ev
-    assert (r["cost_usd"], r["cost_complete"]) == (0.25, 1), r
-    print("  ok  record_session: an undated per-message event is dated by the header and priced")
+    for dated in (False, True):
+        sid = "ses_" + ("datedMsg" if dated else "undatedMsg").ljust(26, "0")
+        tmp = Path(tempfile.mkdtemp())
+        path = _mirror(tmp / "mirror" / f"{sid}.jsonl", sid,
+                       {"portkey/gpt-5.4": {"input": 100_000, "output": 0, "cost": 0.25}})
+        lines = [json.loads(ln) for ln in path.read_text().splitlines()]
+        if not dated:
+            del lines[2]["info"]["time"]
+        path.write_text("".join(json.dumps(ln) + "\n" for ln in lines))
+        src = OpenCodeSource(data_dir=tmp / "data", mirror_dir=tmp / "mirror")
+        conn = _temp_db()
+        indexer.upsert(src.parse_header(path), conn=conn)
+        r = usage.record_session(path, src, conn)
+        ts, list_usd, agg = _one(conn, "SELECT ts, list_usd, is_aggregate FROM usage_events")
+        assert (list_usd, agg) == (0.25, 0) and ts, (ts, list_usd, agg)
+        assert (ts == src.parse_header(path).last_activity) is not dated, ts
+        assert (r["cost_usd"], r["cost_complete"]) == (0.25, 1 if dated else 0), r
+    print("  ok  record_session: an undated per-message event is priced by the header date and "
+          "leaves the session incomplete; a dated one does not")
 
 
 def test_unpriced_summary_skips_models_with_a_recorded_cost():
@@ -2238,6 +2246,145 @@ def test_unpriced_summary_skips_models_with_a_recorded_cost():
                    input_tokens=10)])
     assert cc._unpriced_models(conn, ["opencode"]) == [("ollama/qwen-x", 1)]
     print("  ok  compute-costs: a model with a recorded cost is not listed as unpriced")
+
+
+# Fix round 2: stored OpenCode events are deleted only after a verified-complete read.
+_THREE = {"portkey/gpt-5.4-mini": {"input": 100, "output": 10, "cost": 0.01},
+          "portkey/claude-sonnet-4-6": {"input": 200, "output": 20, "cache_read": 50,
+                                        "cost": 0.02},
+          "portkey/gpt-5.4": {"input": 300, "output": 30, "reasoning": 5, "cost": 0.03}}
+
+
+def _oc_three_stored(sid: str):
+    """A three-message, fully priced OpenCode session recorded once from a clean mirror.
+    Returns (conn, mirror path, source)."""
+    from sources.opencode import OpenCodeSource
+    tmp, conn = Path(tempfile.mkdtemp()), _temp_db()
+    r, path = _oc_recorded(conn, tmp, sid, _THREE)
+    assert (r["cost_billed_usd"], r["cost_complete"], len(_ids(conn, sid))) == (0.06, 1, 3), r
+    return conn, path, OpenCodeSource(data_dir=tmp / "data", mirror_dir=tmp / "mirror")
+
+
+def _oc_rerecord(conn, path, src):
+    err = io.StringIO()
+    with redirect_stderr(err):
+        r = usage.record_session(path, src, conn)
+    return r, err.getvalue().splitlines()
+
+
+def _assert_all_kept(conn, sid, r, lines, reason):
+    """Nothing deleted, the billed figure and tokens unchanged, the session incomplete,
+    and exactly one stderr line naming the session and `reason`."""
+    assert _ids(conn, sid) == [f"msg_{sid[4:]}_{k}" for k in range(3)], _ids(conn, sid)
+    assert (r["cost_billed_usd"], r["input_tokens"], r["cost_complete"]) == (0.06, 600, 0), r
+    assert _session_row(conn, sid, "cost_billed_usd", "cost_complete") == (0.06, 0)
+    assert len(lines) == 1 and lines[0].startswith(f"  ! usage: {sid}: ") and reason in lines[0], lines
+
+
+def test_truncated_opencode_mirror_deletes_nothing():
+    """A crash mid-write can leave line 1 intact and the tail gone: the header still
+    describes three messages, the file holds one. Not verified, so nothing is deleted."""
+    sid = "ses_" + "cutShort".ljust(26, "0")
+    conn, path, src = _oc_three_stored(sid)
+    path.write_text("\n".join(path.read_text().splitlines()[:3]) + "\n")
+    r, lines = _oc_rerecord(conn, path, src)
+    _assert_all_kept(conn, sid, r, lines, "recorded costs sum to 0.01 but the header says 0.06")
+    print("  ok  opencode: a truncated mirror deletes nothing and leaves the session incomplete")
+
+
+def test_unparseable_opencode_line_deletes_nothing():
+    sid = "ses_" + "garbledLine".ljust(26, "0")
+    conn, path, src = _oc_three_stored(sid)
+    lines = path.read_text().splitlines()
+    lines[3] = '{"type":"message","info":{"role":"assistant","cost":0.0'     # garbled
+    path.write_text("\n".join(lines) + "\n")
+    r, err = _oc_rerecord(conn, path, src)
+    _assert_all_kept(conn, sid, r, err, "1 unreadable message line(s)")
+    print("  ok  opencode: an unparseable message line deletes nothing; session incomplete")
+
+
+def test_opencode_read_failing_part_way_deletes_nothing():
+    """The deletion guard: a read that fails after the header and one message must not
+    count as the whole session (this test fails if record_session deletes on an
+    unverified extraction)."""
+    sid = "ses_" + "readFails".ljust(26, "0")
+    conn, path, src = _oc_three_stored(sid)
+    head = path.read_text().splitlines(keepends=True)[:3]
+
+    class _Cut:
+        def __init__(self, *a, **k):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def __iter__(self):
+            yield from head
+            raise OSError("disk went away")
+
+    usage_extractors.open = _Cut
+    try:
+        r, lines = _oc_rerecord(conn, path, src)
+    finally:
+        del usage_extractors.open
+    _assert_all_kept(conn, sid, r, lines, "read failed: OSError")
+    print("  ok  opencode: a read failing part-way deletes nothing; session incomplete")
+
+
+def test_clean_opencode_rewrite_still_deletes_the_reverted_message():
+    sid = "ses_" + "cleanUndo".ljust(26, "0")
+    conn, path, src = _oc_three_stored(sid)
+    two = dict(list(_THREE.items())[:2])
+    r, path = _oc_recorded(conn, path.parent.parent, sid, two)
+    assert _ids(conn, sid) == [f"msg_{sid[4:]}_0", f"msg_{sid[4:]}_1"], _ids(conn, sid)
+    head = json.loads(path.read_text().splitlines()[0])
+    assert r["cost_billed_usd"] == head["stats"]["cost_usd"] == 0.03, r
+    assert r["cost_complete"] == 1, r
+    print("  ok  opencode: a clean re-projection without a message deletes its event")
+
+
+def test_opencode_mirror_not_matching_its_header_deletes_nothing():
+    sid = "ses_" + "headerSays".ljust(26, "0")
+    conn, path, src = _oc_three_stored(sid)
+    _mirror(path, sid, dict(list(_THREE.items())[:2]))
+    lines = path.read_text().splitlines()
+    head = json.loads(lines[0])
+    head["stats"]["cost_usd"] = 0.05
+    path.write_text("\n".join([json.dumps(head)] + lines[1:]) + "\n")
+    r, err = _oc_rerecord(conn, path, src)
+    _assert_all_kept(conn, sid, r, err, "recorded costs sum to 0.03 but the header says 0.05")
+    print("  ok  opencode: messages that do not add up to the header delete nothing")
+
+
+def test_authoritative_delete_spans_several_chunks():
+    conn = _db_with_session("S", "opencode")
+    conn.execute("INSERT INTO sessions (session_id) VALUES ('T')")
+    usage.replace_session_events(conn, "T", [_stored("t1", "claude-opus-5-5", "T", output_tokens=1)])
+    evs = [_stored(f"msg_{k:05d}", "claude-opus-5-5", "S", output_tokens=1) for k in range(1500)]
+    usage.replace_session_events(conn, "S", evs, authoritative=True)
+    keep = evs[::5]
+    assert usage.replace_session_events(conn, "S", keep, authoritative=True) == 300
+    assert _ids(conn, "S") == sorted(e.event_id for e in keep)
+    assert _ids(conn, "T") == ["t1"]
+    print("  ok  event store: an authoritative delete of 1,200 ids across chunks keeps exactly "
+          "the 300 re-read; another session untouched")
+
+
+def test_undated_aggregate_is_not_counted_as_a_guess():
+    """Aggregates are dated from the header by design; only an undated per-response
+    event makes the session incomplete."""
+    def extract(path, sid):
+        return [UsageEvent(event_id=f"{sid}:claude-opus-5-5", session_id=sid,
+                           cli_source="copilot", model="claude-opus-5-5", output_tokens=M,
+                           is_aggregate=True)]
+    conn = _db_with_session("s1", "copilot")
+    r = _with_extractors({"copilot": extract}, lambda: usage.record_session(
+        Path("x"), _header_adapter("copilot", "s1", "2026-11-29T10:00:00.000Z", ""), conn))
+    assert (r["cost_usd"], r["cost_complete"]) == (20.0, 1), r
+    print("  ok  record_session: an undated aggregate on a flat-priced model stays complete")
 
 
 if __name__ == "__main__":

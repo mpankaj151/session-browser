@@ -345,10 +345,12 @@ def record_session(path: Path, adapter, conn, billing: dict | None = None) -> di
     timestamp (an aggregate, or a message whose time was not recorded) is dated by the
     header's last_activity (start_time when that is empty). An event too large to store
     is skipped and leaves the session incomplete, and so do records the extractor itself
-    had to skip: it may return a list carrying a `skipped` count
-    (usage_extractors.Extraction), which feeds the roll-up's missing_events. A source in
+    had to skip (a usage_extractors.Extraction's `skipped` count) and non-aggregate
+    events dated from the header (their price row is a guess). A source in
     usage_extractors.AUTHORITATIVE has its events stored with authoritative=True (see
-    replace_session_events). `billing` defaults to default_billing(adapter.name); an
+    replace_session_events) only when the extraction is verified complete
+    (Extraction.complete); otherwise they are upserted without deleting anything, the
+    session is marked incomplete and one stderr line names the session and the reason. `billing` defaults to default_billing(adapter.name); an
     unknown mode or cost provider raises ValueError before anything is written, so a bad
     config never leaves events replaced under a stale roll-up. Does not commit.
     """
@@ -377,11 +379,15 @@ def record_session(path: Path, adapter, conn, billing: dict | None = None) -> di
         return None
     events = extract(path, header.session_id)
     pricing = costs.load_pricing()
+    undated = 0
     for ev in events:
         # An aggregate covers a whole session and has no one time of its own, and a
         # response whose time was not recorded has lost its own: either is dated by the
-        # session's last activity, which picks the price row in force.
+        # session's last activity, which picks the price row in force. For a response
+        # that is a guess at its price row, so it leaves the session incomplete (an
+        # aggregate is dated this way by design and is judged by the aggregate rule).
         if not ev.ts:
+            undated += not ev.is_aggregate
             ev.ts = (getattr(header, "last_activity", "")
                      or getattr(header, "start_time", "") or "")
         ev.list_usd = costs.price_event(ev, pricing)
@@ -389,8 +395,17 @@ def record_session(path: Path, adapter, conn, billing: dict | None = None) -> di
     # Counted here rather than returned by replace_session_events (which reports the
     # rows the session owns): a skipped event is usage the roll-up cannot see.
     skipped = (sum(1 for ev in events if not _storable(ev))
-               + getattr(events, "skipped", 0))
-    replace_session_events(conn, header.session_id, events,
-                           authoritative=adapter.name in getattr(
-                               usage_extractors, "AUTHORITATIVE", ()))
+               + getattr(events, "skipped", 0) + undated)
+    # A source in AUTHORITATIVE replaces its stored events outright only when the
+    # extractor verified this read is the whole session. Otherwise (a file cut short,
+    # an unparseable line, sums that do not match its own header) what was read is
+    # upserted, nothing is deleted, and the session is incomplete until a clean read.
+    authoritative = adapter.name in getattr(usage_extractors, "AUTHORITATIVE", ())
+    verified = authoritative and getattr(events, "complete", False)
+    if authoritative and not verified:
+        skipped += 1
+        print(f"  ! usage: {header.session_id}: {adapter.name} transcript not verified "
+              f"complete ({getattr(events, 'problem', '') or 'no verification'}); stored "
+              "events kept, session marked incomplete", file=sys.stderr)
+    replace_session_events(conn, header.session_id, events, authoritative=verified)
     return rollup_session(conn, header.session_id, billing, missing_events=skipped)

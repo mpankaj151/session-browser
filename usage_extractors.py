@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import json
 import math
-import sys
 from pathlib import Path
 from typing import Callable
 
@@ -31,11 +30,22 @@ from usage import UsageEvent
 
 
 class Extraction(list):
-    """A list of UsageEvents that also says how many usage records the extractor had to
-    skip (`skipped`): records it saw but could not turn into an event, such as an
-    OpenCode message with no id. usage.record_session() adds the count to the roll-up's
-    missing_events, so such a session is marked incomplete. A plain list means none."""
+    """A list of UsageEvents that also says how far it can be trusted.
+
+      skipped   usage records the extractor saw but could not turn into an event (an
+                OpenCode message with no id); usage.record_session() adds the count to
+                the roll-up's missing_events, so such a session is marked incomplete.
+      complete  True only when the extractor has VERIFIED that these events are the
+                session's whole usage (extract_opencode: read to the end, every line
+                parsed, every message kept, and the sums reconcile with the file's own
+                header). Only a complete extraction of an AUTHORITATIVE source may delete
+                stored events (see record_session).
+      problem   why it is not complete, for the one stderr line record_session prints.
+
+    A plain list means nothing skipped and nothing verified."""
     skipped: int = 0
+    complete: bool = False
+    problem: str = ""
 
 
 def _s(val) -> str:
@@ -386,15 +396,26 @@ def extract_opencode(path: Path, session_id: str) -> list[UsageEvent]:
     message carrying neither tokens nor a recorded cost is no event.
 
     event_id is the message's own id (OpenCode's are globally unique, "msg_…"). A message
-    without one is skipped, counted in one stderr line and in the result's `skipped`
-    (see Extraction), so the session is marked incomplete: an id made up from its
-    position would change whenever the file is re-projected. An unparseable line is
-    skipped.
+    without one is skipped and counted in the result's `skipped` (see Extraction): an id
+    made up from its position would change whenever the file is re-projected.
 
-    The extraction is the session's whole usage (OpenCode is in AUTHORITATIVE): events
-    stored from messages that are no longer in the mirror are deleted on the next pass.
-    So a read that fails part-way returns nothing at all — the events before the failure
-    are not the whole session, and an empty extraction leaves the stored ones alone.
+    The result is an Extraction whose `complete` says whether it may replace the stored
+    events outright (OpenCode is in AUTHORITATIVE: after an undo the reverted messages
+    are gone from the mirror, and their stored events must go too). It is True only when
+    every one of these holds:
+      * the file was read to the end — an OSError at open or part-way through returns
+        the events read so far, not complete;
+      * no line that may hold an assistant message failed to parse, and no message's
+        token counts were unreadable;
+      * no message was skipped for a missing id;
+      * the events reconcile with line 1: their recorded costs, summed per model and
+        rounded as the roll-up rounds them, equal stats.cost_usd to 6 decimal places,
+        and their input, output (+ reasoning), cache-read and cache-write sums equal the
+        totals of stats.models. A header without those stats cannot vouch for anything.
+    A file cut short after line 1 (a crash mid-write) or hand-damaged therefore never
+    deletes stored usage: record_session stores what was read without deleting, marks
+    the session incomplete and prints one stderr line with `problem`. Nothing is printed
+    here.
     """
     # TODO: move a shared message_spend(info) helper into sources/opencode.py, used by
     # both _project_root and this extractor, once that file is free to edit, so the token
@@ -403,7 +424,11 @@ def extract_opencode(path: Path, session_id: str) -> list[UsageEvent]:
     from sources.opencode import _model_key
     events: dict[str, UsageEvent] = {}
     root = session_id
-    no_id = 0
+    no_id = bad = 0
+    stats = None
+    # Recorded cost per model, summed in file order — the order the roll-up adds them.
+    spend: dict[str, float] = {}
+    problems: list[str] = []
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as fh:
             for n, line in enumerate(fh):
@@ -414,12 +439,15 @@ def extract_opencode(path: Path, session_id: str) -> list[UsageEvent]:
                 try:
                     rec = json.loads(line)
                 except (ValueError, RecursionError):
+                    bad += 1
                     continue
                 if not isinstance(rec, dict):
+                    bad += 1
                     continue
                 if rec.get("type") == "session":
                     head = rec.get("info") if isinstance(rec.get("info"), dict) else {}
                     root = _s(head.get("id")) or root
+                    stats = rec.get("stats") if n == 0 else stats
                     continue
                 info = rec.get("info")
                 if (rec.get("type") != "message" or not isinstance(info, dict)
@@ -432,6 +460,7 @@ def extract_opencode(path: Path, session_id: str) -> list[UsageEvent]:
                                              as_int(tk.get("output")) + as_int(tk.get("reasoning")),
                                              as_int(cache.get("read")), as_int(cache.get("write")))
                 except (ValueError, OverflowError):
+                    bad += 1
                     continue
                 source_usd = _finite(info.get("cost"))
                 if source_usd is None and not any((inp, out, read, write)):
@@ -441,22 +470,59 @@ def extract_opencode(path: Path, session_id: str) -> list[UsageEvent]:
                     no_id += 1
                     continue
                 when = info.get("time") if isinstance(info.get("time"), dict) else {}
+                model = _model_key(info) or "unknown/unknown"
+                spend[model] = spend.get(model, 0.0) + (source_usd or 0.0)
                 events[msg_id] = UsageEvent(
                     event_id=msg_id, session_id=session_id, cli_source="opencode",
                     ts=to_iso_utc(when.get("created")),
-                    model=_model_key(info) or "unknown/unknown",
+                    model=model,
                     is_subagent=rec.get("session") != root,
                     input_tokens=inp, output_tokens=out,
                     cache_read_tokens=read, cache_write_5m_tokens=write,
                     source_usd=source_usd)
-    except OSError:
-        return Extraction()
-    if no_id:
-        print(f"  ! usage: skipped {no_id} OpenCode message(s) of {session_id} with no id",
-              file=sys.stderr)
+    except OSError as e:
+        problems.append(f"read failed: {e.__class__.__name__}")
     out = Extraction(events.values())
     out.skipped = no_id
+    if bad:
+        problems.append(f"{bad} unreadable message line(s)")
+    if no_id:
+        problems.append(f"{no_id} message(s) with no id")
+    if not problems:
+        mismatch = _opencode_reconcile(out, spend, stats)
+        if mismatch:
+            problems.append(mismatch)
+    out.complete = not problems
+    out.problem = "; ".join(problems)
     return out
+
+
+def _opencode_reconcile(events: list[UsageEvent], spend: dict, stats) -> str:
+    """"" when `events` add up to the mirror header's `stats`, else what does not.
+
+    The header's cost_usd is the roll-up's: each model's costs summed in file order,
+    rounded to 6 places, then the models summed and rounded again — so the events'
+    costs are summed the same way rather than in one pass, which could differ in the
+    last place. Tokens are compared as totals over all models."""
+    models = stats.get("models") if isinstance(stats, dict) else None
+    cost = stats.get("cost_usd") if isinstance(stats, dict) else None
+    if (not isinstance(models, dict) or _finite(cost) is None
+            or not all(isinstance(m, dict) for m in models.values())):
+        return "no header stats to check against"
+    ours = round(sum(round(v, 6) for v in spend.values()), 6)
+    if abs(ours - cost) >= 5e-7:
+        return f"recorded costs sum to {ours} but the header says {cost}"
+    try:
+        theirs = tuple(sum(as_int(m.get(k)) for m in models.values()) for k in (
+            "input", "output", "reasoning", "cache_read", "cache_write"))
+    except (ValueError, OverflowError):
+        return "header token totals unreadable"
+    theirs = (theirs[0], theirs[1] + theirs[2], theirs[3], theirs[4])
+    mine = tuple(sum(getattr(e, f) for e in events) for f in (
+        "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_5m_tokens"))
+    if mine != theirs:
+        return f"token totals {mine} differ from the header's {theirs}"
+    return ""
 
 
 EXTRACTORS: dict[str, Callable[[Path, str], list[UsageEvent]]] = {
@@ -466,9 +532,11 @@ EXTRACTORS: dict[str, Callable[[Path, str], list[UsageEvent]]] = {
     "opencode": extract_opencode,
 }
 
-# Sources whose extraction is the session's whole usage, every time: their events are
-# stored with replace_session_events(authoritative=True), so an event no longer in the
-# transcript is deleted. OpenCode belongs here: its mirror is one file, read whole, and
+# Sources whose extraction can be the session's whole usage: when the extractor has
+# verified that it is (Extraction.complete), their events are stored with
+# replace_session_events(authoritative=True), so an event no longer in the transcript is
+# deleted; an unverified extraction is only upserted and leaves the session incomplete.
+# OpenCode belongs here: its mirror is one file, read whole, and
 # OpenCode's undo deletes the reverted messages from its database (the mirror is then
 # re-projected without them), so keeping their stored events would bill spend OpenCode no
 # longer records. Claude and Codex do not: a Claude session spans several files (its
