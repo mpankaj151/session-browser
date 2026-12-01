@@ -344,14 +344,31 @@ def record_session(path: Path, adapter, conn, billing: dict | None = None) -> di
 # The live paths price a session at most once a minute: a long turn makes the watcher
 # re-read a large live transcript at every quiet spell, and Claude's Stop hook fires after
 # every reply. A figure under a minute old is current enough while the session runs; the
-# session's final figure comes from a forced pass (SessionEnd) or the nightly run.
+# session's final figure comes from a forced pass (Claude's SessionEnd, every OpenCode
+# hook run) or, for a watched transcript, the watcher's trailing pass (watcher._Handler).
 PRICE_MIN_INTERVAL_S = 60
+# How long a FORCED pass waits for another pass's lock on the same session, polling every
+# PRICE_LOCK_POLL_S. Forced callers run detached (the Claude hook's --price --force child,
+# the OpenCode hook process), so waiting blocks no CLI; two minutes covers the parse of
+# the largest real transcripts, re-run included. Unforced passes never wait.
+PRICE_LOCK_WAIT_S = 120
+PRICE_LOCK_POLL_S = 0.5
 
 
-def record_session_safely(path: Path, adapter, *, force: bool = False) -> None:
+def record_session_safely(path: Path, adapter, *, force: bool = False) -> str:
     """record_session() for one transcript as its own committed unit of work, for the
     live paths — the hooks' detached tier and the watcher — where a failure must never
-    reach the caller.
+    reach the caller. Returns what happened, as one of:
+
+      "priced"          the session's events and figures were written
+      "skipped-recent"  not forced, and the session was priced under
+                        PRICE_MIN_INTERVAL_S ago — nothing read
+      "skipped-locked"  another pass holds the session's lock: an unforced pass returns
+                        at once; a forced one waits up to PRICE_LOCK_WAIT_S and, if the
+                        lock is still held, gives up with one stderr line
+      "nothing"         nothing to record: no usable pricing table, no extractor for
+                        this CLI, no header, no registry row, or no usage in the file
+      "error"           any exception, reported as one stderr line
 
     Opens its own registry connection (indexer.connect, so a busy registry is waited on
     for at most its 5-second busy_timeout), records, commits and closes. Any exception —
@@ -361,16 +378,17 @@ def record_session_safely(path: Path, adapter, *, force: bool = False) -> None:
     so the session keeps its previous events and figures. The nightly cost pass will try
     again.
 
-    Three guards keep the live paths from piling up on one session, each silent:
+    Three guards keep the live paths from piling up on one session:
       * minimum interval — unless `force`, a session whose cost_computed_at is under
         PRICE_MIN_INTERVAL_S old is skipped (one SELECT, before any parsing);
       * one pass per session at a time, across processes — a non-blocking lock on
-        <registry dir>/price-locks/<session>.lock (see _price_lock); when another pass
-        holds it, this one returns. The OS drops the lock when its process dies, so a
-        crashed pass never blocks the next;
-      * latest state wins — if the transcript changed while it was being priced (its
-        mtime moved), the pass runs once more, forced, so a pass skipped meanwhile
-        cannot leave an older figure behind. At most one re-run.
+        <registry dir>/price-locks/<session>.lock (see _price_lock). The OS drops the lock
+        when its process dies, so a crashed pass never blocks the next;
+      * latest state wins — the transcript's (size, mtime) is read before parsing and
+        again after the lock is released; if either moved, the pass runs once more,
+        forced (without waiting for the lock), so a pass skipped meanwhile cannot leave
+        an older figure behind. Size catches an append within the same second on a
+        filesystem with 1-second mtimes. At most one re-run.
 
     The lock is never held while the transcript is read: record_session() extracts and
     prices before its first write, and this connection has no transaction open until
@@ -381,26 +399,51 @@ def record_session_safely(path: Path, adapter, *, force: bool = False) -> None:
     try:
         import costs    # here, not at the top: costs imports this module for UsageEvent
         if not costs.load_pricing().get("models"):
-            return
-        for attempt in range(2):
-            started = _priced_pass(path, adapter, force=force or attempt > 0)
-            after = _mtime(path)
-            if started is None or after is None or after <= started:
-                return
+            return "nothing"
+        status, started = _priced_pass(path, adapter, force=force, wait=force)
+        if started is not None and _stamp(path) not in (None, started):
+            _priced_pass(path, adapter, force=True, wait=False)
+        return status
     except Exception as e:  # noqa: BLE001 — a live path must never fail on a cost pass
-        try:
-            # One line, whatever the error text holds.
-            print(f"[usage] {path}: {e}".replace("\n", " "), file=sys.stderr)
-        except Exception:  # noqa: BLE001
-            pass            # a closed stderr must not turn into an exception either
+        _report(path, e)
+        return "error"
 
 
-def _mtime(path) -> int | None:
-    """The file's mtime in ns, or None when it cannot be read."""
+def _report(path, error) -> None:
+    """The one `[usage] <path>: <error>` stderr line; never raises."""
     try:
-        return Path(path).stat().st_mtime_ns
+        print(f"[usage] {path}: {error}".replace("\n", " "), file=sys.stderr)
+    except Exception:  # noqa: BLE001
+        pass            # a closed stderr must not turn into an exception either
+
+
+def _stamp(path) -> tuple[int, int] | None:
+    """(size, mtime in ns) of the file, or None when it cannot be read. Transcripts are
+    appended to, so size grows with every write even when a coarse mtime does not move;
+    an OpenCode mirror is rewritten whole, and the pair still changes with it."""
+    try:
+        st = Path(path).stat()
+        return st.st_size, st.st_mtime_ns
     except (OSError, ValueError):
         return None
+
+
+def price_due_in(path, adapter) -> float:
+    """Seconds until an unforced pass for this transcript's session is no longer skipped
+    by the minimum interval (0 when it is due now). For the watcher, which schedules its
+    trailing pass for that moment. Never raises: when it cannot tell, the full interval."""
+    try:
+        import indexer
+        conn = indexer.connect()
+        try:
+            age = _priced_age(conn, _session_key(path, adapter))
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001
+        return float(PRICE_MIN_INTERVAL_S)
+    if age is None or age >= PRICE_MIN_INTERVAL_S:
+        return 0.0
+    return PRICE_MIN_INTERVAL_S - age
 
 
 def _session_key(path, adapter) -> str:
@@ -416,26 +459,31 @@ def _session_key(path, adapter) -> str:
     return str(sid or Path(path).stem)
 
 
-def _priced_recently(conn, session_id: str) -> bool:
-    """True when the session's cost was computed under PRICE_MIN_INTERVAL_S ago. A plain
-    SELECT (no transaction); any value that does not parse, or lies in the future,
-    counts as not recent."""
+def _priced_age(conn, session_id: str) -> float | None:
+    """Seconds since the session's cost was computed, or None when it never was (or the
+    value does not parse, or lies in the future). A plain SELECT — no transaction."""
     import sqlite3
     try:
         row = conn.execute("SELECT cost_computed_at FROM sessions WHERE session_id = ?",
                            (session_id,)).fetchone()
     except sqlite3.Error:
-        return False
+        return None
     if not row or not row[0]:
-        return False
+        return None
     try:
         at = datetime.fromisoformat(str(row[0]).replace("Z", "+00:00"))
     except ValueError:
-        return False
+        return None
     if at.tzinfo is None:
         at = at.replace(tzinfo=timezone.utc)
     age = (datetime.now(timezone.utc) - at).total_seconds()
-    return 0 <= age < PRICE_MIN_INTERVAL_S
+    return age if age >= 0 else None
+
+
+def _priced_recently(conn, session_id: str) -> bool:
+    """True when the session's cost was computed under PRICE_MIN_INTERVAL_S ago."""
+    age = _priced_age(conn, session_id)
+    return age is not None and age < PRICE_MIN_INTERVAL_S
 
 
 def _price_lock(conn, session_id: str):
@@ -481,10 +529,12 @@ def _price_lock(conn, session_id: str):
         return None, False
 
 
-def _priced_pass(path, adapter, *, force: bool) -> int | None:
-    """One guarded pass. Returns the transcript's mtime (ns) captured just before it was
-    read — 0 when it cannot be stat'ed — or None when the pass was skipped (priced too
-    recently, or another pass holds the lock). Errors propagate to the caller."""
+def _priced_pass(path, adapter, *, force: bool, wait: bool) -> tuple[str, tuple | None]:
+    """One guarded pass: (status, the transcript's (size, mtime) captured just before it
+    was read — None when it could not be stat'ed or nothing was read). `force` skips the
+    minimum interval; `wait` makes a held lock a bounded wait instead of a skip. Errors
+    propagate to the caller."""
+    import time
     import indexer  # here: indexer is not needed by anything else in this module
     sid = _session_key(path, adapter)
     conn = indexer.connect()
@@ -492,15 +542,23 @@ def _priced_pass(path, adapter, *, force: bool) -> int | None:
         # The interval check comes before the lock, so the lock is only ever held by a
         # pass that will actually read the transcript.
         if not force and _priced_recently(conn, sid):
-            return None
+            return "skipped-recent", None
         lock, busy = _price_lock(conn, sid)
+        if busy and wait:
+            deadline = time.monotonic() + PRICE_LOCK_WAIT_S
+            while busy and time.monotonic() < deadline:
+                time.sleep(PRICE_LOCK_POLL_S)
+                lock, busy = _price_lock(conn, sid)
+            if busy:
+                _report(path, f"pricing lock for {sid} still held after {PRICE_LOCK_WAIT_S}s; "
+                              "left to the next pass")
         if busy:
-            return None
+            return "skipped-locked", None
         try:
-            started = _mtime(path) or 0
-            record_session(path, adapter, conn)
+            started = _stamp(path)
+            r = record_session(path, adapter, conn)
             conn.commit()
-            return started
+            return ("priced" if r else "nothing"), started
         finally:
             if lock is not None:
                 lock.close()        # releases the flock

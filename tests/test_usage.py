@@ -38,8 +38,10 @@ migrate = _load_script("migrate-db").migrate
 
 
 def _temp_db() -> sqlite3.Connection:
-    """A migrated, empty registry in a temp file — never the user's real DB."""
-    tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+    """A migrated, empty registry in a temp file — never the user's real DB. Each one
+    gets a private directory: pricing keeps its lock files beside the registry
+    (price-locks/), and a directory shared between runs would let them collide."""
+    tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False, dir=tempfile.mkdtemp())
     conn = indexer.connect(tmp.name)
     migrate(conn)
     return conn
@@ -1563,7 +1565,7 @@ def test_record_session_safely_never_raises():
     # 1. An unreadable transcript (a directory where the file should be): one line, None.
     r, err = _safely(db, Path(tempfile.mkdtemp()), _ReadingAdapter("claude", "s1"),
                      {"claude": _one_event})
-    assert r is None, r
+    assert r == "error", r
     assert len(err.splitlines()) == 1 and err.startswith("[usage] "), repr(err)
     # 2. A registry another process holds the write lock on, past busy_timeout.
     holder = sqlite3.connect(db, isolation_level=None)
@@ -1574,7 +1576,7 @@ def test_record_session_safely_never_raises():
     finally:
         holder.execute("ROLLBACK")
         holder.close()
-    assert r is None, r
+    assert r == "error", r
     assert len(err.splitlines()) == 1 and err.startswith("[usage] ") and "locked" in err, repr(err)
     c = sqlite3.connect(db)
     assert c.execute("SELECT cost_usd FROM sessions").fetchone() == (None,)
@@ -1582,11 +1584,11 @@ def test_record_session_safely_never_raises():
     c.close()
     # 3. The normal case: committed, visible to a fresh connection, silent.
     r, err = _safely(db, Path("/t/s1.jsonl"), _FakeAdapter("claude", "s1"), {"claude": _one_event})
-    assert r is None and err == "", (r, err)
+    assert r == "priced" and err == "", (r, err)
     c = sqlite3.connect(db)
     assert c.execute("SELECT cost_usd, cost_basis FROM sessions").fetchone() == (20.0, "subscription")
     c.close()
-    print("  ok  record_session_safely: unreadable path / locked DB -> None and one [usage] line")
+    print("  ok  record_session_safely: unreadable path / locked DB -> 'error' and one [usage] line")
 
 
 def test_record_session_safely_holds_no_write_lock_while_parsing():
@@ -1805,10 +1807,13 @@ def test_watcher_never_runs_two_passes_for_one_path_at_once():
     started, release = threading.Event(), threading.Event()
     runs, active, peak = [], [0], [0]
 
-    def slow(path, adapter):
+    forces = []
+
+    def slow(path, adapter, force=False):
         active[0] += 1
         peak[0] = max(peak[0], active[0])
         runs.append(path)
+        forces.append(force)
         if len(runs) == 1:
             started.set()
             release.wait(10)
@@ -1827,7 +1832,10 @@ def test_watcher_never_runs_two_passes_for_one_path_at_once():
     finally:
         usage.record_session_safely = saved
     assert runs == [Path("/t/a.jsonl")] * 2 and peak[0] == 1, (runs, peak)
-    print("  ok  watcher: one cost pass per path at a time; a settle mid-pass re-runs once")
+    # The repeat is forced: the pass it follows just set cost_computed_at, so an
+    # unforced repeat would always be skipped by the minimum interval.
+    assert forces == [False, True], forces
+    print("  ok  watcher: one cost pass per path at a time; a settle mid-pass re-runs once, forced")
 
 
 def test_opencode_hook_prices_after_its_upsert():
@@ -2228,7 +2236,7 @@ def test_held_price_lock_skips_silently_and_a_dead_one_does_not_block():
                          {"claude": _counting(calls)})
     finally:
         holder.close()                                       # ... and dies: released
-    assert (r, err, calls, _cost(db)) == (None, "", [], None), (r, err, calls)
+    assert (r, err, calls, _cost(db)) == ("skipped-locked", "", [], None), (r, err, calls)
     assert lock.exists()                                     # left behind, unlocked
     _, err = _safely(db, Path("/t/s1.jsonl"), _FakeAdapter("claude", "s1"),
                      {"claude": _counting(calls)})
@@ -2301,6 +2309,208 @@ def test_minimum_interval_skips_unless_forced():
     _safely(db, path, adapter, {"claude": _counting(calls)})           # older: priced
     assert calls == ["s1", "s1", "s1"] and usage.PRICE_MIN_INTERVAL_S == 60, calls
     print("  ok  pricing: a session priced under 60 s ago is skipped unless forced")
+
+
+def test_rerun_follows_size_and_mtime_not_mtime_alone():
+    """A 1-second-mtime filesystem can leave mtime unchanged by an append: a size change
+    alone triggers the re-run; a rewrite that keeps both size and mtime does not."""
+    import os
+
+    def keep_mtime(change):
+        def on_call(path):
+            st = os.stat(path)
+            change(path)
+            os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+        return on_call
+
+    db = _db_in_own_dir("s1")
+    path = Path(tempfile.mkdtemp()) / "s1.jsonl"
+    path.write_text("{}\n")
+    calls = []
+    grew = []
+
+    def append_once(p):
+        if not grew:
+            grew.append(1)
+            with open(p, "a") as fh:
+                fh.write("{}\n")
+    _safely(db, path, _FakeAdapter("claude", "s1"), {"claude": _counting(calls, keep_mtime(append_once))},
+            force=True)
+    assert calls == ["s1", "s1"], calls
+    calls.clear()
+    _safely(db, path, _FakeAdapter("claude", "s1"),
+            {"claude": _counting(calls, keep_mtime(lambda p: p.write_text(p.read_text())))}, force=True)
+    assert calls == ["s1"], calls
+    print("  ok  pricing: re-run on a size change even with the same mtime; none when both match")
+
+
+def _hold_lock(db: str, sid: str = "s1"):
+    """Take `sid`'s pricing lock beside `db` from another open file; returns the handle."""
+    import fcntl
+    lock = Path(db).parent / "price-locks" / f"{sid}.lock"
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(lock, "a")
+    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    return fh
+
+
+def _short_lock_wait(wait_s: float, poll_s: float, fn):
+    saved = usage.PRICE_LOCK_WAIT_S, usage.PRICE_LOCK_POLL_S
+    usage.PRICE_LOCK_WAIT_S, usage.PRICE_LOCK_POLL_S = wait_s, poll_s
+    try:
+        return fn()
+    finally:
+        usage.PRICE_LOCK_WAIT_S, usage.PRICE_LOCK_POLL_S = saved
+
+
+def test_forced_pass_waits_for_a_held_lock_then_prices():
+    import threading
+    import time
+    db, calls = _db_in_own_dir("s1"), []
+    holder = _hold_lock(db)
+    threading.Timer(0.3, holder.close).start()          # the other pass finishes
+    t0 = time.monotonic()
+    r, err = _short_lock_wait(5, 0.05, lambda: _safely(
+        db, Path("/t/s1.jsonl"), _FakeAdapter("claude", "s1"), {"claude": _counting(calls)},
+        force=True))
+    waited = time.monotonic() - t0
+    assert (r, err, calls, _cost(db)) == ("priced", "", ["s1"], 20.0), (r, err, calls)
+    assert 0.25 <= waited < 5, waited
+    assert usage.PRICE_LOCK_WAIT_S == 120
+    print("  ok  pricing: a forced pass waits for a held lock and prices once it is released")
+
+
+def test_forced_pass_that_times_out_prints_one_line_and_unforced_returns_at_once():
+    import time
+    db, calls = _db_in_own_dir("s1"), []
+    holder = _hold_lock(db)
+    try:
+        r, err = _short_lock_wait(0.2, 0.05, lambda: _safely(
+            db, Path("/t/s1.jsonl"), _FakeAdapter("claude", "s1"), {"claude": _counting(calls)},
+            force=True))
+        assert r == "skipped-locked" and calls == [], (r, calls)
+        assert len(err.splitlines()) == 1 and err.startswith("[usage] "), repr(err)
+        t0 = time.monotonic()
+        r, err = _short_lock_wait(5, 0.05, lambda: _safely(
+            db, Path("/t/s1.jsonl"), _FakeAdapter("claude", "s1"), {"claude": _counting(calls)}))
+        assert (r, err, calls) == ("skipped-locked", "", []), (r, err, calls)
+        assert time.monotonic() - t0 < 1, "an unforced pass must not wait"
+    finally:
+        holder.close()
+    print("  ok  pricing: a forced pass times out with one [usage] line; unforced skips at once")
+
+
+def test_record_session_safely_status_strings():
+    db = _db_in_own_dir("s1")
+    one = {"claude": _one_event}
+    ok = lambda **k: _safely(db, Path("/t/s1.jsonl"), _FakeAdapter("claude", "s1"), one, **k)[0]  # noqa: E731
+    assert ok() == "priced"
+    assert ok() == "skipped-recent"
+    locked = _db_in_own_dir("s3")                   # never priced, so the lock is reached
+    holder = _hold_lock(locked, "s3")
+    try:
+        assert _safely(locked, Path("/t/s3.jsonl"), _FakeAdapter("claude", "s3"), one)[0] == \
+            "skipped-locked"
+    finally:
+        holder.close()
+    # No header, no extractor, no registry row, an extraction with no events.
+    assert ok(force=True) == "priced"
+    assert _safely(db, Path("/t/s1.jsonl"), _FakeAdapter("claude", None), one, force=True)[0] == "nothing"
+    assert _safely(db, Path("/t/s1.jsonl"), _FakeAdapter("codex", "s1"), one, force=True)[0] == "nothing"
+    assert _safely(db, Path("/t/ghost.jsonl"), _FakeAdapter("claude", "ghost"), one)[0] == "nothing"
+    db2 = _db_in_own_dir("s2")
+    assert _safely(db2, Path("/t/s2.jsonl"), _FakeAdapter("claude", "s2"),
+                   {"claude": lambda p, sid: []})[0] == "nothing"
+    r, err = _safely(db, Path(tempfile.mkdtemp()), _ReadingAdapter("claude", "s1"), one, force=True)
+    assert r == "error" and err.startswith("[usage] "), (r, err)
+    print("  ok  record_session_safely: priced / skipped-recent / skipped-locked / nothing / error")
+
+
+def _watcher_env(db: str, interval: float):
+    """Pin the registry, silence the watcher log and shorten the minimum interval;
+    returns a restore() callable."""
+    import watcher
+    saved = (indexer.connect, watcher._log, usage.PRICE_MIN_INTERVAL_S)
+    indexer.connect = _pinned_connect(db)
+    watcher._log = lambda msg: None
+    usage.PRICE_MIN_INTERVAL_S = interval
+
+    def restore():
+        indexer.connect, watcher._log, usage.PRICE_MIN_INTERVAL_S = saved
+    return restore
+
+
+def test_watcher_schedules_one_trailing_pass_when_skipped_as_recent():
+    import time
+    import watcher
+    tmp = Path(tempfile.mkdtemp())
+    db = _committed_db()
+    calls = []
+    restore = _watcher_env(db, 0.4)
+    saved_state = sbconfig.HOOK_STATE
+    sbconfig.HOOK_STATE = tmp / "hook-state.json"
+    try:
+        h = watcher._Handler(_WatchedAdapter())
+        live = tmp / "cx-trail.jsonl"
+        live.write_text("{}\n")
+        run = lambda: _with_extractors({"codex": _counting(calls)}, lambda: h._process(str(live)))  # noqa: E731
+        run()                                       # priced
+        run()                                       # within the interval: trailing scheduled
+        trails = [k for k in h._timers if k.startswith(watcher._TRAIL_PREFIX)]
+        assert calls == ["cx-trail"] and len(trails) == 1, (calls, trails)
+        first = h._timers[trails[0]]
+        assert first.daemon, "a trailing timer must not keep the watcher alive"
+        run()                                       # another settle: no second trailing pass
+        assert [k for k in h._timers if k.startswith(watcher._TRAIL_PREFIX)] == trails
+        assert h._timers[trails[0]] is first
+        # The trailing pass fires once the interval is over and prices (extractors are
+        # looked up at call time, so keep the fake installed while it runs).
+        _with_extractors({"codex": _counting(calls)}, lambda: time.sleep(1.0))
+        assert calls == ["cx-trail", "cx-trail"], calls
+        assert not [k for k in h._timers if k.startswith(watcher._TRAIL_PREFIX)]
+    finally:
+        restore()
+        sbconfig.HOOK_STATE = saved_state
+    print("  ok  watcher: a pass skipped as recent schedules exactly one trailing pass, which prices")
+
+
+def test_watcher_delete_and_stop_cancel_the_trailing_pass():
+    import time
+    import types as _types
+    import watcher
+    tmp = Path(tempfile.mkdtemp())
+    db = _committed_db()
+    calls = []
+    restore = _watcher_env(db, 0.4)
+    saved_state = sbconfig.HOOK_STATE
+    sbconfig.HOOK_STATE = tmp / "hook-state.json"
+    try:
+        h = watcher._Handler(_WatchedAdapter())
+        gone = tmp / "cx-gone.jsonl"
+        gone.write_text("{}\n")
+        run = lambda p: _with_extractors({"codex": _counting(calls)}, lambda: h._process(str(p)))  # noqa: E731
+        run(gone)
+        run(gone)
+        (key,) = [k for k in h._timers if k.startswith(watcher._TRAIL_PREFIX)]
+        timer = h._timers[key]
+        gone.unlink()
+        h.on_deleted(_types.SimpleNamespace(is_directory=False, src_path=str(gone)))
+        assert key not in h._timers and timer.finished.is_set(), h._timers
+        # Stop: every pending timer of every live handler is cancelled.
+        kept = tmp / "cx-kept.jsonl"
+        kept.write_text("{}\n")
+        run(kept)
+        run(kept)
+        (key2,) = [k for k in h._timers if k.startswith(watcher._TRAIL_PREFIX)]
+        timer2 = h._timers[key2]
+        watcher._Handler.cancel_all()
+        assert timer2.finished.is_set() and not h._timers, h._timers
+        _with_extractors({"codex": _counting(calls)}, lambda: time.sleep(0.8))
+        assert calls == ["cx-gone", "cx-kept"], calls    # neither trailing pass ran
+    finally:
+        restore()
+        sbconfig.HOOK_STATE = saved_state
+    print("  ok  watcher: a delete or a stop cancels the pending trailing pass")
 
 
 if __name__ == "__main__":

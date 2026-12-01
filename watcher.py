@@ -66,6 +66,7 @@ import os
 import sys
 import threading
 import time
+import weakref
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -95,6 +96,9 @@ SYNC_DEBOUNCE_S = 2.0
 # Re-projecting a whole database is not per-path work, so its pending timer is filed
 # under this reserved key in the same timer dict. It can never collide with a real path.
 _SYNC_KEY = "__sync__"
+# A path's pending trailing cost pass is filed in the same dict under this prefix + path
+# (see _Handler._schedule_trailing), apart from the path's own debounce timer.
+_TRAIL_PREFIX = "__trail__:"
 LOG = sbconfig.LOG_DIR / "watcher.log"
 
 
@@ -297,11 +301,15 @@ class _Handler(FileSystemEventHandler):
     last write, rather than once per write.
     """
 
+    # Every handler alive in this process, for cancel_all() on shutdown.
+    _live: "weakref.WeakSet[_Handler]" = weakref.WeakSet()
+
     def __init__(self, adapter):
         """`adapter` owns the directory this handler was subscribed to; every decision
         about a path is delegated to it."""
         self.adapter = adapter
-        # path (or _SYNC_KEY) -> the pending threading.Timer for it.
+        _Handler._live.add(self)
+        # path (or _SYNC_KEY, or _TRAIL_PREFIX + path) -> the pending threading.Timer.
         self._timers: dict[str, threading.Timer] = {}
         # path -> "re-run when done": the cost passes in flight (see _price).
         self._pricing: dict[str, bool] = {}
@@ -365,19 +373,27 @@ class _Handler(FileSystemEventHandler):
         # Indexed: now price it, still on this Timer thread and so still behind the
         # debounce. Only after a successful upsert — record_session needs the row — and
         # never from on_deleted. It never raises; a failure is one `[usage]` stderr line.
-        # Not forced: a session priced under usage.PRICE_MIN_INTERVAL_S ago is skipped,
-        # and a pass another process is running (a hook's child) is not duplicated.
+        # Not forced: a session priced under usage.PRICE_MIN_INTERVAL_S ago is skipped —
+        # and then priced by one trailing pass when the interval ends (_price) — and a
+        # pass another process is running (a hook's child) is not duplicated.
         self._price(path)
 
-    def _price(self, path: Path):
+    def _price(self, path: Path, force: bool = False):
         """Run the cost pass (usage.record_session_safely) for one transcript, at most one
-        at a time per path.
+        at a time per path, and make sure the transcript's last write is priced.
 
         A long live transcript can take seconds to price and settles again every time its
         writer pauses, so a second Timer for the same path can fire while the first pass is
         still reading. Rather than start a parallel parse of the same file, it marks the
-        path for one more pass and returns; the running pass then repeats once, so the
-        figures always end on the transcript's latest state.
+        path for one more pass and returns; the running pass then repeats once, forced —
+        the pass it follows has just set cost_computed_at, so an unforced repeat would
+        always be skipped by the minimum interval.
+
+        When a pass is skipped because the session was priced moments ago, one trailing
+        pass is scheduled for the moment that interval ends (_schedule_trailing). What
+        this guarantees: a watched transcript's figure is current within
+        usage.PRICE_MIN_INTERVAL_S of its last write settling (DEBOUNCE_S), even when
+        no other event follows — which matters for Codex and Copilot, priced only here.
         """
         key = str(path)
         with self._lock:
@@ -386,20 +402,62 @@ class _Handler(FileSystemEventHandler):
                 return
             self._pricing[key] = False
         try:
+            status = usage.record_session_safely(path, self.adapter, force=force)
             while True:
-                usage.record_session_safely(path, self.adapter)
                 with self._lock:
                     # Checked and released under one lock hold, so a request that arrives
                     # now either lands before this check (and is honoured) or finds the
                     # path free and runs its own pass — it is never dropped.
                     if not self._pricing.get(key):
                         self._pricing.pop(key, None)
-                        return
+                        break
                     self._pricing[key] = False
+                status = usage.record_session_safely(path, self.adapter, force=True)
         except BaseException:
             with self._lock:
                 self._pricing.pop(key, None)    # never leave the path marked busy
             raise
+        if status == "skipped-recent":
+            self._schedule_trailing(key)
+
+    def _schedule_trailing(self, key: str):
+        """Schedule one forced pass for `key` when its minimum interval ends. At most one
+        is pending per path: a later settle while one waits adds nothing (that pass will
+        read the file as it is then). Filed in `_timers` under _TRAIL_PREFIX + path, so
+        it never collides with the path's debounce timer. Daemon, so a pending pass never
+        keeps the process alive; on_deleted and cancel_all() cancel it."""
+        delay = usage.price_due_in(Path(key), self.adapter)
+        tkey = _TRAIL_PREFIX + key
+        with self._lock:
+            if tkey in self._timers:
+                return
+            timer = threading.Timer(delay, self._run_trailing, args=(key,))
+            timer.daemon = True
+            self._timers[tkey] = timer
+            timer.start()
+
+    def _run_trailing(self, key: str):
+        """The trailing pass itself: forced, since its whole point is the interval ended."""
+        with self._lock:
+            self._timers.pop(_TRAIL_PREFIX + key, None)
+        self._price(Path(key), force=True)
+
+    def _cancel_trailing(self, key: str):
+        """Drop `key`'s pending trailing pass, if any (its transcript is gone)."""
+        with self._lock:
+            t = self._timers.pop(_TRAIL_PREFIX + key, None)
+        if t:
+            t.cancel()
+
+    @classmethod
+    def cancel_all(cls):
+        """Cancel every pending timer — debounce, sync and trailing — of every live
+        handler. main() calls it on shutdown, so nothing fires into a stopping process."""
+        for h in list(cls._live):
+            with h._lock:
+                timers, h._timers = list(h._timers.values()), {}
+            for t in timers:
+                t.cancel()
 
     def _schedule_sync(self):
         """Same debounce, but for "the source database changed" rather than one path.
@@ -523,6 +581,7 @@ class _Handler(FileSystemEventHandler):
             # No row at all (a transcript this watcher never indexed) is treated as a
             # real session that has gone: archive() on an unknown id is a harmless no-op.
             reason = indexer.infer_archive_reason(row) if row is not None else indexer.TRANSCRIPT_MISSING
+            self._cancel_trailing(str(path))   # nothing left to price
             indexer.archive(sid, reason)
             _log(f"archive [{self.adapter.name}] {sid} ({reason})")
         except Exception as e:  # noqa: BLE001
@@ -593,6 +652,7 @@ def main() -> None:
         # Ctrl-C from a manual run, or the service manager's stop signal: ask the
         # observer to wind down, then wait for its threads below.
         observer.stop()
+        _Handler.cancel_all()
     observer.join()
 
 

@@ -38,8 +38,9 @@ def _load_script(name: str):
 
 
 def _temp_db() -> sqlite3.Connection:
-    """A migrated, empty registry in a temp file — never the user's real DB."""
-    tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+    """A migrated, empty registry in a temp file — never the user's real DB. In its own
+    directory: live pricing keeps lock files beside the registry (price-locks/)."""
+    tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False, dir=tempfile.mkdtemp())
     conn = indexer.connect(tmp.name)
     _load_script("migrate-db").migrate(conn)
     return conn
