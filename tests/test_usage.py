@@ -1891,12 +1891,15 @@ def test_doctor_reports_unpriced_recent_models():
     conn = sqlite3.connect(db)
     conn.execute("UPDATE sessions SET cost_usd = 1.0, cost_basis = 'legacy' WHERE session_id = 's2'")
     recent, old = _iso_days_ago(2), _iso_days_ago(45)
-    rows = [("e1", "s1", "acme/mystery-1", recent, 10, None), ("e2", "s1", "acme/mystery-1", recent, 5, None),
-            ("e3", "s1", "claude-opus-5-5", recent, 10, 0.1),            # priced
-            ("e4", "s1", "acme/no-tokens", recent, 0, None),            # nothing billed
-            ("e5", "old", "acme/ancient", old, 10, None)]               # outside 30 days
+    rows = [("e1", "s1", "acme/mystery-1", recent, 10, None, None),
+            ("e2", "s1", "acme/mystery-1", recent, 5, None, None),
+            ("e3", "s1", "claude-opus-5-5", recent, 10, 0.1, None),      # priced
+            ("e4", "s1", "acme/no-tokens", recent, 0, None, None),      # nothing billed
+            ("e5", "old", "acme/ancient", old, 10, None, None),         # outside 30 days
+            ("e6", "s1", "portkey/glm-x", recent, 10, None, 0.02)]      # cost recorded by the CLI
     conn.executemany("INSERT INTO usage_events (event_id, session_id, cli_source, model, ts, "
-                     "output_tokens, list_usd) VALUES (?, ?, 'claude', ?, ?, ?, ?)", rows)
+                     "output_tokens, list_usd, source_usd) VALUES (?, ?, 'claude', ?, ?, ?, ?, ?)",
+                     rows)
     conn.commit()
     conn.close()
     env = {**_cost_pass_env(home, _PRE_PLAN_CONFIG), "SB_DB": db}
@@ -1909,6 +1912,7 @@ def test_doctor_reports_unpriced_recent_models():
             in out), out
     assert "acme/mystery-1 (2 events)" in out, out
     assert "acme/no-tokens" not in out and "acme/ancient" not in out and "claude-opus-5-5 (" not in out, out
+    assert "portkey/glm-x" not in out and "1 model(s) used in the last 30 days" in out, out
     assert re.search(r"1 session\(s\).*legacy.*\.venv/bin/python scripts/compute-costs\.py "
                      r"--legacy-from-vault", out), out
     print("  ok  doctor: stale pricing.json, unpriced recent models and legacy rows reported")
@@ -2027,6 +2031,142 @@ def test_opencode_known_migration_is_current():
     finally:
         conn.close()
     print("  ok  opencode: schema at 20261010180456_project_time_archived is verified and projects")
+
+
+# OpenCode 2.x's v2 store, as in the installed database (trimmed to the columns read).
+_OC_V2_DDL = """
+CREATE TABLE session_v2 (id TEXT PRIMARY KEY, project_id TEXT, title TEXT,
+    time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL);
+DROP TABLE session_message;
+CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, type TEXT NOT NULL,
+    seq INTEGER NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL,
+    data TEXT NOT NULL);
+"""
+_V2_ONLY_MSG = ("OpenCode session(s) are stored only in the newer v2 tables and are not "
+                "indexed yet")
+_V2_NEWER_MSG = ("OpenCode session(s) have newer messages stored only in the v2 tables; "
+                 "their usage and cost may be understated")
+
+
+def _oc_v2_source(script: str = ""):
+    """The smoke suite's seeded OpenCode DB (root + child in the v1 tables), then
+    `script` run against it; returns (adapter, warnings from _schema_check)."""
+    smoke = _load_test_module("test_smoke")
+    tmp = Path(tempfile.mkdtemp())
+    src = smoke._oc_source(tmp)
+    if script:
+        c = sqlite3.connect(str(src.db_path))
+        c.executescript(script)
+        c.commit()
+        c.close()
+    conn = src._open_ro()
+    try:
+        return src, smoke, src._schema_check(conn)
+    finally:
+        conn.close()
+
+
+def test_opencode_warns_about_sessions_only_in_the_v2_tables():
+    smoke = _load_test_module("test_smoke")
+    t = 1_793_000_000_000                  # 2026-10-25T07:33:20Z
+    day = datetime.fromtimestamp((t + 60_000) / 1000, timezone.utc).date().isoformat()
+    src, _, warnings = _oc_v2_source(_OC_V2_DDL + f"""
+        INSERT INTO session_v2 VALUES ('ses_v2only00000000000000001', 'p', 'a', {t}, {t + 60_000});
+        INSERT INTO session_v2 VALUES ('ses_v2only00000000000000002', 'p', 'b', {t - 5}, {t});
+        INSERT INTO session_v2 VALUES ('{smoke._OC_ROOT}', 'proj-hash', 'r', {t}, {t});""")
+    expected = (f"2 {_V2_ONLY_MSG} (newest: {day}); their usage and cost are missing from "
+                "Session Browser")
+    assert [w for w in warnings if "v2 tables" in w] == [expected], warnings
+    # Not fatal: the v1 sessions are still projected; printed once however many syncs.
+    err = io.StringIO()
+    with redirect_stderr(err):
+        r1, r2 = src.sync(force=True), src.sync(force=True)
+    assert r1.written == [smoke._OC_ROOT] and expected in r1.warnings and expected in r2.warnings, r1
+    assert err.getvalue().count(expected) == 1, err.getvalue()
+    print("  ok  opencode: sessions only in session_v2 are counted and warned about once")
+
+
+def test_opencode_v2_warning_without_a_time_column_has_no_date():
+    _, _, warnings = _oc_v2_source(
+        "CREATE TABLE session_v2 (id TEXT PRIMARY KEY);"
+        "INSERT INTO session_v2 VALUES ('ses_v2only00000000000000003');")
+    assert [w for w in warnings if "v2 tables" in w] == [
+        f"1 {_V2_ONLY_MSG}; their usage and cost are missing from Session Browser"], warnings
+    print("  ok  opencode: a session_v2 without time columns is warned about without a date")
+
+
+def test_opencode_no_v2_warning_when_absent_covered_or_odd():
+    smoke = _load_test_module("test_smoke")
+    cases = {
+        "no session_v2 table": "",
+        "every v2 id also in session": _OC_V2_DDL + f"""
+            INSERT INTO session_v2 VALUES ('{smoke._OC_ROOT}', 'proj-hash', 'r', 1, 2);
+            INSERT INTO session_v2 VALUES ('{smoke._OC_CHILD}', 'proj-hash', 'c', 1, 2);""",
+        "session_v2 without an id column": """
+            CREATE TABLE session_v2 (sid TEXT, time_updated TEXT);
+            INSERT INTO session_v2 VALUES ('ses_x', 'not a time');""",
+        "session_message without time or type": """
+            CREATE TABLE session_v2 (id TEXT);
+            INSERT INTO session_v2 VALUES ('""" + smoke._OC_ROOT + """');
+            INSERT INTO session_message VALUES ('sm1', '""" + smoke._OC_ROOT + """', 'user', 1, '{}');""",
+        "session_v2 is a view of something odd": """
+            CREATE VIEW session_v2 AS SELECT 'ses_view' AS id, 'x' AS time_updated;""",
+    }
+    for name, script in cases.items():
+        src, _, warnings = _oc_v2_source(script)
+        assert not [w for w in warnings if "v2 tables" in w], (name, warnings)
+        report = src.sync(force=True)
+        assert report.written == [smoke._OC_ROOT], (name, report)
+    print("  ok  opencode: no v2 warning without session_v2, when it is covered, or when odd")
+
+
+def test_opencode_warns_about_newer_messages_only_in_the_v2_tables():
+    smoke = _load_test_module("test_smoke")
+    root, t0 = smoke._OC_ROOT, smoke._OC_T0
+    # The v1 root's newest message is at t0 + 8000. The v2 store repeats msg_u1 at the same
+    # time (not newer), adds a later `idle` row (not a message), and one user message
+    # after everything in v1 — that one is only in v2.
+    script = _OC_V2_DDL + f"""
+        INSERT INTO session_v2 VALUES ('{root}', 'proj-hash', 'r', {t0}, {t0});
+        INSERT INTO session_message VALUES ('msg_u1', '{root}', 'user', 1, {t0 + 1000}, {t0 + 1000}, '{{}}');
+        INSERT INTO session_message VALUES ('i1', '{root}', 'idle', 2, {t0 + 90000}, {t0 + 90000}, '{{}}');"""
+    _, _, warnings = _oc_v2_source(script)
+    assert not [w for w in warnings if "v2 tables" in w], warnings
+    _, _, warnings = _oc_v2_source(script + f"""
+        INSERT INTO session_message VALUES ('msg_u9', '{root}', 'user', 3, {t0 + 9000}, {t0 + 9000}, '{{}}');""")
+    assert [w for w in warnings if "v2 tables" in w] == [f"1 {_V2_NEWER_MSG}"], warnings
+    print("  ok  opencode: a session whose newest messages are only in session_message is warned about")
+
+
+def test_doctor_reports_opencode_v2_only_sessions():
+    """doctor's [sources] block carries the adapter's v2 counts as an amber line, and says
+    nothing when there is no OpenCode database."""
+    text = (_REPO / "bin" / "doctor.sh").read_text()
+    (block,) = [b for b in re.findall(r"<<'PYEOF'\n(.*?)\nPYEOF", text, re.S)
+                if "build_source_registry" in b and "is_available" in b]
+    smoke = _load_test_module("test_smoke")
+    tmp = Path(tempfile.mkdtemp())
+    data = tmp / "xdg" / "opencode"
+    data.mkdir(parents=True)
+    c = sqlite3.connect(str(data / "opencode.db"))
+    smoke._oc_schema(c)
+    smoke._oc_seed(c)
+    c.executescript(_OC_V2_DDL + "INSERT INTO session_v2 VALUES ('ses_v2only00000000000000009', "
+                    "'p', 'x', 1793000000000, 1793000000000);")
+    c.commit()
+    c.close()
+    for xdg, want in ((tmp / "xdg", True), (tmp / "empty", False)):
+        env = {**_cost_pass_env(tmp, _PRE_PLAN_CONFIG + "\n[sources.opencode]\nenabled = true\n"),
+               "XDG_DATA_HOME": str(xdg)}
+        p = subprocess.run([sys.executable, "-", str(_REPO)], input=block, env=env,
+                           capture_output=True, text=True, timeout=60)
+        assert p.returncode == 0 and "Traceback" not in p.stderr, p.stderr
+        lines = [ln for ln in p.stdout.splitlines() if "v2 tables" in ln]
+        if want:
+            assert len(lines) == 1 and "∼" in lines[0] and f"1 {_V2_ONLY_MSG} (newest: 2026-10-" in lines[0], p.stdout
+        else:
+            assert lines == [], p.stdout
+    print("  ok  doctor: OpenCode sessions only in the v2 tables are reported (none without a DB)")
 
 
 if __name__ == "__main__":

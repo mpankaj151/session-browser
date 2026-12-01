@@ -86,7 +86,9 @@ echo "[costs]"
 #   pricing.json age  — list prices are copied by hand from the vendors' pages, and its
 #                       "version" is the date they were checked; past 60 days, re-check.
 #   unpriced models   — a model used in the last 30 days that pricing.json does not list
-#                       by its exact id has no list-price cost (never a guessed one).
+#                       by its exact id, on events whose CLI recorded no cost either, has
+#                       no cost at all (never a guessed one). A model with a recorded cost
+#                       (OpenCode through a gateway) is not a pricing gap and is not listed.
 #   legacy rows       — costs written before per-event pricing; compute-costs can re-cost
 #                       the ones whose transcript is gone from their raw-vault copy.
 # Read-only: the registry is opened with mode=ro, and a registry that does not exist yet,
@@ -119,17 +121,16 @@ def registry_checks(conn):
     since = (datetime.now(timezone.utc) - timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%S")
     unpriced = conn.execute(
         "SELECT COALESCE(NULLIF(model, ''), '(no model)'), COUNT(*) FROM usage_events "
-        "WHERE list_usd IS NULL AND ts >= ? AND input_tokens + output_tokens "
+        "WHERE list_usd IS NULL AND source_usd IS NULL AND ts >= ? AND input_tokens + output_tokens "
         "+ cache_read_tokens + cache_write_5m_tokens + cache_write_1h_tokens > 0 "
         "GROUP BY 1 ORDER BY 2 DESC, 1", (since,)).fetchall()
     if unpriced:
-        print(f"  {AMBER} {len(unpriced)} model(s) used in the last 30 days have no list price in pricing.json:")
+        print(f"  {AMBER} {len(unpriced)} model(s) used in the last 30 days have no list price in "
+              "pricing.json and no cost recorded by their CLI:")
         for model, n in unpriced:
             print(f"      {model} ({n} events)")
-        print("      -> add each exact id to pricing.json if it has a public list price "
-              "(a cost the CLI recorded itself, as OpenCode does, is still shown)")
     else:
-        print(f"  {GREEN} every model used in the last 30 days is priced")
+        print(f"  {GREEN} every model used in the last 30 days has a list price or a recorded cost")
     legacy = conn.execute("SELECT COUNT(*) FROM sessions WHERE cost_basis = 'legacy'").fetchone()[0]
     if legacy:
         print(f"  {AMBER} {legacy} session(s) keep a legacy cost figure (written before per-event "
@@ -186,7 +187,7 @@ echo "[sources]"
 #                     need that, so its absence is a note, not a failure.
 # A laptop that no longer has Claude Code installed still browses its whole Claude history.
 "$PY" - "$REPO" <<'PYEOF'
-import sys; sys.path.insert(0, sys.argv[1])
+import contextlib, io, sys; sys.path.insert(0, sys.argv[1])
 from sources.registry import build_source_registry
 for name,a in build_source_registry().items():
     avail=a.is_available()          # transcripts on disk (indexing never needs the binary)
@@ -194,6 +195,22 @@ for name,a in build_source_registry().items():
     binary="" if hb is None else (" · binary on PATH" if hb() else " · binary NOT on PATH (resume/bridge from this shell will fail)")
     mark="\033[32m✓\033[0m" if avail else "\033[33m∼\033[0m"
     print(f"  {mark} {name}: {'transcripts found' if avail else 'no transcripts yet (nothing to index)'}{binary}")
+    # OpenCode 2.x can keep sessions in a v2 store this adapter does not read yet; the
+    # adapter's own check (read-only) counts them. No database, an unreadable one or no
+    # v2 tables: no line.
+    gaps = getattr(a, "_v2_store_gaps", None)
+    if callable(gaps) and hasattr(a, "_open_ro"):
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):   # unreadable: no line at all
+                conn = a._open_ro()
+            if conn is not None:
+                try:
+                    for w in gaps(conn):
+                        print(f"  \033[33m∼\033[0m {name}: {w}")
+                finally:
+                    conn.close()
+        except Exception:
+            pass
 PYEOF
 
 echo "[enrichment]"
