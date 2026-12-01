@@ -1938,6 +1938,97 @@ def test_doctor_cost_checks_skip_a_missing_or_v2_registry():
     print("  ok  doctor: cost checks skip silently with no registry or a v2 one")
 
 
+# The installed OpenCode database's schema as of migration 20261010180456 — copied from
+# `.schema` of a real opencode.db (read-only), trimmed to the tables the adapter reads.
+_OC_20261010_DDL = """
+CREATE TABLE `project` (`id` text PRIMARY KEY, `worktree` text NOT NULL, `vcs` text,
+    `name` text, `icon_url` text, `icon_color` text, `time_created` integer NOT NULL,
+    `time_updated` integer NOT NULL, `time_initialized` integer, `sandboxes` text NOT NULL,
+    `commands` text, `icon_url_override` text, `time_active` integer DEFAULT 0 NOT NULL,
+    `time_archived` integer);
+CREATE TABLE `session` (`id` text PRIMARY KEY, `project_id` text NOT NULL, `parent_id` text,
+    `slug` text NOT NULL, `directory` text NOT NULL, `title` text NOT NULL,
+    `version` text NOT NULL, `share_url` text, `summary_additions` integer,
+    `summary_deletions` integer, `summary_files` integer, `summary_diffs` text,
+    `revert` text, `permission` text, `time_created` integer NOT NULL,
+    `time_updated` integer NOT NULL, `time_compacting` integer, `time_archived` integer,
+    `workspace_id` text, `path` text, `agent` text, `model` text,
+    `cost` real DEFAULT 0 NOT NULL, `tokens_input` integer DEFAULT 0 NOT NULL,
+    `tokens_output` integer DEFAULT 0 NOT NULL, `tokens_reasoning` integer DEFAULT 0 NOT NULL,
+    `tokens_cache_read` integer DEFAULT 0 NOT NULL, `tokens_cache_write` integer DEFAULT 0 NOT NULL,
+    `metadata` text);
+CREATE TABLE `message` (`id` text PRIMARY KEY, `session_id` text NOT NULL,
+    `time_created` integer NOT NULL, `time_updated` integer NOT NULL, `data` text NOT NULL);
+CREATE TABLE `part` (`id` text PRIMARY KEY, `message_id` text NOT NULL,
+    `session_id` text NOT NULL, `time_created` integer NOT NULL,
+    `time_updated` integer NOT NULL, `data` text NOT NULL);
+CREATE TABLE "migration" (id TEXT PRIMARY KEY, time_completed INTEGER NOT NULL);
+"""
+
+
+def _oc_20261010_source(tmp: Path, newest_migration: str):
+    """An OpenCodeSource over a DB in the 20261010 shape: one root session, one typed
+    prompt and one costed assistant reply, migrations up to `newest_migration`."""
+    from sources.opencode import OpenCodeSource
+    data = tmp / "data"
+    data.mkdir(parents=True)
+    conn = sqlite3.connect(str(data / "opencode.db"))
+    conn.executescript(_OC_20261010_DDL)
+    t, sid = 1_793_000_000_000, "ses_e8c0aaaaaaaaRealShape0000001"
+    conn.executemany("INSERT INTO migration VALUES (?, ?)", [
+        ("20260622202450_simplify_session_input", t), ("20260923013825_project_time_active", t),
+        (newest_migration, t)])
+    conn.execute("INSERT INTO project (id, worktree, time_created, time_updated, sandboxes, "
+                 "time_archived) VALUES ('p1', '/Users/x/proj', ?, ?, '[]', ?)", (t, t, t))
+    conn.execute("INSERT INTO session (id, project_id, slug, directory, title, version, "
+                 "time_created, time_updated, cost) VALUES (?, 'p1', 'calm-lake', '/Users/x/proj', "
+                 "'fix the build', '2.1.4', ?, ?, 0.042)", (sid, t, t + 5000))
+    user = {"role": "user", "time": {"created": t + 1000},
+            "model": {"providerID": "portkey", "modelID": "gpt-5.4"}}
+    reply = {"role": "assistant", "parentID": "msg_u", "providerID": "portkey",
+             "modelID": "gpt-5.4", "cost": 0.042, "time": {"created": t + 2000},
+             "tokens": {"input": 1200, "output": 300, "reasoning": 0,
+                        "cache": {"read": 0, "write": 0}}, "finish": "stop"}
+    conn.executemany("INSERT INTO message VALUES (?, ?, ?, ?, ?)", [
+        ("msg_u", sid, t + 1000, t + 1000, json.dumps(user)),
+        ("msg_a", sid, t + 2000, t + 2000, json.dumps(reply))])
+    conn.executemany("INSERT INTO part VALUES (?, ?, ?, ?, ?, ?)", [
+        ("prt_1", "msg_u", sid, t + 1000, t + 1000, json.dumps({"type": "text", "text": "fix the build"})),
+        ("prt_2", "msg_a", sid, t + 2000, t + 2000, json.dumps({"type": "text", "text": "done"}))])
+    conn.commit()
+    conn.close()
+    return OpenCodeSource(data_dir=data, mirror_dir=tmp / "mirror"), sid
+
+
+def test_opencode_known_migration_is_current():
+    import sources.opencode as oc
+    tmp = Path(tempfile.mkdtemp())
+    src, sid = _oc_20261010_source(tmp, "20261010180456_project_time_archived")
+    conn = src._open_ro()
+    try:
+        warnings = src._schema_check(conn)
+    finally:
+        conn.close()
+    assert not any("newer than this adapter was verified against" in w for w in warnings), warnings
+    assert not any("lacks columns" in w for w in warnings), warnings
+    report = src.sync(force=True)
+    assert report.written == [sid], report
+    header = src.parse_header(src.mirror_dir / f"{sid}.jsonl")
+    assert (header.turn_count, header.first_message) == (1, "fix the build"), header
+    (ev,) = EXTRACTORS["opencode"](src.mirror_dir / f"{sid}.jsonl", sid)
+    assert (ev.model, ev.source_usd, ev.input_tokens, ev.output_tokens) == (
+        "portkey/gpt-5.4", 0.042, 1200, 300), ev
+    # A migration after the verified one still raises the nudge.
+    later, _ = _oc_20261010_source(Path(tempfile.mkdtemp()), "20261101000000_some_future_change")
+    conn = later._open_ro()
+    try:
+        assert any("newer than this adapter was verified against (20261010)" in w
+                   for w in later._schema_check(conn)), oc._KNOWN_MIGRATION_DATE
+    finally:
+        conn.close()
+    print("  ok  opencode: schema at 20261010180456_project_time_archived is verified and projects")
+
+
 if __name__ == "__main__":
     print("Session Browser cost-accounting tests")
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]

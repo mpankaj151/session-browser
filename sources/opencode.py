@@ -68,7 +68,7 @@ abbreviated to ROOT/CHILD here; on disk each of these is a single line):
                   "last_activity":1785542460000,"message_count":8,"child_count":1,
                   "recognised_parts":13},
          "source":{"db":"/Users/x/.local/share/opencode/opencode.db",
-                   "migration":"20260622202450_simplify_session_input",
+                   "migration":"20261010180456_project_time_archived",
                    "mirrored_at":1785542461000}}
     L2  {"type":"message","session":"ses_ROOT",
          "info":{"id":"msg_u1","sessionID":"ses_ROOT","role":"user", …},
@@ -201,10 +201,15 @@ _REQUIRED = {
 }
 # Newest OpenCode DB migration (YYYYMMDD prefix) this projection was verified against.
 # A *migration* is one recorded change to the database's shape; OpenCode names them
-# "20260622202450_simplify_session_input". If the database has a newer one than this,
+# "20261010180456_project_time_archived". If the database has a newer one than this,
 # _schema_check warns that the projection may now be incomplete — a nudge to re-check
 # this adapter, never a refusal to run. Bump it after verifying against a newer OpenCode.
-_KNOWN_MIGRATION_DATE = "20260622"
+# Last verified 2026-12-01 against a live database at 20261010180456_project_time_archived:
+# the migrations since 20260622 changed `project` (time_active, time_archived), which
+# this adapter never reads, and left every session/message/part column it reads intact.
+# Not covered by this check: a session an OpenCode 2.x build writes ONLY to its v2 store
+# (session_v2 / session_message) is not read while the v1 tables still have rows.
+_KNOWN_MIGRATION_DATE = "20261010"
 
 # Our own headless enrichment runs carry this title (sbconfig.OPENCODE_ENRICHMENT_TITLE
 # once the enrichment provider lands); they must never be indexed as sessions.
