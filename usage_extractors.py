@@ -10,9 +10,10 @@ Every extractor is read-only and tolerant: a file that cannot be opened contribu
 nothing, and a line that is not valid JSON (typically a half-written last line of a
 session still in progress) is skipped.
 
-Claude is read per response. Codex, Copilot and OpenCode are, for now, read as
-whole-session totals turned into one aggregate event per model — see the "Temporary"
-note below for what that can and cannot tell the pricing.
+Claude is read per response, and so is Codex (from the differences between its running
+totals). Copilot and OpenCode are, for now, read as whole-session totals turned into one
+aggregate event per model — see the "Temporary" note below for what that can and cannot
+tell the pricing.
 """
 from __future__ import annotations
 
@@ -139,8 +140,115 @@ def extract_claude(path: Path, session_id: str) -> list[UsageEvent]:
     return list(events.values())
 
 
-# --- Temporary: Codex, Copilot and OpenCode as whole-session aggregates -------------
-# These three readers predate usage events: each returns one session's token totals per
+# The three running-total fields a Codex token_count carries that are billed.
+# reasoning_output_tokens is deliberately absent: it is a part of output_tokens, not
+# an addition to it.
+_CODEX_FIELDS = ("input_tokens", "cached_input_tokens", "output_tokens")
+
+
+def _codex_count(val) -> int:
+    """One running-total field as an int: 0 when absent, ValueError when present but not
+    a finite number. Unlike as_int, a garbled count must not read as 0 — in a running
+    total a 0 looks like a counter reset, and the next good record would then be counted
+    again from zero."""
+    if val is None:
+        return 0
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"not a token count: {val!r}")
+    return int(val)          # ValueError / OverflowError for NaN and Infinity
+
+
+def extract_codex(path: Path, session_id: str) -> list[UsageEvent]:
+    """One event per increase of a Codex rollout's running token total.
+
+    Codex never logs one response's usage on its own. Every token_count record restates
+    the session's total so far in payload.info.total_token_usage:
+
+      {"timestamp": "...", "type": "event_msg", "payload": {"type": "token_count",
+       "info": {"total_token_usage": {"input_tokens": 3000, "cached_input_tokens": 2600,
+                                      "output_tokens": 120,
+                                      "reasoning_output_tokens": 30, ...}}}}
+
+    So each event is the difference from the previous total. Four traps:
+      * the same total is often written twice in a row — a difference with no field
+        increased is no event at all;
+      * input_tokens INCLUDES cached_input_tokens: the fresh input is the difference
+        of input minus the difference of cached (never below 0), and the cached part
+        is billed as a cache read, at about a tenth of the rate;
+      * output_tokens already INCLUDES reasoning_output_tokens — adding the two bills
+        the reasoning twice;
+      * a total that goes down (a counter reset) is a fresh baseline: that record's
+        difference is taken from zero.
+
+    Each event carries the model of the turn_context in force when it was written —
+    turn_context is the record type in current rollouts and payload.type in older ones,
+    and a new one is written whenever the user switches model — so a session that
+    switched is priced per model. With no turn_context before it, an event's model is
+    "" (the roll-up then keeps the header's label; the event is unpriced): never a
+    guessed model. The event's time is its record's timestamp, which picks the dated
+    price row. Codex writes a token_count after each model response, so an event is one
+    request's usage, not an aggregate: its own prompt (input + cache read) picks the
+    price tier. Codex bills no cache writes.
+
+    event_id is "<session_id>:<n>", n counting the events emitted so far: a rollout is
+    append-only, so the same response keeps the same id on every re-read. Plain and
+    zstd rollouts are both read (sources.codex.open_rollout); a record that does not
+    parse, or carries a count that is not a finite number, is skipped (the baseline stays
+    the last good total), and a read that fails part-way keeps the events read before it.
+    """
+    from sources.codex import ROLLOUT_ERRORS, open_rollout   # plain or zstd — never a bare open()
+    events: list[UsageEvent] = []
+    model = ""
+    prev = dict.fromkeys(_CODEX_FIELDS, 0)
+    try:
+        with open_rollout(Path(path)) as fh:
+            for line in fh:
+                # Prefilter before the JSON parse: most lines are conversation.
+                if "turn_context" not in line and "token_count" not in line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except (ValueError, RecursionError):
+                    continue
+                p = rec.get("payload") if isinstance(rec, dict) else None
+                if not isinstance(p, dict):
+                    continue
+                if "turn_context" in (rec.get("type"), p.get("type")):
+                    model = _s(p.get("model")) or model
+                    continue
+                if p.get("type") != "token_count":
+                    continue
+                info = p.get("info")
+                total = info.get("total_token_usage") if isinstance(info, dict) else None
+                if not isinstance(total, dict):
+                    continue          # the first token_count of a session has info: null
+                try:
+                    cur = {k: _codex_count(total.get(k)) for k in _CODEX_FIELDS}
+                except (ValueError, OverflowError):
+                    continue          # a garbled count: skip the record, keep the baseline
+                reset = any(cur[k] < prev[k] for k in _CODEX_FIELDS)
+                base = dict.fromkeys(_CODEX_FIELDS, 0) if reset else prev
+                d = {k: cur[k] - base[k] for k in _CODEX_FIELDS}
+                prev = cur
+                if not any(v > 0 for v in d.values()):
+                    continue
+                events.append(UsageEvent(
+                    event_id=f"{session_id}:{len(events)}",
+                    session_id=session_id,
+                    cli_source="codex",
+                    ts=_s(rec.get("timestamp")),
+                    model=model,
+                    input_tokens=max(0, d["input_tokens"] - d["cached_input_tokens"]),
+                    cache_read_tokens=d["cached_input_tokens"],
+                    output_tokens=d["output_tokens"],
+                ))
+    except ROLLOUT_ERRORS:            # I/O, or a corrupt/truncated zstd frame
+        pass
+    return events
+
+
+# --- Temporary: Copilot and OpenCode as whole-session aggregates ---------------------
+# These two readers predate usage events: each returns one session's token totals per
 # model, not one record per API response. Until they are rewritten per response, every
 # per-model total becomes ONE aggregate event (is_aggregate=True), so all four CLIs are
 # stored and rolled up the same way. What an aggregate cannot know, it does not guess:
@@ -204,70 +312,6 @@ def _usage_copilot(path: Path) -> tuple[dict, dict]:
     return totals, per_model
 
 
-def _usage_codex(path: Path) -> tuple[dict, dict]:
-    """Codex logs cumulative usage in token_count.info.total_token_usage. input_tokens
-    INCLUDES cached; split it so cache_read isn't double-counted. reasoning billed as
-    output. Keep the LAST token_count seen (it's the running total). No per-model
-    breakdown in the event, so attribute to the session's model.
-
-    "Cumulative" is the trap here: each token_count event restates the session total, so
-    summing them would multiply the real usage. Only the last one is kept.
-
-    "input_tokens INCLUDES cached" is the second trap. Codex's `input_tokens` already
-    contains the `cached_input_tokens`, so adding both would count the cached portion
-    twice AND at the wrong (10x) rate. Subtracting gives the genuinely-fresh input.
-    max(0, …) guards against an event where the cached figure exceeds the total.
-
-    Codex bills no cache writes, hence the constant 0 for cache_write.
-    """
-    from sources.codex import ROLLOUT_ERRORS, open_rollout   # plain or zstd — never a bare open()
-    totals = defaultdict(int)
-    per_model = defaultdict(lambda: defaultdict(int))
-    last = None
-    model = ""
-    try:
-        with open_rollout(path) as fh:
-            for line in fh:
-                if '"model"' in line and not model:
-                    try:
-                        rec = json.loads(line)
-                        p = rec.get("payload", {}) if isinstance(rec, dict) else {}
-                        # Current rollouts write turn_context as the RECORD type
-                        # (payload = {model, cwd, ...}); older ones nest it as
-                        # payload.type. The adapter accepts both — so must this.
-                        if isinstance(p, dict) and "turn_context" in (rec.get("type"), p.get("type")):
-                            model = p.get("model", "") or ""
-                    except (json.JSONDecodeError, AttributeError):
-                        pass
-                if "token_count" not in line:
-                    continue
-                try:
-                    p = json.loads(line).get("payload", {})
-                except json.JSONDecodeError:
-                    continue
-                info = p.get("info") if isinstance(p, dict) else None
-                if isinstance(info, dict) and isinstance(info.get("total_token_usage"), dict):
-                    last = info["total_token_usage"]
-    except ROLLOUT_ERRORS:            # I/O, or a corrupt/truncated zstd frame
-        return totals, per_model
-    if not last:
-        return totals, per_model
-    cached = int(last.get("cached_input_tokens", 0) or 0)
-    # See the docstring: input_tokens is inclusive of `cached`, so split them apart.
-    mapped = {
-        "input": max(0, int(last.get("input_tokens", 0) or 0) - cached),
-        "output": int(last.get("output_tokens", 0) or 0) + int(last.get("reasoning_output_tokens", 0) or 0),
-        "cache_read": cached,
-        "cache_write": 0,
-    }
-    for k, v in mapped.items():
-        totals[k] += v
-        # No turn_context at all: the key stays empty, so the event is unpriced and
-        # the session incomplete — never a silent guess.
-        per_model[model][k] += v
-    return totals, per_model
-
-
 def _usage_opencode(path: Path) -> tuple[dict, dict, dict]:
     """OpenCode stores per-message USD and tokens for EVERY provider (priced from
     its models.dev catalogue, or recorded from a gateway such as Portkey), and the
@@ -326,11 +370,6 @@ def _aggregate_events(session_id: str, source: str, per_model: dict,
                        cache_write_5m_tokens=toks.get("cache_write", 0),
                        source_usd=recorded.get(model))
             for model, toks in per_model.items()]
-
-
-def extract_codex(path: Path, session_id: str) -> list[UsageEvent]:
-    """A Codex rollout's final token totals as one aggregate event (temporary)."""
-    return _aggregate_events(session_id, "codex", _usage_codex(path)[1])
 
 
 def extract_copilot(path: Path, session_id: str) -> list[UsageEvent]:

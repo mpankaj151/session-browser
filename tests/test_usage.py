@@ -1002,25 +1002,6 @@ def test_aggregate_openai_session_is_priced_at_first_tier_and_incomplete():
     print("  ok  aggregate gpt-5.4 session: priced at the first tier (4.50, not 8.25), incomplete")
 
 
-def test_codex_adapter_events():
-    rollout = [{"timestamp": "2026-08-01T10:00:00Z", "type": "session_meta",
-                "payload": {"id": "cx-1", "timestamp": "2026-08-01T10:00:00Z", "cwd": "/x"}},
-               {"timestamp": "2026-08-01T10:00:01Z", "type": "turn_context",
-                "payload": {"cwd": "/x", "model": "gpt-5.5"}},
-               {"timestamp": "2026-08-01T10:00:02Z", "type": "event_msg", "payload": {
-                   "type": "token_count", "info": {"total_token_usage": {
-                       "input_tokens": 1000, "cached_input_tokens": 400, "output_tokens": 250,
-                       "reasoning_output_tokens": 10}}}}]
-    p = _write_jsonl(Path(tempfile.mkdtemp()) / "r.jsonl", rollout)
-    (ev,) = EXTRACTORS["codex"](p, "cx-1")
-    assert (ev.event_id, ev.cli_source, ev.model, ev.is_aggregate, ev.ts) == (
-        "cx-1:gpt-5.5", "codex", "gpt-5.5", True, ""), ev
-    assert (ev.input_tokens, ev.output_tokens, ev.cache_read_tokens, ev.cache_write_5m_tokens,
-            ev.source_usd) == (600, 260, 400, 0, None), ev
-    assert EXTRACTORS["codex"](Path("/nonexistent.jsonl"), "cx-1") == []
-    print("  ok  codex adapter: one aggregate event per model, today's token arithmetic")
-
-
 def test_opencode_adapter_keeps_zero_and_missing_costs_apart():
     sid = "ses_portkeyMix0000000000000001"
     p = _mirror(Path(tempfile.mkdtemp()) / f"{sid}.jsonl", sid, {
@@ -1148,9 +1129,11 @@ def test_legacy_row_with_a_priced_event_takes_the_new_figure():
 
 
 def test_vault_pass_survives_a_bad_copy():
-    """One vault copy the reader cannot read (a non-numeric Codex count) is reported on
-    one stderr line; the rows before and after it are still re-costed and committed, and
-    the pass exits 0 with no traceback."""
+    """One vault copy the reader can make nothing of (a non-numeric Codex count) keeps
+    its legacy figure; the rows before and after it are still re-costed and committed,
+    and the pass exits 0 with nothing on stderr. (A copy whose re-cost raises is one
+    `  ! <sid>:` stderr line and a rolled-back row: see
+    test_vault_pass_commits_each_row_and_rolls_back_a_failed_one.)"""
     home = Path(tempfile.mkdtemp())
     vault = home / "vault" / "raw" / "2026" / "11"
     good = ["0a1b2c3d-1111-4222-8333-44445555666%d" % k for k in range(2)]
@@ -1190,12 +1173,12 @@ archive_dir = "{home}/vault"
                        timeout=120)
     assert p.returncode == 0 and "Traceback" not in p.stderr, p.stdout + p.stderr
     errs = [ln for ln in p.stderr.splitlines() if ln.strip()]
-    assert len(errs) == 1 and errs[0].startswith(f"  ! {bad}:"), errs
+    assert errs == [], errs
     assert "Re-costed 2 legacy sessions" in p.stdout and "1 remain legacy" in p.stdout, p.stdout
     c = sqlite3.connect(db)
     got = dict(c.execute("SELECT session_id, cost_basis FROM sessions").fetchall())
     assert got == {good[0]: "subscription", bad: "legacy", good[1]: "subscription"}, got
-    print("  ok  --legacy-from-vault: a bad copy is one stderr line; the others are re-costed")
+    print("  ok  --legacy-from-vault: a copy with unreadable counts stays legacy; the others are re-costed")
 
 
 def test_invalid_pricing_json_does_not_crash_the_cost_pass():
@@ -1643,6 +1626,145 @@ def test_aggregate_reextraction_replaces_not_accumulates():
     r = usage.rollup_session(conn, "S", _SUBSCRIPTION)
     assert (r["output_tokens"], r["cost_usd"]) == (M, 20.0), r
     print("  ok  event store: an aggregate re-read replaces the session's aggregates")
+
+
+from usage_extractors import extract_codex  # noqa: E402
+
+
+def _cx_ctx(model, ts="2026-11-29T10:00:00Z", nested=False):
+    """A Codex turn_context naming `model`: the current top-level record type, or the
+    older shape nested as payload.type."""
+    if nested:
+        return {"timestamp": ts, "type": "event_msg",
+                "payload": {"type": "turn_context", "model": model}}
+    return {"timestamp": ts, "type": "turn_context", "payload": {"cwd": "/x", "model": model}}
+
+
+def _cx_total(inp, cached, out, reasoning=0, ts="2026-11-29T10:00:01Z"):
+    """A Codex token_count carrying the session's running total so far."""
+    total = {"input_tokens": inp, "cached_input_tokens": cached, "output_tokens": out,
+             "reasoning_output_tokens": reasoning, "total_tokens": inp + out}
+    return {"timestamp": ts, "type": "event_msg", "payload": {
+        "type": "token_count", "info": {"total_token_usage": total,
+                                        "last_token_usage": total}}}
+
+
+def _cx_write(records, name="r.jsonl", compress=False) -> Path:
+    meta = {"timestamp": "2026-11-29T09:59:00Z", "type": "session_meta",
+            "payload": {"id": "C", "timestamp": "2026-11-29T09:59:00Z", "cwd": "/x"}}
+    p = Path(tempfile.mkdtemp()) / name
+    if not compress:
+        return _write_jsonl(p, [meta] + records)
+    import zstandard
+    text = "".join(json.dumps(r) + "\n" for r in [meta] + records)
+    p = p.with_name(name + ".zst")
+    p.write_bytes(zstandard.ZstdCompressor().compress(text.encode()))
+    return p
+
+
+def test_codex_uses_total_differences_not_last_usage():
+    p = _cx_write([_cx_ctx("gpt-5.5"),
+                   _cx_total(1000, 800, 50, 10, ts="2026-11-29T10:00:01Z"),
+                   _cx_total(1000, 800, 50, 10, ts="2026-11-29T10:00:02Z"),   # duplicate
+                   {"timestamp": "2026-11-29T10:00:03Z", "type": "event_msg",
+                    "payload": {"type": "token_count", "info": None}},
+                   _cx_total(3000, 2600, 120, 30, ts="2026-11-29T10:00:04Z")])
+    evs = extract_codex(p, "C")
+    assert len(evs) == 2, evs
+    assert sum(e.input_tokens for e in evs) == 400, evs         # 3000 - 2600
+    assert sum(e.cache_read_tokens for e in evs) == 2600, evs
+    assert sum(e.output_tokens for e in evs) == 120, evs        # reasoning NOT added
+    a, b = evs
+    assert (a.event_id, a.input_tokens, a.cache_read_tokens, a.output_tokens, a.ts) == (
+        "C:0", 200, 800, 50, "2026-11-29T10:00:01Z"), a
+    assert (b.event_id, b.input_tokens, b.cache_read_tokens, b.output_tokens, b.ts) == (
+        "C:1", 200, 1800, 70, "2026-11-29T10:00:04Z"), b
+    for e in evs:
+        assert (e.session_id, e.cli_source, e.model, e.is_aggregate, e.is_subagent,
+                e.cache_write_5m_tokens, e.cache_write_1h_tokens, e.source_usd) == (
+            "C", "codex", "gpt-5.5", False, False, 0, 0, None), e
+    assert EXTRACTORS["codex"] is extract_codex
+    print("  ok  codex: one event per running-total increase; reasoning stays inside output")
+
+
+def test_codex_attributes_tokens_to_model_in_force():
+    p = _cx_write([_cx_ctx("gpt-5.5"), _cx_total(500, 0, 100),
+                   _cx_ctx("gpt-5.4"), _cx_total(900, 0, 130)])
+    got = [(e.model, e.input_tokens, e.output_tokens) for e in extract_codex(p, "C")]
+    assert got == [("gpt-5.5", 500, 100), ("gpt-5.4", 400, 30)], got
+    print("  ok  codex: each turn's tokens go to the model in force at that turn")
+
+
+def test_codex_total_reset_starts_new_baseline():
+    p = _cx_write([_cx_ctx("gpt-5.5"), _cx_total(1000, 0, 100), _cx_total(300, 0, 40)])
+    got = [(e.event_id, e.input_tokens, e.output_tokens) for e in extract_codex(p, "C")]
+    assert got == [("C:0", 1000, 100), ("C:1", 300, 40)], got
+    print("  ok  codex: a running total that goes down starts a fresh baseline")
+
+
+def test_codex_reads_zstd_and_nested_turn_context():
+    recs = [_cx_total(1000, 400, 250, 10)]
+    for label, ctx, compress in (("top-level, plain", _cx_ctx("gpt-5.5"), False),
+                                 ("payload.type, plain", _cx_ctx("gpt-5.5", nested=True), False),
+                                 ("top-level, zstd", _cx_ctx("gpt-5.5"), True),
+                                 ("payload.type, zstd", _cx_ctx("gpt-5.5", nested=True), True)):
+        (ev,) = extract_codex(_cx_write([ctx] + recs, compress=compress), "C")
+        assert (ev.model, ev.input_tokens, ev.cache_read_tokens, ev.output_tokens) == (
+            "gpt-5.5", 600, 400, 250), (label, ev)
+    assert extract_codex(Path("/nonexistent.jsonl"), "C") == []
+    print("  ok  codex: plain and zstd rollouts, turn_context at either nesting level")
+
+
+def test_codex_without_turn_context_has_no_model():
+    """No turn_context: the events carry no model (the roll-up then falls back to the
+    header's) rather than a guessed one."""
+    p = _cx_write([_cx_total(1000, 400, 250)])
+    (ev,) = extract_codex(p, "C")
+    assert (ev.model, ev.input_tokens, ev.output_tokens) == ("", 600, 250), ev
+    print("  ok  codex: no turn_context means no model, never a guess")
+
+
+def test_codex_skips_unreadable_records():
+    p = _cx_write([_cx_ctx("gpt-5.5"), _cx_total(100, 0, 10)])
+    with open(p, "a", encoding="utf-8") as fh:
+        fh.write('{"type":"event_msg","payload":{"type":"token_count","info":'
+                 '{"total_token_usage":{"input_tokens":NaN,"output_tokens":20}}}}\n')
+        # A garbled count must not read as 0: that would look like a reset, and the
+        # next total would be counted again from zero.
+        fh.write('{"type":"event_msg","payload":{"type":"token_count","info":'
+                 '{"total_token_usage":{"input_tokens":"lots","output_tokens":15}}}}\n')
+        fh.write(json.dumps(_cx_total(300, 0, 30)) + "\n")
+        fh.write('{"type":"event_msg","payload":{"type":"token_cou')     # half-written
+    got = [(e.event_id, e.input_tokens, e.output_tokens) for e in extract_codex(p, "C")]
+    assert got == [("C:0", 100, 10), ("C:1", 200, 20)], got
+    print("  ok  codex: a corrupt count or half-written line is skipped, the baseline kept")
+
+
+def test_codex_per_turn_events_price_each_turn_at_its_own_tier():
+    """Per-turn events are not aggregates: each turn's own prompt picks its gpt-5.5
+    tier, so two 200k-token turns stay in the first tier and the cost is complete —
+    where one 400k aggregate would be a lower bound."""
+    from sources.codex import CodexSource
+    sid = "019e18fa-0d21-7461-922c-5ccaad36df05"
+    root = Path(tempfile.mkdtemp())
+    day = root / "sessions" / "2026" / "11" / "29"
+    meta = {"timestamp": "2026-11-29T09:59:00Z", "type": "session_meta",
+            "payload": {"id": sid, "timestamp": "2026-11-29T09:59:00Z", "cwd": "/x",
+                        "cli_version": "0.150.1"}}
+    user = {"timestamp": "2026-11-29T10:00:00Z", "type": "event_msg",
+            "payload": {"type": "user_message", "message": "hi"}}
+    path = _write_jsonl(day / f"rollout-2026-11-29T09-59-00-{sid}.jsonl",
+                        [meta, _cx_ctx("gpt-5.5"), user,
+                         _cx_total(200_000, 0, 0), _cx_total(400_000, 0, 0)])
+    src = CodexSource(root / "sessions")
+    conn = _db_with_session(sid, "codex")
+    # An aggregate stored by the previous release's adapter is replaced, not summed.
+    usage.replace_session_events(conn, sid, [
+        _stored(f"{sid}:gpt-5.5", "gpt-5.5", sid, input_tokens=400_000, is_aggregate=True)])
+    r = usage.record_session(path, src, conn)
+    assert _ids(conn, sid) == [f"{sid}:0", f"{sid}:1"], _ids(conn, sid)
+    assert (r["input_tokens"], r["cost_usd"], r["cost_complete"]) == (400_000, 2.0, 1), r
+    print("  ok  codex: per-turn events price at their own prompt tier; the session is complete")
 
 
 if __name__ == "__main__":

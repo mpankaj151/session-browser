@@ -2895,7 +2895,8 @@ def test_archive_raw_keeps_zst_representation_and_readers_decompress():
             plain = _cx_tree(root, text, root="sessions")
             cold = _cx_tree(root / "cold", text, root="sessions", compress=True)
             assert reasoning.extract_codex(cold) and len(reasoning.extract_codex(cold)) == len(reasoning.extract_codex(plain))
-            assert ux._usage_codex(cold)[0]["input"] == ux._usage_codex(plain)[0]["input"] == 600, ux._usage_codex(cold)
+            assert ([e.input_tokens for e in ux.extract_codex(cold, _CX_ID)]
+                    == [e.input_tokens for e in ux.extract_codex(plain, _CX_ID)] == [600]), ux.extract_codex(cold, _CX_ID)
             header = asdict(cx.parse_header(cold))
             dest = reasoning.archive_raw(cold, header)
             assert dest.name == f"{_CX_ID}.jsonl.zst", dest
@@ -3168,8 +3169,8 @@ def test_codex_cost_extractor_reads_model_from_top_level_turn_context():
     "turn_context", "payload": {"model": "gpt-5.5", ...}}); the adapter reads it
     there, so rows say gpt-5.5, but the cost extractor only looked for
     payload.type == "turn_context", never saw a model, and silently billed every
-    Codex session at its "gpt-5" fallback tier. Both spellings must resolve — in the
-    usage events the cost pass stores, too."""
+    Codex session at its "gpt-5" fallback tier. Both spellings must resolve in the
+    usage events the cost pass stores."""
     import usage_extractors as ux
     usage = {"type": "token_count", "info": {"total_token_usage": {
         "input_tokens": 1000, "cached_input_tokens": 400, "output_tokens": 250,
@@ -3186,12 +3187,9 @@ def test_codex_cost_extractor_reads_model_from_top_level_turn_context():
         for label, recs in (("top-level", top_level), ("payload.type", in_payload)):
             p = Path(td) / f"{label}.jsonl"
             p.write_text("".join(json.dumps(r) + "\n" for r in recs))
-            totals, per_model = ux._usage_codex(p)
-            assert totals["input"] == 600 and totals["cache_read"] == 400, totals
-            assert list(per_model) == ["gpt-5.5"], (label, dict(per_model))
             (ev,) = ux.EXTRACTORS["codex"](p, _CX_ID)
             assert (ev.event_id, ev.model, ev.input_tokens, ev.cache_read_tokens) == (
-                f"{_CX_ID}:gpt-5.5", "gpt-5.5", 600, 400), (label, ev)
+                f"{_CX_ID}:0", "gpt-5.5", 600, 400), (label, ev)
     print("  ok  codex cost extractor attributes tokens to the rollout's real model (both dialects)")
 
 
@@ -3704,8 +3702,6 @@ def test_codex_corrupt_zst_rollout_is_not_a_session():
         bad.write_bytes(b"this is not a zstd frame at all")
         assert cx.parse_header(bad) is None and cx.parse_full(bad) is None
         assert reasoning.extract_codex(bad) == []
-        totals, per_model = ux._usage_codex(bad)
-        assert not totals and not per_model
         assert ux.EXTRACTORS["codex"](bad, _CX_ID) == []
     print("  ok  codex: a corrupt .zst rollout is 'not a session' in every reader, never a traceback")
 
