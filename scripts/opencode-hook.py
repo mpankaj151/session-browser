@@ -145,10 +145,13 @@ def run(session_id: str, *, adapter=None, conn=None, deleted: bool = False, spaw
     # record_session_safely never raises (a failure is one `[usage]` stderr line). Only
     # when this call owns its connection: a caller that passed one still holds the
     # upsert uncommitted, so a second connection could neither see the row nor write.
+    # force=True: OpenCode has no session-end event, so under the minimum interval the
+    # last turn could stay unpriced until the nightly pass; the per-session lock still
+    # keeps two passes from overlapping, and a mirror is a single file.
     if own:
         try:
             import usage
-            usage.record_session_safely(path, adapter)
+            usage.record_session_safely(path, adapter, force=True)
         except Exception as e:  # noqa: BLE001 — e.g. usage.py itself failing to import
             # The nightly compute-costs pass prices the session anyway.
             print(f"[opencode-hook] price error: {e}", file=sys.stderr)

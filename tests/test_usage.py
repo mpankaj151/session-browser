@@ -1849,6 +1849,15 @@ def test_opencode_hook_prices_after_its_upsert():
         assert c.execute("SELECT cost_basis, cost_billed_usd FROM sessions WHERE session_id = ?",
                          (smoke._OC_ROOT,)).fetchone() == ("source", 0.0185)
         assert c.execute("SELECT COUNT(*) FROM usage_events").fetchone() == (1,)
+        # Priced seconds ago (well inside PRICE_MIN_INTERVAL_S) with a figure the next pass
+        # must replace: OpenCode has no session-end event, so its hook always prices.
+        fresh = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        c.execute("UPDATE sessions SET cost_billed_usd = 9.99, cost_computed_at = ? "
+                  "WHERE session_id = ?", (fresh, smoke._OC_ROOT))
+        c.commit()
+        assert hook.run(smoke._OC_ROOT, adapter=src, spawn=False) == smoke._OC_ROOT
+        assert c.execute("SELECT cost_billed_usd FROM sessions WHERE session_id = ?",
+                         (smoke._OC_ROOT,)).fetchone() == (0.0185,)
         c.close()
         assert hook.run(smoke._OC_ROOT, adapter=src, conn=caller, spawn=False) == smoke._OC_ROOT
         caller.commit()
