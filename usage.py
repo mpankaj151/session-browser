@@ -77,13 +77,17 @@ class UsageEvent:
 # usage_events columns, in UsageEvent field order: the dataclass and the table are kept
 # one-to-one, so the insert is built from the fields rather than listed twice.
 _COLUMNS = tuple(f.name for f in fields(UsageEvent))
+_UPDATE_SET = ", ".join(f"{c} = excluded.{c}" for c in _COLUMNS if c != "event_id")
 _INSERT_SQL = (
     f"INSERT INTO usage_events ({', '.join(_COLUMNS)}) "
     f"VALUES ({', '.join(':' + c for c in _COLUMNS)}) "
-    # The same response can appear in two sessions' transcripts (a resumed or forked
-    # session replays its parent's history). The first session to store it keeps it, so
-    # it is counted once across the registry.
-    "ON CONFLICT(event_id) DO NOTHING"
+    # An id the session already owns takes the re-read values (a later transcript line
+    # can carry a larger final usage). The same response can also appear in two
+    # sessions' transcripts (a resumed or forked session replays its parent's history):
+    # the first session to store it keeps it, unchanged, so it is counted once across
+    # the registry — the WHERE turns that conflict into a no-op.
+    f"ON CONFLICT(event_id) DO UPDATE SET {_UPDATE_SET} "
+    "WHERE usage_events.session_id = excluded.session_id"
 )
 
 
@@ -99,14 +103,26 @@ def _storable(ev: UsageEvent) -> bool:
 
 
 def replace_session_events(conn, session_id: str, events: list[UsageEvent]) -> int:
-    """Store `events` as `session_id`'s usage, replacing what it had. Returns how many
-    rows the session owns afterwards.
+    """Store `events` as `session_id`'s usage. Returns how many rows the session owns
+    afterwards.
+
+    Stored per-response events never shrink on a re-read. An extraction is only as
+    complete as the files it could open: a subagent transcript that vanished or cannot
+    be read while the main one survives must not delete the responses stored from it.
+    So a per-response event (is_aggregate false) is upserted by event_id — a new id is
+    inserted, an id this session owns takes the new values — and a stored event missing
+    from `events` is left as it is. An event another session already owns stays with
+    that session, unchanged (see _INSERT_SQL), so the count can be lower than
+    len(events).
+
+    Aggregate events are the exception: each restates a whole-session total, so a
+    re-read replaces the session's stored aggregates rather than adding to them. And
+    any non-empty extraction deletes them — when a source moves from aggregates to
+    per-response events, its old totals must not be summed with the new events.
 
     An empty list changes nothing: an extraction that found no usage (a transcript cut
     short, a format the extractor no longer reads) must not wipe events stored from an
-    earlier, fuller read. Otherwise the session's rows are deleted and the new ones
-    inserted; an event another session already owns stays with that session (see
-    _INSERT_SQL), so the count can be lower than len(events).
+    earlier, fuller read.
 
     An event with a count SQLite cannot store (beyond 64 bits) is skipped, with one
     stderr line for the call, so one corrupt record never costs the session its other
@@ -119,7 +135,8 @@ def replace_session_events(conn, session_id: str, events: list[UsageEvent]) -> i
               f"large to store (first: {bad[0]})", file=sys.stderr)
     events = storable
     if events:
-        conn.execute("DELETE FROM usage_events WHERE session_id = ?", (session_id,))
+        conn.execute("DELETE FROM usage_events WHERE session_id = ? AND is_aggregate = 1",
+                     (session_id,))
         # Stored under the session being written, whatever the event says: this call is
         # what decides ownership (a subagent's events belong to the parent session).
         conn.executemany(_INSERT_SQL, [{**asdict(ev), "session_id": session_id}
@@ -175,10 +192,13 @@ def rollup_session(conn, session_id: str, billing: dict, missing_events: int = 0
       cache_write_tokens              5-minute + 1-hour writes; cache_write_1h_tokens the
                                       1-hour share alone
       premium_requests                sum; NULL when no event reports one
-      models_used / model_used        sorted JSON array of the models seen, subagents
-                                      included; the one with the most output tokens on
-                                      the main thread (ties: alphabetical first), over
-                                      the subagents only when there is no main thread
+      models_used                     sorted JSON array of the models seen, subagents
+                                      included
+      model_used                      only when the row's is NULL or empty (the
+                                      indexer's header model is the label): the model
+                                      with the most output tokens on the main thread
+                                      (ties: alphabetical first), over the subagents
+                                      only when there is no main thread
       cost_usd                        sum of the priced events' list_usd; NULL if none
       cost_complete                   1 unless an event with tokens is unpriced, or an
                                       aggregate event sits on a model priced by prompt
@@ -229,10 +249,14 @@ def rollup_session(conn, session_id: str, billing: dict, missing_events: int = 0
         "WHERE session_id = ? AND model IS NOT NULL AND model != '' GROUP BY model",
         (session_id,)).fetchall()
     models = sorted(r[0] for r in by_model)
-    # model_used names the main thread's model, as the transcript header the indexer
-    # upserts does: ranked over subagent events too, a busy cheaper subagent would
-    # relabel the session and the column would flip between the two writers. Only a
-    # session with no main-thread event at all is ranked over its subagents.
+    # model_used has one owner: indexer.upsert(), which writes the transcript header's
+    # model on every hook and watcher event. That need not be the model with the most
+    # output — a user who switched models mid-session has two — so a roll-up that
+    # wrote its own pick would flip the label back and forth between nightly runs and
+    # hook events. The roll-up therefore only FILLS an empty model_used (see the UPDATE
+    # below), with the heaviest main-thread model: ranked over subagent events too, a
+    # busy cheaper subagent would label the session. Only a session with no main-thread
+    # event at all is ranked over its subagents.
     ranked = ([(m, main_out) for m, _, main_out, main_k in by_model if main_k] if main_n
               else [(m, all_out) for m, all_out, _, _ in by_model])
     model_used = min(ranked, key=lambda r: (-r[1], r[0]))[0] if ranked else None
@@ -272,7 +296,8 @@ def rollup_session(conn, session_id: str, billing: dict, missing_events: int = 0
         "cache_write_1h_tokens = :cache_write_1h_tokens, "
         "premium_requests = :premium_requests, "
         "models_used = COALESCE(:models_used, models_used), "
-        "model_used = COALESCE(:model_used, model_used), "
+        # Kept unless NULL or empty — the indexer's header model is the label.
+        "model_used = COALESCE(NULLIF(model_used, ''), :model_used, model_used), "
         "cost_computed_at = :cost_computed_at, "
         + ", ".join(f"{c} = {keep.format(col=c)}" for c in cost_cols)
         + " WHERE session_id = :session_id",

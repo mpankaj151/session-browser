@@ -1478,8 +1478,9 @@ def test_model_used_falls_back_to_subagents_without_a_main_thread():
 
 
 def test_model_used_is_stable_across_upsert_and_rollup():
-    """The hook's upsert writes the transcript header's model; the cost pass's roll-up
-    must name the same one, so the column does not flip between them."""
+    """The hook's upsert writes the transcript header's model, and that is the label: the
+    cost pass's roll-up never overwrites a non-empty model_used (a busier subagent model
+    here included), so the column does not flip between the two writers."""
     from sources.base import SessionHeader
     conn = _temp_db()
     header = SessionHeader(session_id="s1", cli_source="claude", project_path="/p", cwd="/x",
@@ -1497,7 +1498,7 @@ def test_model_used_is_stable_across_upsert_and_rollup():
         step()
         seen.append(_session_row(conn, "s1", "model_used")[0])
     assert seen == ["claude-opus-5-5"] * 4, seen
-    print("  ok  model_used: upsert and roll-up agree, so the column never flip-flops")
+    print("  ok  model_used: the header's label survives every upsert and roll-up, never flip-flops")
 
 
 def test_record_session_without_a_registry_row_stores_nothing():
@@ -1507,6 +1508,141 @@ def test_record_session_without_a_registry_row_stores_nothing():
     assert r is None, r
     assert conn.execute("SELECT COUNT(*) FROM usage_events").fetchone()[0] == 0
     print("  ok  record_session: a transcript with no `sessions` row stores no events")
+
+
+# --- Task 6: Codex extractor and carry-overs ---
+def test_rollup_keeps_a_non_empty_model_used():
+    """The indexer's header model is the label: a roll-up whose heaviest main-thread model
+    differs (the user switched models mid-session) leaves model_used alone and only
+    lists both in models_used."""
+    conn = _db_with_session()
+    conn.execute("UPDATE sessions SET model_used = 'claude-opus-5'")
+    usage.replace_session_events(conn, "s1", [
+        _stored("e1", "claude-opus-5", output_tokens=10),
+        _stored("e2", "claude-opus-5-5", output_tokens=900),
+        _stored("e3", "claude-opus-5-5", output_tokens=900)])
+    r = usage.rollup_session(conn, "s1", _SUBSCRIPTION)
+    assert r["model_used"] == "claude-opus-5", r
+    assert json.loads(r["models_used"]) == ["claude-opus-5", "claude-opus-5-5"], r
+    assert _session_row(conn, "s1", "model_used", "models_used") == (
+        "claude-opus-5", '["claude-opus-5", "claude-opus-5-5"]')
+    print("  ok  roll-up: a non-empty model_used is kept; models_used lists every model")
+
+
+def test_rollup_fills_an_empty_model_used():
+    for empty in (None, ""):
+        conn = _db_with_session()
+        conn.execute("UPDATE sessions SET model_used = ?", (empty,))
+        usage.replace_session_events(conn, "s1", [
+            _stored("e1", "claude-opus-5", output_tokens=10),
+            _stored("e2", "claude-opus-5-5", output_tokens=900),
+            _stored("e3", "claude-sonnet-5-5", output_tokens=5_000, is_subagent=True)])
+        r = usage.rollup_session(conn, "s1", _SUBSCRIPTION)
+        assert r["model_used"] == "claude-opus-5-5", (empty, r)
+        assert _session_row(conn, "s1", "model_used") == ("claude-opus-5-5",), empty
+    print("  ok  roll-up: a NULL or empty model_used is filled with the heaviest main-thread model")
+
+
+def test_model_used_header_label_survives_upsert_and_rollup():
+    from sources.base import SessionHeader
+    conn = _temp_db()
+    header = SessionHeader(session_id="s1", cli_source="claude", project_path="/p", cwd="/x",
+                           folder_name="x", start_time="2026-11-29T09:00:00Z",
+                           last_activity="2026-11-29T10:00:00Z", first_message="hi",
+                           turn_count=1, model_used="claude-opus-5")
+    usage.replace_session_events(conn, "s1", [
+        _stored("e1", "claude-opus-5", output_tokens=10),
+        _stored("e2", "claude-opus-5-5", output_tokens=900)])
+    seen = []
+    for step in (lambda: indexer.upsert(header, conn),
+                 lambda: usage.rollup_session(conn, "s1", _SUBSCRIPTION),
+                 lambda: indexer.upsert(header, conn),
+                 lambda: usage.rollup_session(conn, "s1", _SUBSCRIPTION)):
+        step()
+        seen.append(_session_row(conn, "s1", "model_used")[0])
+    assert seen == ["claude-opus-5"] * 4, seen
+    print("  ok  model_used: a header model unlike the heaviest one stays the label through "
+          "upsert and roll-up")
+
+
+def _ids(conn, sid):
+    return sorted(r[0] for r in conn.execute(
+        "SELECT event_id FROM usage_events WHERE session_id = ?", (sid,)))
+
+
+def test_partial_reextraction_never_drops_stored_events():
+    """A subagent file gone or unreadable while the main transcript survives: the events
+    read before stay stored, and the totals do not shrink."""
+    conn = _db_with_session()
+    full = [_stored("e1", "claude-opus-5-5", output_tokens=100),
+            _stored("e2", "claude-opus-5-5", output_tokens=200, is_subagent=True),
+            _stored("e3", "claude-opus-5-5", output_tokens=300, is_subagent=True)]
+    assert usage.replace_session_events(conn, "s1", full) == 3
+    before = usage.rollup_session(conn, "s1", _SUBSCRIPTION)
+    assert usage.replace_session_events(conn, "s1", [
+        _stored("e1", "claude-opus-5-5", output_tokens=100)]) == 3
+    assert _ids(conn, "s1") == ["e1", "e2", "e3"], _ids(conn, "s1")
+    after = usage.rollup_session(conn, "s1", _SUBSCRIPTION)
+    assert (after["output_tokens"], after["cost_usd"]) == (
+        before["output_tokens"], before["cost_usd"]) == (600, 0.012), (before, after)
+    print("  ok  event store: a partial re-read keeps the events it no longer sees")
+
+
+def test_reextracted_event_takes_its_new_values():
+    conn = _db_with_session()
+    usage.replace_session_events(conn, "s1", [_stored("e1", "claude-opus-5-5", output_tokens=100),
+                                              _stored("e2", "claude-opus-5-5", output_tokens=5)])
+    usage.replace_session_events(conn, "s1", [_stored("e1", "claude-opus-5-5", output_tokens=M)])
+    row = _one(conn, "SELECT output_tokens, list_usd FROM usage_events WHERE event_id = 'e1'")
+    assert row == (M, 20.0), row
+    assert _ids(conn, "s1") == ["e1", "e2"]
+    print("  ok  event store: an event this session owns is updated to its re-read values")
+
+
+def test_reextraction_never_takes_another_sessions_event():
+    conn = _db_with_session("A")
+    conn.execute("INSERT INTO sessions (session_id) VALUES ('B')")
+    usage.replace_session_events(conn, "A", [_stored("e1", "claude-opus-5-5", "A", output_tokens=1)])
+    for out in (M, 2 * M):          # B's first store and a re-read with new values
+        n = usage.replace_session_events(conn, "B", [
+            _stored("e1", "claude-opus-5-5", "B", output_tokens=out),
+            _stored("e2", "claude-opus-5-5", "B", output_tokens=out)])
+        assert n == 1, n
+        row = _one(conn, "SELECT session_id, output_tokens FROM usage_events "
+                         "WHERE event_id = 'e1'")
+        assert row == ("A", 1), row
+        assert _one(conn, "SELECT output_tokens FROM usage_events "
+                          "WHERE event_id = 'e2'") == (out,)
+    print("  ok  event store: an event another session owns stays with it, unchanged")
+
+
+def test_per_response_events_replace_stored_aggregates():
+    """A source that moved from whole-session aggregates to per-response events: the old
+    aggregate rows go, so the two are never summed together."""
+    conn = _db_with_session("S", "codex")
+    usage.replace_session_events(conn, "S", [
+        _stored("S:gpt-5.5", "claude-opus-5-5", "S", output_tokens=M, is_aggregate=True)])
+    usage.replace_session_events(conn, "S", [
+        _stored("S:0", "claude-opus-5-5", "S", output_tokens=100),
+        _stored("S:1", "claude-opus-5-5", "S", output_tokens=200)])
+    assert _ids(conn, "S") == ["S:0", "S:1"], _ids(conn, "S")
+    r = usage.rollup_session(conn, "S", _SUBSCRIPTION)
+    assert (r["output_tokens"], r["cost_usd"]) == (300, 0.006), r
+    print("  ok  event store: per-response events replace a session's stored aggregates")
+
+
+def test_aggregate_reextraction_replaces_not_accumulates():
+    conn = _db_with_session("S", "copilot")
+    usage.replace_session_events(conn, "S", [
+        _stored("S:claude-opus-5-5", "claude-opus-5-5", "S", output_tokens=100, is_aggregate=True),
+        _stored("S:claude-sonnet-5-5", "claude-sonnet-5-5", "S", output_tokens=7,
+                is_aggregate=True)])
+    usage.replace_session_events(conn, "S", [
+        _stored("S:claude-opus-5-5", "claude-opus-5-5", "S", output_tokens=M, is_aggregate=True)])
+    assert _ids(conn, "S") == ["S:claude-opus-5-5"], _ids(conn, "S")
+    r = usage.rollup_session(conn, "S", _SUBSCRIPTION)
+    assert (r["output_tokens"], r["cost_usd"]) == (M, 20.0), r
+    print("  ok  event store: an aggregate re-read replaces the session's aggregates")
 
 
 if __name__ == "__main__":
