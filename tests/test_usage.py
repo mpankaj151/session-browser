@@ -2446,42 +2446,199 @@ def test_forced_pass_that_times_out_prints_one_line_and_unforced_returns_at_once
     print("  ok  pricing: a forced pass times out with one [usage] line; unforced skips at once")
 
 
+def _lock_file(db: str, sid: str = "s1") -> Path:
+    return Path(db).parent / "price-locks" / f"{sid}.lock"
+
+
+def _set_record(db: str, text: str, sid: str = "s1"):
+    """Write `text` as the session's lock record, as a committed pass would (the flock
+    is advisory: this does not need the lock)."""
+    p = _lock_file(db, sid)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(text)
+
+
+def _rec(path) -> str:
+    """The lock record for the transcript as it is now: "<size> <mtime_ns>\\n"."""
+    import os
+    st = os.stat(path)
+    return f"{st.st_size} {st.st_mtime_ns}\n"
+
+
+def _set_cost(db: str, usd: float, computed_at: str | None):
+    c = sqlite3.connect(db)
+    c.execute("UPDATE sessions SET cost_usd = ?, cost_computed_at = ?", (usd, computed_at))
+    c.commit()
+    c.close()
+
+
+def _now_z() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _waiter_behind_holder(db: str, path, extractors, holder_finishes) -> dict:
+    """Hold s1's pricing lock as another pass; start a forced pass, which must find the
+    lock held and wait (at least two counted busy attempts — no sleep); then run
+    holder_finishes() — what the other pass does before it lets go — and release the
+    lock. Returns the forced pass's {"r", "err"}."""
+    holder = _hold_lock(db)
+    polls, restore = _counting_locks()
+    saved = usage.PRICE_LOCK_WAIT_S, usage.PRICE_LOCK_POLL_S
+    usage.PRICE_LOCK_WAIT_S, usage.PRICE_LOCK_POLL_S = 600, 0.01   # never the limit here
+    try:
+        t, out = _forced_in_thread(db, path, _FakeAdapter("claude", "s1"), extractors)
+        assert _wait_for(lambda: polls.count(True) >= 2), polls   # it had to wait
+        holder_finishes()
+        holder.close()                                            # the other pass ends
+        t.join(30)
+        assert not t.is_alive()
+    finally:
+        usage.PRICE_LOCK_WAIT_S, usage.PRICE_LOCK_POLL_S = saved
+        restore()
+        holder.close()
+    return out
+
+
 def test_forced_waiters_coalesce_on_unchanged_content():
     """A forced pass that waited for another pass's lock does not re-price content that
-    pass already priced; it does when the transcript grew while it waited."""
+    pass recorded as priced; it does when the transcript grew after that pass read it."""
     for grow in (False, True):
         db, calls = _db_in_own_dir("s1"), []
         path = Path(tempfile.mkdtemp()) / "s1.jsonl"
         path.write_text("{}\n")
-        holder = _hold_lock(db)                    # the first pass is running
-        polls, restore = _counting_locks()
-        saved = usage.PRICE_LOCK_WAIT_S, usage.PRICE_LOCK_POLL_S
-        usage.PRICE_LOCK_WAIT_S, usage.PRICE_LOCK_POLL_S = 600, 0.01
-        try:
-            t, out = _forced_in_thread(db, path, _FakeAdapter("claude", "s1"),
-                                       {"claude": _counting(calls)})
-            assert _wait_for(lambda: polls.count(True) >= 2), polls
-            # The first pass commits its figure (after the waiter started waiting) ...
-            c = sqlite3.connect(db)
-            now = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
-            c.execute("UPDATE sessions SET cost_usd = 7.0, cost_computed_at = ?", (now,))
-            c.commit()
-            c.close()
+
+        def first_pass_commits():
+            # The first pass read the transcript as it is now, committed its figure and
+            # recorded the stamp it read in the lock file ...
+            _set_cost(db, 7.0, _now_z())
+            _set_record(db, _rec(path))
             if grow:                               # ... and the session went on meanwhile
                 with open(path, "a") as fh:
                     fh.write("{}\n")
-            holder.close()
-            t.join(30)
-            assert not t.is_alive()
-        finally:
-            usage.PRICE_LOCK_WAIT_S, usage.PRICE_LOCK_POLL_S = saved
-            restore()
-            holder.close()
+        out = _waiter_behind_holder(db, path, {"claude": _counting(calls)}, first_pass_commits)
         if grow:
             assert (out["r"], calls, _cost(db)) == ("priced", ["s1"], 20.0), (out, calls)
         else:
             assert (out["r"], out["err"], calls, _cost(db)) == ("skipped-recent", "", [], 7.0), (out, calls)
+        assert _lock_file(db).read_text() == _rec(path)
     print("  ok  pricing: forced waiters skip content already priced, re-price content that grew")
+
+
+def test_forced_waiter_prices_content_the_pass_it_waited_for_never_read():
+    """The reviewer's ordering: the holder's (re-)run read the transcript at S0; the
+    transcript grew to S; a forced waiter began waiting at S; the holder committed (its
+    cost_computed_at is newer than the wait's start) recording S0, and released. S was
+    never priced, so the waiter must price it — a newer cost_computed_at proves nothing."""
+    db, calls = _db_in_own_dir("s1"), []
+    path = Path(tempfile.mkdtemp()) / "s1.jsonl"
+    path.write_text("{}\n")
+    s0 = _rec(path)                                # what the holder read
+    with open(path, "a") as fh:                    # the transcript grows to S ...
+        fh.write("{}\n")
+    s = _rec(path)
+    assert s != s0
+
+    def holder_rerun_commits():                    # ... before the waiter starts waiting
+        _set_cost(db, 7.0, _now_z())
+        _set_record(db, s0)
+    out = _waiter_behind_holder(db, path, {"claude": _counting(calls)}, holder_rerun_commits)
+    assert (out["r"], out["err"], calls, _cost(db)) == ("priced", "", ["s1"], 20.0), (out, calls)
+    assert _lock_file(db).read_text() == s, _lock_file(db).read_text()
+    print("  ok  pricing: a waiter prices content the pass it waited for never read")
+
+
+def test_forced_waiter_coalesces_on_the_record_not_the_clock():
+    """The record equals the transcript's current stamp: the waiter skips, whatever
+    cost_computed_at says (here: never set at all), and leaves the record as it is."""
+    db, calls = _db_in_own_dir("s1"), []
+    path = Path(tempfile.mkdtemp()) / "s1.jsonl"
+    path.write_text("{}\n")
+    out = _waiter_behind_holder(db, path, {"claude": _counting(calls)},
+                                lambda: _set_record(db, _rec(path)))
+    assert (out["r"], out["err"], calls, _cost(db)) == ("skipped-recent", "", [], None), (out, calls)
+    assert _lock_file(db).read_text() == _rec(path)
+    print("  ok  pricing: a waiter coalesces on the recorded stamp, not on cost_computed_at")
+
+
+def test_forced_pass_that_did_not_wait_prices_despite_a_matching_record():
+    db, calls = _db_in_own_dir("s1"), []
+    path = Path(tempfile.mkdtemp()) / "s1.jsonl"
+    path.write_text("{}\n")
+    _set_record(db, _rec(path))
+    _set_cost(db, 7.0, _now_z())
+    polls, restore = _counting_locks()
+    try:
+        r, err = _safely(db, path, _FakeAdapter("claude", "s1"), {"claude": _counting(calls)},
+                         force=True)
+    finally:
+        restore()
+    assert (r, err, calls, _cost(db), polls) == ("priced", "", ["s1"], 20.0, [False]), \
+        (r, err, calls, polls)
+    assert _lock_file(db).read_text() == _rec(path)
+    print("  ok  pricing: a forced pass that got the lock at once always prices")
+
+
+def test_pass_ending_nothing_or_error_clears_the_record():
+    """A pass that priced nothing or failed leaves an empty record, so no later waiter
+    takes the transcript as priced; the next waiter prices it."""
+    def boom(path, sid):
+        raise RuntimeError("extractor bug")
+    for outcome, extract in (("nothing", lambda p, sid: []), ("error", boom)):
+        db, calls = _db_in_own_dir("s1"), []
+        path = Path(tempfile.mkdtemp()) / "s1.jsonl"
+        path.write_text("{}\n")
+        _set_record(db, _rec(path))                 # a record that would be truthful now
+        r, err = _safely(db, path, _FakeAdapter("claude", "s1"), {"claude": extract}, force=True)
+        assert r == outcome, (outcome, r, err)
+        assert _lock_file(db).read_text() == "", (outcome, _lock_file(db).read_text())
+        out = _waiter_behind_holder(db, path, {"claude": _counting(calls)}, lambda: None)
+        assert (out["r"], out["err"], calls, _cost(db)) == ("priced", "", ["s1"], 20.0), (outcome, out)
+        assert _lock_file(db).read_text() == _rec(path)
+    print("  ok  pricing: a pass ending nothing/error clears the record; the next waiter prices")
+
+
+def test_unparseable_or_empty_record_makes_a_waiter_price():
+    for bad in ("", "\n", "garbage\n", "12\n", "12 x\n", "{size} {mtime} 9\n", "{size}\n"):
+        db, calls = _db_in_own_dir("s1"), []
+        path = Path(tempfile.mkdtemp()) / "s1.jsonl"
+        path.write_text("{}\n")
+        size, mtime = _rec(path).split()
+        text = bad.format(size=size, mtime=mtime)
+        out = _waiter_behind_holder(db, path, {"claude": _counting(calls)},
+                                    lambda: _set_record(db, text))
+        assert (out["r"], out["err"], calls) == ("priced", "", ["s1"]), (text, out, calls)
+        assert _lock_file(db).read_text() == _rec(path)
+    print("  ok  pricing: an empty or unparseable record never lets a waiter skip")
+
+
+def test_successful_pass_records_the_stamp_it_read():
+    """The record is the (size, mtime_ns) taken just before the read — not the stamp at
+    commit: the first pass's transcript grows while it is read, so the record it leaves
+    is the pre-read stamp, and its re-run then records the grown one."""
+    import os
+    db = _db_in_own_dir("s1")
+    path = Path(tempfile.mkdtemp()) / "s1.jsonl"
+    path.write_text("{}\n")
+    before = _rec(path)
+    seen = []
+
+    def grow_once_then_look(p):
+        if not seen:
+            seen.append(None)
+            with open(p, "a") as fh:
+                fh.write("{}\n")
+            st = os.stat(p)
+            os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+        else:
+            seen.append(_lock_file(db).read_text())    # what the first pass recorded
+    calls = []
+    r, err = _safely(db, path, _FakeAdapter("claude", "s1"),
+                     {"claude": _counting(calls, grow_once_then_look)})
+    assert (r, err, calls) == ("priced", "", ["s1", "s1"]), (r, err, calls)
+    size, mtime = before.split()
+    assert seen == [None, f"{int(size)} {int(mtime)}\n"], (seen, before)
+    assert _lock_file(db).read_text() == _rec(path) != before
+    print("  ok  pricing: a committed pass records exactly the size and mtime_ns it read")
 
 
 def test_record_session_safely_status_strings():
@@ -2633,6 +2790,7 @@ def test_watcher_trailing_timer_is_a_real_daemon_timer():
         (key,) = _trailing(h)
         t = h._timers[key]
         assert isinstance(t, threading.Timer) and t.daemon and t.is_alive()
+        assert t.interval == 3600.0, t.interval        # the delay is price_due_in's
     finally:
         usage.price_due_in = saved
         h._cancel_trailing("/t/x.jsonl")

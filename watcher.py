@@ -423,8 +423,9 @@ class _Handler(FileSystemEventHandler):
                 self._pricing.pop(key, None)    # never leave the path marked busy
             raise
         # Only an UNFORCED skip needs a trailing pass. A forced pass reports
-        # "skipped-recent" only when it found this exact content already priced by the
-        # pass it waited for (usage._priced_pass), so there is nothing left to price.
+        # "skipped-recent" only when it waited for the lock and the lock file recorded
+        # that a committed pass priced the transcript at exactly its current size and
+        # mtime (usage._priced_pass), so there is nothing left to price.
         if status == "skipped-recent" and not forced:
             self._schedule_trailing(key)
 

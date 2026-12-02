@@ -353,8 +353,9 @@ PRICE_MIN_INTERVAL_S = 60
 # pass, which wait on the watcher's own Timer threads (daemon threads for the trailing
 # pass); none of them is a CLI's own process, so waiting blocks no CLI. Two minutes covers
 # the parse of the largest real transcripts, re-run included. Unforced passes never wait.
-# Waiters coalesce: one that finds its content already priced by the pass it waited for
-# does not price it again (see _priced_pass).
+# Waiters coalesce on evidence, not clocks: a pass that commits records in its lock file
+# the transcript's (size, mtime) it read; a forced pass that had to wait skips only when
+# that record equals the transcript's stamp now (see _priced_pass).
 PRICE_LOCK_WAIT_S = 120
 PRICE_LOCK_POLL_S = 0.5
 
@@ -366,9 +367,10 @@ def record_session_safely(path: Path, adapter, *, force: bool = False) -> str:
 
       "priced"          the session's events and figures were written
       "skipped-recent"  not forced, and the session was priced under
-                        PRICE_MIN_INTERVAL_S ago — nothing read; or forced, waited for
-                        the lock, and the pass it waited for had already priced this
-                        exact content (same size and mtime) — nothing read
+                        PRICE_MIN_INTERVAL_S ago — nothing read; or forced, found the
+                        lock held and waited for it, and the lock file's record — the
+                        (size, mtime) a committed pass read and priced — equals the
+                        transcript's (size, mtime) now — nothing read
       "skipped-locked"  another pass holds the session's lock: an unforced pass returns
                         at once; a forced one waits up to PRICE_LOCK_WAIT_S and, if the
                         lock is still held, gives up with one stderr line
@@ -384,7 +386,7 @@ def record_session_safely(path: Path, adapter, *, force: bool = False) -> str:
     so the session keeps its previous events and figures. The nightly cost pass will try
     again.
 
-    Three guards keep the live paths from piling up on one session:
+    Four guards keep the live paths from piling up on one session:
       * minimum interval — unless `force`, a session whose cost_computed_at is under
         PRICE_MIN_INTERVAL_S old is skipped (one SELECT, before any parsing);
       * one pass per session at a time, across processes — a non-blocking lock on
@@ -394,7 +396,11 @@ def record_session_safely(path: Path, adapter, *, force: bool = False) -> str:
         again after the lock is released; if either moved, the pass runs once more,
         forced (without waiting for the lock), so a pass skipped meanwhile cannot leave
         an older figure behind. Size catches an append within the same second on a
-        filesystem with 1-second mtimes. At most one re-run.
+        filesystem with 1-second mtimes. At most one re-run;
+      * coalescing — a forced pass that had to wait for the lock does not re-price
+        content a committed pass already priced, judged only by the stamp recorded in
+        the lock file (see _priced_pass) — never by cost_computed_at, which a pass writes
+        after its read and the nightly pass writes without the lock.
 
     The lock is never held while the transcript is read: record_session() extracts and
     prices before its first write, and this connection has no transaction open until
@@ -512,11 +518,19 @@ def _price_lock(conn, session_id: str):
                           locked — and the caller prices unlocked, as before this guard
 
     Lock files are never deleted: removing one a live pass holds would let a second
-    pass lock a new file of the same name."""
+    pass lock a new file of the same name.
+
+    The file is opened read-write without truncating, because its content is the
+    session's priced-stamp record (_write_record / _record_matches), which must survive
+    from one pass to the next. Invariant: a record is written only after a pass has
+    committed the figures for the content it read at that stamp, while it still holds
+    the lock, and any pass that ends otherwise empties it. So a record left behind by a
+    crashed process is stale only in the safe direction — that content was priced."""
     try:
         import fcntl
     except ImportError:
         return None, False
+    import os
     import re
     safe = re.sub(r"[^A-Za-z0-9_-]", "_", session_id)[:200]
     if not safe:
@@ -528,7 +542,12 @@ def _price_lock(conn, session_id: str):
             return None, False
         locks = Path(db_file).parent / "price-locks"
         locks.mkdir(parents=True, exist_ok=True)
-        fh = open(locks / f"{safe}.lock", "a")
+        fd = os.open(locks / f"{safe}.lock", os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            fh = os.fdopen(fd, "r+", encoding="ascii", errors="replace")
+        except BaseException:
+            os.close(fd)
+            raise
     except Exception:  # noqa: BLE001
         return None, False
     try:
@@ -557,10 +576,9 @@ def _priced_pass(path, adapter, *, force: bool, wait: bool) -> tuple[str, tuple 
         if not force and _priced_recently(conn, sid):
             return "skipped-recent", None
         lock, busy = _price_lock(conn, sid)
-        waited_from = waited_stamp = None
+        waited = False
         if busy and wait:
-            # Noted before waiting, for the coalescing check below.
-            waited_from, waited_stamp = datetime.now(timezone.utc), _stamp(path)
+            waited = True       # found held at least once: may coalesce (below)
             deadline = time.monotonic() + PRICE_LOCK_WAIT_S
             while busy and time.monotonic() < deadline:
                 time.sleep(PRICE_LOCK_POLL_S)
@@ -570,22 +588,60 @@ def _priced_pass(path, adapter, *, force: bool, wait: bool) -> tuple[str, tuple 
                               "left to the next pass")
         if busy:
             return "skipped-locked", None
+        # The lock file's record after this pass: None = leave it as it is; () = empty it;
+        # a stamp = the content this pass read and committed.
+        record = ()
         try:
-            if waited_from is not None and waited_stamp is not None:
+            if waited and lock is not None and _record_matches(lock, _stamp(path)):
                 # Coalesce a burst of forced waiters (the OpenCode plugin can start one
-                # hook per idle event): if the pass this one waited for priced the
-                # session after the wait began, and the transcript is byte-for-byte the
-                # same size and mtime as when it began, that pass priced exactly this
-                # content — do not parse it again.
-                at = _computed_at(conn, sid)
-                if at is not None and at > waited_from and _stamp(path) == waited_stamp:
-                    return "skipped-recent", None
+                # hook per idle event): a committed pass recorded that it priced the
+                # transcript at exactly the size and mtime it has now, under this lock —
+                # do not parse it again. The record stays: it is still true.
+                record = None
+                return "skipped-recent", None
             started = _stamp(path)
             r = record_session(path, adapter, conn)
             conn.commit()
+            if r and started is not None:
+                record = started
             return ("priced" if r else "nothing"), started
         finally:
             if lock is not None:
+                if record is not None:
+                    _write_record(lock, record)
                 lock.close()        # releases the flock
     finally:
         conn.close()    # without a commit, closing discards the session's writes
+
+
+def _write_record(fh, stamp) -> None:
+    """Replace the lock file's record with `stamp` ("<size> <mtime_ns>\\n"), or empty it
+    when `stamp` is falsy. Called only while the lock is held. Never raises: a record
+    that cannot be written must not change the pass's result — and if the truncate
+    itself failed, the old record may stay, which is why a record is only ever a claim
+    about content that was priced (see _price_lock)."""
+    try:
+        fh.seek(0)
+        fh.truncate()
+        if stamp:
+            fh.write(f"{int(stamp[0])} {int(stamp[1])}\n")
+        fh.flush()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _record_matches(fh, stamp) -> bool:
+    """True when the lock file's record parses to exactly `stamp` (the transcript's
+    (size, mtime_ns) now). Anything else — no stamp (the transcript cannot be stat'ed),
+    an empty or unparseable record, a different stamp, a read error — is False, and the
+    caller prices."""
+    if stamp is None:
+        return False
+    try:
+        fh.seek(0)
+        parts = fh.read(64).split()
+        if len(parts) != 2 or not all(p.isdigit() for p in parts):
+            return False
+        return (int(parts[0]), int(parts[1])) == tuple(stamp)
+    except Exception:  # noqa: BLE001
+        return False
