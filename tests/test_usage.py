@@ -2459,10 +2459,10 @@ def _set_record(db: str, text: str, sid: str = "s1"):
 
 
 def _rec(path) -> str:
-    """The lock record for the transcript as it is now: "<size> <mtime_ns>\\n"."""
+    """The lock record for the transcript as it is now: "<size> <mtime_ns> <ino>\\n"."""
     import os
     st = os.stat(path)
-    return f"{st.st_size} {st.st_mtime_ns}\n"
+    return f"{st.st_size} {st.st_mtime_ns} {st.st_ino}\n"
 
 
 def _set_cost(db: str, usd: float, computed_at: str | None):
@@ -2476,17 +2476,18 @@ def _now_z() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-def _waiter_behind_holder(db: str, path, extractors, holder_finishes) -> dict:
-    """Hold s1's pricing lock as another pass; start a forced pass, which must find the
-    lock held and wait (at least two counted busy attempts — no sleep); then run
-    holder_finishes() — what the other pass does before it lets go — and release the
-    lock. Returns the forced pass's {"r", "err"}."""
+def _waiter_behind_holder(db: str, path, extract, holder_finishes, name: str = "opencode") -> dict:
+    """Hold s1's pricing lock as another pass; start a forced pass for a `name` adapter
+    (default: a single-file source, which may coalesce) with `extract` as its extractor,
+    which must find the lock held and wait (at least two counted busy attempts — no
+    sleep); then run holder_finishes() — what the other pass does before it lets go —
+    and release the lock. Returns the forced pass's {"r", "err"}."""
     holder = _hold_lock(db)
     polls, restore = _counting_locks()
     saved = usage.PRICE_LOCK_WAIT_S, usage.PRICE_LOCK_POLL_S
     usage.PRICE_LOCK_WAIT_S, usage.PRICE_LOCK_POLL_S = 600, 0.01   # never the limit here
     try:
-        t, out = _forced_in_thread(db, path, _FakeAdapter("claude", "s1"), extractors)
+        t, out = _forced_in_thread(db, path, _FakeAdapter(name, "s1"), {name: extract})
         assert _wait_for(lambda: polls.count(True) >= 2), polls   # it had to wait
         holder_finishes()
         holder.close()                                            # the other pass ends
@@ -2515,7 +2516,7 @@ def test_forced_waiters_coalesce_on_unchanged_content():
             if grow:                               # ... and the session went on meanwhile
                 with open(path, "a") as fh:
                     fh.write("{}\n")
-        out = _waiter_behind_holder(db, path, {"claude": _counting(calls)}, first_pass_commits)
+        out = _waiter_behind_holder(db, path, _counting(calls), first_pass_commits)
         if grow:
             assert (out["r"], calls, _cost(db)) == ("priced", ["s1"], 20.0), (out, calls)
         else:
@@ -2541,7 +2542,7 @@ def test_forced_waiter_prices_content_the_pass_it_waited_for_never_read():
     def holder_rerun_commits():                    # ... before the waiter starts waiting
         _set_cost(db, 7.0, _now_z())
         _set_record(db, s0)
-    out = _waiter_behind_holder(db, path, {"claude": _counting(calls)}, holder_rerun_commits)
+    out = _waiter_behind_holder(db, path, _counting(calls), holder_rerun_commits)
     assert (out["r"], out["err"], calls, _cost(db)) == ("priced", "", ["s1"], 20.0), (out, calls)
     assert _lock_file(db).read_text() == s, _lock_file(db).read_text()
     print("  ok  pricing: a waiter prices content the pass it waited for never read")
@@ -2553,8 +2554,7 @@ def test_forced_waiter_coalesces_on_the_record_not_the_clock():
     db, calls = _db_in_own_dir("s1"), []
     path = Path(tempfile.mkdtemp()) / "s1.jsonl"
     path.write_text("{}\n")
-    out = _waiter_behind_holder(db, path, {"claude": _counting(calls)},
-                                lambda: _set_record(db, _rec(path)))
+    out = _waiter_behind_holder(db, path, _counting(calls), lambda: _set_record(db, _rec(path)))
     assert (out["r"], out["err"], calls, _cost(db)) == ("skipped-recent", "", [], None), (out, calls)
     assert _lock_file(db).read_text() == _rec(path)
     print("  ok  pricing: a waiter coalesces on the recorded stamp, not on cost_computed_at")
@@ -2591,28 +2591,29 @@ def test_pass_ending_nothing_or_error_clears_the_record():
         r, err = _safely(db, path, _FakeAdapter("claude", "s1"), {"claude": extract}, force=True)
         assert r == outcome, (outcome, r, err)
         assert _lock_file(db).read_text() == "", (outcome, _lock_file(db).read_text())
-        out = _waiter_behind_holder(db, path, {"claude": _counting(calls)}, lambda: None)
+        out = _waiter_behind_holder(db, path, _counting(calls), lambda: None)
         assert (out["r"], out["err"], calls, _cost(db)) == ("priced", "", ["s1"], 20.0), (outcome, out)
         assert _lock_file(db).read_text() == _rec(path)
     print("  ok  pricing: a pass ending nothing/error clears the record; the next waiter prices")
 
 
 def test_unparseable_or_empty_record_makes_a_waiter_price():
-    for bad in ("", "\n", "garbage\n", "12\n", "12 x\n", "{size} {mtime} 9\n", "{size}\n"):
+    # "{size} {mtime}" is the two-part record an earlier version wrote: never a match.
+    for bad in ("", "\n", "garbage\n", "12\n", "12 x\n", "{size}\n", "{size} {mtime}\n",
+                "{size} {mtime} x\n", "{size} {mtime} {ino} 9\n"):
         db, calls = _db_in_own_dir("s1"), []
         path = Path(tempfile.mkdtemp()) / "s1.jsonl"
         path.write_text("{}\n")
-        size, mtime = _rec(path).split()
-        text = bad.format(size=size, mtime=mtime)
-        out = _waiter_behind_holder(db, path, {"claude": _counting(calls)},
-                                    lambda: _set_record(db, text))
+        size, mtime, ino = _rec(path).split()
+        text = bad.format(size=size, mtime=mtime, ino=ino)
+        out = _waiter_behind_holder(db, path, _counting(calls), lambda: _set_record(db, text))
         assert (out["r"], out["err"], calls) == ("priced", "", ["s1"]), (text, out, calls)
         assert _lock_file(db).read_text() == _rec(path)
     print("  ok  pricing: an empty or unparseable record never lets a waiter skip")
 
 
 def test_successful_pass_records_the_stamp_it_read():
-    """The record is the (size, mtime_ns) taken just before the read — not the stamp at
+    """The record is the (size, mtime_ns, ino) taken just before the read — not the stamp at
     commit: the first pass's transcript grows while it is read, so the record it leaves
     is the pre-read stamp, and its re-run then records the grown one."""
     import os
@@ -2635,10 +2636,76 @@ def test_successful_pass_records_the_stamp_it_read():
     r, err = _safely(db, path, _FakeAdapter("claude", "s1"),
                      {"claude": _counting(calls, grow_once_then_look)})
     assert (r, err, calls) == ("priced", "", ["s1", "s1"]), (r, err, calls)
-    size, mtime = before.split()
-    assert seen == [None, f"{int(size)} {int(mtime)}\n"], (seen, before)
+    size, mtime, ino = before.split()
+    assert seen == [None, f"{int(size)} {int(mtime)} {int(ino)}\n"], (seen, before)
+    assert int(ino) == os.stat(path).st_ino                  # appended: same inode
     assert _lock_file(db).read_text() == _rec(path) != before
-    print("  ok  pricing: a committed pass records exactly the size and mtime_ns it read")
+    print("  ok  pricing: a committed pass records exactly the size, mtime_ns and inode it read")
+
+
+def test_forced_waiter_never_coalesces_a_multi_file_source():
+    """Claude's extraction also reads the session's subagents/ tree, which the stamp of
+    the main transcript does not cover: a Claude waiter prices even when the record
+    equals the main file's stamp; the same setup for OpenCode (one file) still skips."""
+    for name, expected in (("claude", ("priced", ["s1"], 20.0)),
+                           ("opencode", ("skipped-recent", [], 7.0))):
+        db, calls = _db_in_own_dir("s1"), []
+        path = Path(tempfile.mkdtemp()) / "s1.jsonl"
+        path.write_text("{}\n")
+
+        def holder_commits():
+            _set_cost(db, 7.0, _now_z())
+            _set_record(db, _rec(path))                 # main transcript unchanged
+        out = _waiter_behind_holder(db, path, _counting(calls), holder_commits, name=name)
+        assert (out["r"], calls, _cost(db)) == expected, (name, out, calls)
+        assert out["err"] == "" and _lock_file(db).read_text() == _rec(path), (name, out)
+    assert "claude" not in usage._COALESCE_SOURCES
+    assert usage._COALESCE_SOURCES == frozenset({"opencode", "codex", "copilot"})
+    print("  ok  pricing: a Claude waiter always prices; a single-file source's waiter coalesces")
+
+
+def _rewrite_keeping_size_and_mtime(path: Path, text: str):
+    """Rewrite `path` whole the way the OpenCode mirror is written (temp file +
+    os.replace), with content of the same length and the same mtime_ns: only the inode
+    tells the two apart."""
+    import os
+    st = os.stat(path)
+    assert len(text.encode()) == st.st_size
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text)
+    os.replace(tmp, path)
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+    new = os.stat(path)
+    assert (new.st_size, new.st_mtime_ns) == (st.st_size, st.st_mtime_ns)
+    assert new.st_ino != st.st_ino
+
+
+def test_same_size_and_mtime_but_a_new_inode_is_new_content():
+    # A waiter: the holder recorded the mirror it read; the mirror was then rewritten.
+    db, calls = _db_in_own_dir("s1"), []
+    path = Path(tempfile.mkdtemp()) / "s1.json"
+    path.write_text('{"a": 1}\n')
+
+    def holder_commits_then_mirror_rewritten():
+        _set_cost(db, 7.0, _now_z())
+        _set_record(db, _rec(path))
+        _rewrite_keeping_size_and_mtime(path, '{"a": 2}\n')
+    out = _waiter_behind_holder(db, path, _counting(calls), holder_commits_then_mirror_rewritten)
+    assert (out["r"], out["err"], calls, _cost(db)) == ("priced", "", ["s1"], 20.0), (out, calls)
+    assert _lock_file(db).read_text() == _rec(path)
+    # The holder itself: rewritten while it was read, so it runs once more.
+    db, calls = _db_in_own_dir("s1"), []
+    path = Path(tempfile.mkdtemp()) / "s1.json"
+    path.write_text('{"a": 1}\n')
+
+    def rewrite_once(p):
+        if len(calls) == 1:
+            _rewrite_keeping_size_and_mtime(p, '{"a": 3}\n')
+    r, err = _safely(db, path, _FakeAdapter("opencode", "s1"),
+                     {"opencode": _counting(calls, rewrite_once)})
+    assert (r, err, calls) == ("priced", "", ["s1", "s1"]), (r, err, calls)
+    assert _lock_file(db).read_text() == _rec(path)
+    print("  ok  pricing: same size and mtime but a new inode is new content (waiter and re-run)")
 
 
 def test_record_session_safely_status_strings():

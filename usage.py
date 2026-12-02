@@ -354,10 +354,18 @@ PRICE_MIN_INTERVAL_S = 60
 # pass); none of them is a CLI's own process, so waiting blocks no CLI. Two minutes covers
 # the parse of the largest real transcripts, re-run included. Unforced passes never wait.
 # Waiters coalesce on evidence, not clocks: a pass that commits records in its lock file
-# the transcript's (size, mtime) it read; a forced pass that had to wait skips only when
-# that record equals the transcript's stamp now (see _priced_pass).
+# the transcript's (size, mtime, inode) it read; a forced pass that had to wait skips only
+# when that record equals the transcript's stamp now — and only for _COALESCE_SOURCES
+# (see _priced_pass).
 PRICE_LOCK_WAIT_S = 120
 PRICE_LOCK_POLL_S = 0.5
+# The sources whose usage extraction reads the one file at the transcript path and
+# nothing else, so the stamp of that file covers everything a pass priced. "claude" is
+# excluded: its extraction also reads <session>/subagents/**/agent-*.jsonl, which the
+# stamp of the main transcript does not cover, so a subagent file can grow while the
+# main file's stamp stays the same — a Claude waiter always prices. Never add a source
+# whose extraction reads more than that one file.
+_COALESCE_SOURCES = frozenset({"opencode", "codex", "copilot"})
 
 
 def record_session_safely(path: Path, adapter, *, force: bool = False) -> str:
@@ -368,9 +376,10 @@ def record_session_safely(path: Path, adapter, *, force: bool = False) -> str:
       "priced"          the session's events and figures were written
       "skipped-recent"  not forced, and the session was priced under
                         PRICE_MIN_INTERVAL_S ago — nothing read; or forced, found the
-                        lock held and waited for it, and the lock file's record — the
-                        (size, mtime) a committed pass read and priced — equals the
-                        transcript's (size, mtime) now — nothing read
+                        lock held and waited for it, the source is a single-file one
+                        (_COALESCE_SOURCES — never Claude), and the lock file's record —
+                        the (size, mtime, inode) a committed pass read and priced —
+                        equals the transcript's (size, mtime, inode) now — nothing read
       "skipped-locked"  another pass holds the session's lock: an unforced pass returns
                         at once; a forced one waits up to PRICE_LOCK_WAIT_S and, if the
                         lock is still held, gives up with one stderr line
@@ -392,15 +401,18 @@ def record_session_safely(path: Path, adapter, *, force: bool = False) -> str:
       * one pass per session at a time, across processes — a non-blocking lock on
         <registry dir>/price-locks/<session>.lock (see _price_lock). The OS drops the lock
         when its process dies, so a crashed pass never blocks the next;
-      * latest state wins — the transcript's (size, mtime) is read before parsing and
-        again after the lock is released; if either moved, the pass runs once more,
+      * latest state wins — the transcript's (size, mtime, inode) is read before parsing
+        and again after the lock is released; if any moved, the pass runs once more,
         forced (without waiting for the lock), so a pass skipped meanwhile cannot leave
         an older figure behind. Size catches an append within the same second on a
-        filesystem with 1-second mtimes. At most one re-run;
-      * coalescing — a forced pass that had to wait for the lock does not re-price
-        content a committed pass already priced, judged only by the stamp recorded in
-        the lock file (see _priced_pass) — never by cost_computed_at, which a pass writes
-        after its read and the nightly pass writes without the lock.
+        filesystem with 1-second mtimes; the inode catches a whole-file rewrite through
+        a temp file and os.replace (the OpenCode mirror) that keeps both. At most one
+        re-run;
+      * coalescing — for a single-file source only (_COALESCE_SOURCES), a forced pass
+        that had to wait for the lock does not re-price content a committed pass already
+        priced, judged only by the stamp recorded in the lock file (see _priced_pass) —
+        never by cost_computed_at, which a pass writes after its read and the nightly
+        pass writes without the lock.
 
     The lock is never held while the transcript is read: record_session() extracts and
     prices before its first write, and this connection has no transaction open until
@@ -429,13 +441,15 @@ def _report(path, error) -> None:
         pass            # a closed stderr must not turn into an exception either
 
 
-def _stamp(path) -> tuple[int, int] | None:
-    """(size, mtime in ns) of the file, or None when it cannot be read. Transcripts are
-    appended to, so size grows with every write even when a coarse mtime does not move;
-    an OpenCode mirror is rewritten whole, and the pair still changes with it."""
+def _stamp(path) -> tuple[int, int, int] | None:
+    """(size, mtime in ns, inode) of the file, or None when it cannot be read.
+    Transcripts are appended to, so size grows with every write even when a coarse mtime
+    does not move, and the inode never changes. An OpenCode mirror is rewritten whole
+    through a temp file and os.replace, which always gives it a new inode — so two
+    contents of equal length written within one coarse mtime tick still differ."""
     try:
         st = Path(path).stat()
-        return st.st_size, st.st_mtime_ns
+        return st.st_size, st.st_mtime_ns, st.st_ino
     except (OSError, ValueError):
         return None
 
@@ -562,7 +576,7 @@ def _price_lock(conn, session_id: str):
 
 
 def _priced_pass(path, adapter, *, force: bool, wait: bool) -> tuple[str, tuple | None]:
-    """One guarded pass: (status, the transcript's (size, mtime) captured just before it
+    """One guarded pass: (status, the transcript's _stamp() captured just before it
     was read — None when it could not be stat'ed or nothing was read). `force` skips the
     minimum interval; `wait` makes a held lock a bounded wait instead of a skip. Errors
     propagate to the caller."""
@@ -592,11 +606,13 @@ def _priced_pass(path, adapter, *, force: bool, wait: bool) -> tuple[str, tuple 
         # a stamp = the content this pass read and committed.
         record = ()
         try:
-            if waited and lock is not None and _record_matches(lock, _stamp(path)):
+            if (waited and lock is not None
+                    and getattr(adapter, "name", None) in _COALESCE_SOURCES
+                    and _record_matches(lock, _stamp(path))):
                 # Coalesce a burst of forced waiters (the OpenCode plugin can start one
                 # hook per idle event): a committed pass recorded that it priced the
-                # transcript at exactly the size and mtime it has now, under this lock —
-                # do not parse it again. The record stays: it is still true.
+                # transcript at exactly the size, mtime and inode it has now, under this
+                # lock — do not parse it again. The record stays: it is still true.
                 record = None
                 return "skipped-recent", None
             started = _stamp(path)
@@ -615,16 +631,16 @@ def _priced_pass(path, adapter, *, force: bool, wait: bool) -> tuple[str, tuple 
 
 
 def _write_record(fh, stamp) -> None:
-    """Replace the lock file's record with `stamp` ("<size> <mtime_ns>\\n"), or empty it
-    when `stamp` is falsy. Called only while the lock is held. Never raises: a record
-    that cannot be written must not change the pass's result — and if the truncate
+    """Replace the lock file's record with `stamp` ("<size> <mtime_ns> <ino>\\n"), or
+    empty it when `stamp` is falsy. Called only while the lock is held. Never raises: a
+    record that cannot be written must not change the pass's result — and if the truncate
     itself failed, the old record may stay, which is why a record is only ever a claim
     about content that was priced (see _price_lock)."""
     try:
         fh.seek(0)
         fh.truncate()
         if stamp:
-            fh.write(f"{int(stamp[0])} {int(stamp[1])}\n")
+            fh.write(" ".join(str(int(v)) for v in stamp) + "\n")
         fh.flush()
     except Exception:  # noqa: BLE001
         pass
@@ -632,16 +648,17 @@ def _write_record(fh, stamp) -> None:
 
 def _record_matches(fh, stamp) -> bool:
     """True when the lock file's record parses to exactly `stamp` (the transcript's
-    (size, mtime_ns) now). Anything else — no stamp (the transcript cannot be stat'ed),
-    an empty or unparseable record, a different stamp, a read error — is False, and the
+    (size, mtime_ns, inode) now): exactly three digit tokens. Anything else — no stamp
+    (the transcript cannot be stat'ed), an empty or unparseable record, the two-token
+    record an earlier version wrote, a different stamp, a read error — is False, and the
     caller prices."""
     if stamp is None:
         return False
     try:
         fh.seek(0)
-        parts = fh.read(64).split()
-        if len(parts) != 2 or not all(p.isdigit() for p in parts):
+        parts = fh.read(128).split()
+        if len(parts) != 3 or not all(p.isdigit() for p in parts):
             return False
-        return (int(parts[0]), int(parts[1])) == tuple(stamp)
+        return tuple(int(p) for p in parts) == tuple(stamp)
     except Exception:  # noqa: BLE001
         return False
