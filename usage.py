@@ -348,9 +348,13 @@ def record_session(path: Path, adapter, conn, billing: dict | None = None) -> di
 # hook run) or, for a watched transcript, the watcher's trailing pass (watcher._Handler).
 PRICE_MIN_INTERVAL_S = 60
 # How long a FORCED pass waits for another pass's lock on the same session, polling every
-# PRICE_LOCK_POLL_S. Forced callers run detached (the Claude hook's --price --force child,
-# the OpenCode hook process), so waiting blocks no CLI; two minutes covers the parse of
-# the largest real transcripts, re-run included. Unforced passes never wait.
+# PRICE_LOCK_POLL_S. The forced callers are the Claude hook's --price --force child and the
+# OpenCode hook process, both detached, and the watcher's mid-pass repeat and trailing
+# pass, which wait on the watcher's own Timer threads (daemon threads for the trailing
+# pass); none of them is a CLI's own process, so waiting blocks no CLI. Two minutes covers
+# the parse of the largest real transcripts, re-run included. Unforced passes never wait.
+# Waiters coalesce: one that finds its content already priced by the pass it waited for
+# does not price it again (see _priced_pass).
 PRICE_LOCK_WAIT_S = 120
 PRICE_LOCK_POLL_S = 0.5
 
@@ -362,7 +366,9 @@ def record_session_safely(path: Path, adapter, *, force: bool = False) -> str:
 
       "priced"          the session's events and figures were written
       "skipped-recent"  not forced, and the session was priced under
-                        PRICE_MIN_INTERVAL_S ago — nothing read
+                        PRICE_MIN_INTERVAL_S ago — nothing read; or forced, waited for
+                        the lock, and the pass it waited for had already priced this
+                        exact content (same size and mtime) — nothing read
       "skipped-locked"  another pass holds the session's lock: an unforced pass returns
                         at once; a forced one waits up to PRICE_LOCK_WAIT_S and, if the
                         lock is still held, gives up with one stderr line
@@ -459,9 +465,9 @@ def _session_key(path, adapter) -> str:
     return str(sid or Path(path).stem)
 
 
-def _priced_age(conn, session_id: str) -> float | None:
-    """Seconds since the session's cost was computed, or None when it never was (or the
-    value does not parse, or lies in the future). A plain SELECT — no transaction."""
+def _computed_at(conn, session_id: str) -> datetime | None:
+    """The session's cost_computed_at as an aware UTC datetime, or None when it was never
+    computed or does not parse. A plain SELECT — no transaction."""
     import sqlite3
     try:
         row = conn.execute("SELECT cost_computed_at FROM sessions WHERE session_id = ?",
@@ -474,8 +480,15 @@ def _priced_age(conn, session_id: str) -> float | None:
         at = datetime.fromisoformat(str(row[0]).replace("Z", "+00:00"))
     except ValueError:
         return None
-    if at.tzinfo is None:
-        at = at.replace(tzinfo=timezone.utc)
+    return at if at.tzinfo is not None else at.replace(tzinfo=timezone.utc)
+
+
+def _priced_age(conn, session_id: str) -> float | None:
+    """Seconds since the session's cost was computed, or None when it never was (or the
+    value does not parse, or lies in the future)."""
+    at = _computed_at(conn, session_id)
+    if at is None:
+        return None
     age = (datetime.now(timezone.utc) - at).total_seconds()
     return age if age >= 0 else None
 
@@ -544,7 +557,10 @@ def _priced_pass(path, adapter, *, force: bool, wait: bool) -> tuple[str, tuple 
         if not force and _priced_recently(conn, sid):
             return "skipped-recent", None
         lock, busy = _price_lock(conn, sid)
+        waited_from = waited_stamp = None
         if busy and wait:
+            # Noted before waiting, for the coalescing check below.
+            waited_from, waited_stamp = datetime.now(timezone.utc), _stamp(path)
             deadline = time.monotonic() + PRICE_LOCK_WAIT_S
             while busy and time.monotonic() < deadline:
                 time.sleep(PRICE_LOCK_POLL_S)
@@ -555,6 +571,15 @@ def _priced_pass(path, adapter, *, force: bool, wait: bool) -> tuple[str, tuple 
         if busy:
             return "skipped-locked", None
         try:
+            if waited_from is not None and waited_stamp is not None:
+                # Coalesce a burst of forced waiters (the OpenCode plugin can start one
+                # hook per idle event): if the pass this one waited for priced the
+                # session after the wait began, and the transcript is byte-for-byte the
+                # same size and mtime as when it began, that pass priced exactly this
+                # content — do not parse it again.
+                at = _computed_at(conn, sid)
+                if at is not None and at > waited_from and _stamp(path) == waited_stamp:
+                    return "skipped-recent", None
             started = _stamp(path)
             r = record_session(path, adapter, conn)
             conn.commit()

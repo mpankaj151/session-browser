@@ -303,6 +303,9 @@ class _Handler(FileSystemEventHandler):
 
     # Every handler alive in this process, for cancel_all() on shutdown.
     _live: "weakref.WeakSet[_Handler]" = weakref.WeakSet()
+    # Builds the trailing-pass timers (_schedule_trailing). A seam for the tests, which
+    # record the delay and callback and fire it themselves instead of sleeping for it.
+    timer_factory = threading.Timer
 
     def __init__(self, adapter):
         """`adapter` owns the directory this handler was subscribed to; every decision
@@ -403,6 +406,7 @@ class _Handler(FileSystemEventHandler):
             self._pricing[key] = False
         try:
             status = usage.record_session_safely(path, self.adapter, force=force)
+            forced = force
             while True:
                 with self._lock:
                     # Checked and released under one lock hold, so a request that arrives
@@ -413,11 +417,15 @@ class _Handler(FileSystemEventHandler):
                         break
                     self._pricing[key] = False
                 status = usage.record_session_safely(path, self.adapter, force=True)
+                forced = True
         except BaseException:
             with self._lock:
                 self._pricing.pop(key, None)    # never leave the path marked busy
             raise
-        if status == "skipped-recent":
+        # Only an UNFORCED skip needs a trailing pass. A forced pass reports
+        # "skipped-recent" only when it found this exact content already priced by the
+        # pass it waited for (usage._priced_pass), so there is nothing left to price.
+        if status == "skipped-recent" and not forced:
             self._schedule_trailing(key)
 
     def _schedule_trailing(self, key: str):
@@ -431,7 +439,7 @@ class _Handler(FileSystemEventHandler):
         with self._lock:
             if tkey in self._timers:
                 return
-            timer = threading.Timer(delay, self._run_trailing, args=(key,))
+            timer = self.timer_factory(delay, self._run_trailing, args=(key,))
             timer.daemon = True
             self._timers[tkey] = timer
             timer.start()

@@ -2363,41 +2363,125 @@ def _short_lock_wait(wait_s: float, poll_s: float, fn):
         usage.PRICE_LOCK_WAIT_S, usage.PRICE_LOCK_POLL_S = saved
 
 
-def test_forced_pass_waits_for_a_held_lock_then_prices():
-    import threading
+def _counting_locks():
+    """Wrap usage._price_lock to count its calls; returns (counter list, restore)."""
+    calls, real = [], usage._price_lock
+
+    def counted(conn, sid):
+        r = real(conn, sid)
+        calls.append(r[1])                  # True = found busy
+        return r
+    usage._price_lock = counted
+
+    def restore():
+        usage._price_lock = real
+    return calls, restore
+
+
+def _wait_for(cond, timeout: float = 10.0) -> bool:
+    """Poll `cond` until it is true or `timeout` passes; True when it became true. For a
+    condition another thread brings about — never a fixed sleep."""
     import time
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if cond():
+            return True
+        time.sleep(0.005)
+    return cond()
+
+
+def _forced_in_thread(db, path, adapter, extractors):
+    """Start a forced record_session_safely in a thread; returns (thread, result dict)."""
+    import threading
+    out = {}
+
+    def go():
+        out["r"], out["err"] = _safely(db, path, adapter, extractors, force=True)
+    t = threading.Thread(target=go)
+    t.start()
+    return t, out
+
+
+def test_forced_pass_waits_for_a_held_lock_then_prices():
     db, calls = _db_in_own_dir("s1"), []
     holder = _hold_lock(db)
-    threading.Timer(0.3, holder.close).start()          # the other pass finishes
-    t0 = time.monotonic()
-    r, err = _short_lock_wait(5, 0.05, lambda: _safely(
-        db, Path("/t/s1.jsonl"), _FakeAdapter("claude", "s1"), {"claude": _counting(calls)},
-        force=True))
-    waited = time.monotonic() - t0
-    assert (r, err, calls, _cost(db)) == ("priced", "", ["s1"], 20.0), (r, err, calls)
-    assert 0.25 <= waited < 5, waited
-    assert usage.PRICE_LOCK_WAIT_S == 120
+    polls, restore = _counting_locks()
+    saved = usage.PRICE_LOCK_WAIT_S, usage.PRICE_LOCK_POLL_S
+    usage.PRICE_LOCK_WAIT_S, usage.PRICE_LOCK_POLL_S = 600, 0.01   # never the limit here
+    try:
+        t, out = _forced_in_thread(db, Path("/t/s1.jsonl"), _FakeAdapter("claude", "s1"),
+                                   {"claude": _counting(calls)})
+        assert _wait_for(lambda: polls.count(True) >= 2), polls   # it is waiting, not gone
+        assert calls == [] and t.is_alive()
+        holder.close()                                       # the other pass finishes
+        t.join(30)
+        assert not t.is_alive()
+    finally:
+        usage.PRICE_LOCK_WAIT_S, usage.PRICE_LOCK_POLL_S = saved
+        restore()
+        holder.close()
+    assert (out["r"], out["err"], calls, _cost(db)) == ("priced", "", ["s1"], 20.0), out
+    assert polls[-1] is False and usage.PRICE_LOCK_WAIT_S == 120
     print("  ok  pricing: a forced pass waits for a held lock and prices once it is released")
 
 
 def test_forced_pass_that_times_out_prints_one_line_and_unforced_returns_at_once():
-    import time
     db, calls = _db_in_own_dir("s1"), []
     holder = _hold_lock(db)
+    polls, restore = _counting_locks()
     try:
         r, err = _short_lock_wait(0.2, 0.05, lambda: _safely(
             db, Path("/t/s1.jsonl"), _FakeAdapter("claude", "s1"), {"claude": _counting(calls)},
             force=True))
         assert r == "skipped-locked" and calls == [], (r, calls)
         assert len(err.splitlines()) == 1 and err.startswith("[usage] "), repr(err)
-        t0 = time.monotonic()
-        r, err = _short_lock_wait(5, 0.05, lambda: _safely(
+        # Unforced: one look at the lock and out — no polling, whatever the wait limit.
+        del polls[:]
+        r, err = _short_lock_wait(600, 0.05, lambda: _safely(
             db, Path("/t/s1.jsonl"), _FakeAdapter("claude", "s1"), {"claude": _counting(calls)}))
-        assert (r, err, calls) == ("skipped-locked", "", []), (r, err, calls)
-        assert time.monotonic() - t0 < 1, "an unforced pass must not wait"
+        assert (r, err, calls, polls) == ("skipped-locked", "", [], [True]), (r, err, calls, polls)
     finally:
+        restore()
         holder.close()
     print("  ok  pricing: a forced pass times out with one [usage] line; unforced skips at once")
+
+
+def test_forced_waiters_coalesce_on_unchanged_content():
+    """A forced pass that waited for another pass's lock does not re-price content that
+    pass already priced; it does when the transcript grew while it waited."""
+    for grow in (False, True):
+        db, calls = _db_in_own_dir("s1"), []
+        path = Path(tempfile.mkdtemp()) / "s1.jsonl"
+        path.write_text("{}\n")
+        holder = _hold_lock(db)                    # the first pass is running
+        polls, restore = _counting_locks()
+        saved = usage.PRICE_LOCK_WAIT_S, usage.PRICE_LOCK_POLL_S
+        usage.PRICE_LOCK_WAIT_S, usage.PRICE_LOCK_POLL_S = 600, 0.01
+        try:
+            t, out = _forced_in_thread(db, path, _FakeAdapter("claude", "s1"),
+                                       {"claude": _counting(calls)})
+            assert _wait_for(lambda: polls.count(True) >= 2), polls
+            # The first pass commits its figure (after the waiter started waiting) ...
+            c = sqlite3.connect(db)
+            now = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+            c.execute("UPDATE sessions SET cost_usd = 7.0, cost_computed_at = ?", (now,))
+            c.commit()
+            c.close()
+            if grow:                               # ... and the session went on meanwhile
+                with open(path, "a") as fh:
+                    fh.write("{}\n")
+            holder.close()
+            t.join(30)
+            assert not t.is_alive()
+        finally:
+            usage.PRICE_LOCK_WAIT_S, usage.PRICE_LOCK_POLL_S = saved
+            restore()
+            holder.close()
+        if grow:
+            assert (out["r"], calls, _cost(db)) == ("priced", ["s1"], 20.0), (out, calls)
+        else:
+            assert (out["r"], out["err"], calls, _cost(db)) == ("skipped-recent", "", [], 7.0), (out, calls)
+    print("  ok  pricing: forced waiters skip content already priced, re-price content that grew")
 
 
 def test_record_session_safely_status_strings():
@@ -2426,91 +2510,134 @@ def test_record_session_safely_status_strings():
     print("  ok  record_session_safely: priced / skipped-recent / skipped-locked / nothing / error")
 
 
-def _watcher_env(db: str, interval: float):
-    """Pin the registry, silence the watcher log and shorten the minimum interval;
-    returns a restore() callable."""
+class _FakeTimer:
+    """Stands in for threading.Timer in a watcher handler: records the delay and the
+    callback, never runs by itself; the test fires it."""
+    made: list = []
+
+    def __init__(self, delay, fn, args=()):
+        import threading
+        self.delay, self.fn, self.args = delay, fn, args
+        self.daemon = False
+        self.started = False
+        self.finished = threading.Event()
+        _FakeTimer.made.append(self)
+
+    def start(self):
+        self.started = True
+
+    def cancel(self):
+        self.finished.set()
+
+    def fire(self):
+        self.finished.set()
+        self.fn(*self.args)
+
+
+def _watcher_env(db: str, tmp: Path):
+    """Pin the registry and the race-guard file, silence the watcher log; returns
+    restore()."""
     import watcher
-    saved = (indexer.connect, watcher._log, usage.PRICE_MIN_INTERVAL_S)
+    saved = (indexer.connect, watcher._log, sbconfig.HOOK_STATE)
     indexer.connect = _pinned_connect(db)
     watcher._log = lambda msg: None
-    usage.PRICE_MIN_INTERVAL_S = interval
+    sbconfig.HOOK_STATE = tmp / "hook-state.json"
+    _FakeTimer.made = []
 
     def restore():
-        indexer.connect, watcher._log, usage.PRICE_MIN_INTERVAL_S = saved
+        indexer.connect, watcher._log, sbconfig.HOOK_STATE = saved
     return restore
 
 
+def _trailing(h) -> list:
+    import watcher
+    return [k for k in h._timers if k.startswith(watcher._TRAIL_PREFIX)]
+
+
 def test_watcher_schedules_one_trailing_pass_when_skipped_as_recent():
-    import time
+    """No wall-clock margin: the second settle comes well inside the real 60-second
+    interval, and the trailing pass is fired by the test, not slept for."""
     import watcher
     tmp = Path(tempfile.mkdtemp())
     db = _committed_db()
     calls = []
-    restore = _watcher_env(db, 0.4)
-    saved_state = sbconfig.HOOK_STATE
-    sbconfig.HOOK_STATE = tmp / "hook-state.json"
+    restore = _watcher_env(db, tmp)
     try:
         h = watcher._Handler(_WatchedAdapter())
+        h.timer_factory = _FakeTimer
         live = tmp / "cx-trail.jsonl"
         live.write_text("{}\n")
         run = lambda: _with_extractors({"codex": _counting(calls)}, lambda: h._process(str(live)))  # noqa: E731
         run()                                       # priced
         run()                                       # within the interval: trailing scheduled
-        trails = [k for k in h._timers if k.startswith(watcher._TRAIL_PREFIX)]
-        assert calls == ["cx-trail"] and len(trails) == 1, (calls, trails)
-        first = h._timers[trails[0]]
-        assert first.daemon, "a trailing timer must not keep the watcher alive"
+        assert calls == ["cx-trail"] and len(_trailing(h)) == 1, (calls, h._timers)
+        (timer,) = _FakeTimer.made
+        assert timer.started and timer.daemon, "a trailing timer must not keep the watcher alive"
+        assert timer.fn == h._run_trailing and timer.args == (str(live),)
+        assert 0 < timer.delay <= usage.PRICE_MIN_INTERVAL_S, timer.delay   # when it ends
         run()                                       # another settle: no second trailing pass
-        assert [k for k in h._timers if k.startswith(watcher._TRAIL_PREFIX)] == trails
-        assert h._timers[trails[0]] is first
-        # The trailing pass fires once the interval is over and prices (extractors are
-        # looked up at call time, so keep the fake installed while it runs).
-        _with_extractors({"codex": _counting(calls)}, lambda: time.sleep(1.0))
-        assert calls == ["cx-trail", "cx-trail"], calls
-        assert not [k for k in h._timers if k.startswith(watcher._TRAIL_PREFIX)]
+        assert len(_FakeTimer.made) == 1 and h._timers[_trailing(h)[0]] is timer
+        # The interval ends: the trailing pass runs, forced, and prices.
+        _with_extractors({"codex": _counting(calls)}, timer.fire)
+        assert calls == ["cx-trail", "cx-trail"] and _trailing(h) == [], (calls, h._timers)
+        assert len(_FakeTimer.made) == 1               # a forced pass schedules nothing more
     finally:
         restore()
-        sbconfig.HOOK_STATE = saved_state
     print("  ok  watcher: a pass skipped as recent schedules exactly one trailing pass, which prices")
 
 
 def test_watcher_delete_and_stop_cancel_the_trailing_pass():
-    import time
     import types as _types
     import watcher
     tmp = Path(tempfile.mkdtemp())
     db = _committed_db()
     calls = []
-    restore = _watcher_env(db, 0.4)
-    saved_state = sbconfig.HOOK_STATE
-    sbconfig.HOOK_STATE = tmp / "hook-state.json"
+    restore = _watcher_env(db, tmp)
     try:
         h = watcher._Handler(_WatchedAdapter())
+        h.timer_factory = _FakeTimer
+        run = lambda p: _with_extractors({"codex": _counting(calls)}, lambda: h._process(str(p)))  # noqa: E731
         gone = tmp / "cx-gone.jsonl"
         gone.write_text("{}\n")
-        run = lambda p: _with_extractors({"codex": _counting(calls)}, lambda: h._process(str(p)))  # noqa: E731
         run(gone)
         run(gone)
-        (key,) = [k for k in h._timers if k.startswith(watcher._TRAIL_PREFIX)]
-        timer = h._timers[key]
+        (timer,) = _FakeTimer.made
         gone.unlink()
         h.on_deleted(_types.SimpleNamespace(is_directory=False, src_path=str(gone)))
-        assert key not in h._timers and timer.finished.is_set(), h._timers
+        assert _trailing(h) == [] and timer.finished.is_set(), h._timers
         # Stop: every pending timer of every live handler is cancelled.
         kept = tmp / "cx-kept.jsonl"
         kept.write_text("{}\n")
         run(kept)
         run(kept)
-        (key2,) = [k for k in h._timers if k.startswith(watcher._TRAIL_PREFIX)]
-        timer2 = h._timers[key2]
+        timer2 = _FakeTimer.made[-1]
+        assert timer2 is not timer and not timer2.finished.is_set()
         watcher._Handler.cancel_all()
         assert timer2.finished.is_set() and not h._timers, h._timers
-        _with_extractors({"codex": _counting(calls)}, lambda: time.sleep(0.8))
         assert calls == ["cx-gone", "cx-kept"], calls    # neither trailing pass ran
     finally:
         restore()
-        sbconfig.HOOK_STATE = saved_state
     print("  ok  watcher: a delete or a stop cancels the pending trailing pass")
+
+
+def test_watcher_trailing_timer_is_a_real_daemon_timer():
+    """The default factory is threading.Timer, and the pass it builds is a daemon."""
+    import threading
+    import watcher
+    assert watcher._Handler.timer_factory is threading.Timer
+    h = watcher._Handler(_WatchedAdapter())
+    saved = usage.price_due_in
+    usage.price_due_in = lambda path, adapter: 3600.0     # never fires during the test
+    try:
+        h._schedule_trailing("/t/x.jsonl")
+        (key,) = _trailing(h)
+        t = h._timers[key]
+        assert isinstance(t, threading.Timer) and t.daemon and t.is_alive()
+    finally:
+        usage.price_due_in = saved
+        h._cancel_trailing("/t/x.jsonl")
+    assert _trailing(h) == [] and t.finished.is_set()
+    print("  ok  watcher: the trailing pass is a daemon threading.Timer, cancellable")
 
 
 if __name__ == "__main__":
