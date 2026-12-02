@@ -1854,11 +1854,21 @@ def test_opencode_hook_prices_after_its_upsert():
     indexer.connect = _pinned_connect(db)
     sbconfig.HOOK_STATE = tmp / "hook-state.json"
     try:
-        assert hook.run(smoke._OC_ROOT, adapter=src, spawn=False) == smoke._OC_ROOT
+        err = io.StringIO()
+        with redirect_stderr(err):
+            assert hook.run(smoke._OC_ROOT, adapter=src, spawn=False) == smoke._OC_ROOT
+        assert "not verified complete" not in err.getvalue(), err.getvalue()   # a verified read
         c = sqlite3.connect(db)
         assert c.execute("SELECT cost_basis, cost_billed_usd FROM sessions WHERE session_id = ?",
                          (smoke._OC_ROOT,)).fetchone() == ("source", 0.0185)
-        assert c.execute("SELECT COUNT(*) FROM usage_events").fetchone() == (1,)
+        # One event per assistant message of the mirror, the embedded child's included,
+        # each carrying the cost OpenCode recorded for it.
+        per_message = [("msg_a1", 0, 0.0125), ("msg_a2", 0, 0.001), ("msg_a3", 0, 0.0),
+                       ("msg_c2", 0, 0.005)]
+        events = lambda: c.execute(  # noqa: E731
+            "SELECT event_id, is_aggregate, source_usd FROM usage_events "
+            "WHERE session_id = ? ORDER BY event_id", (smoke._OC_ROOT,)).fetchall()
+        assert events() == per_message, events()
         # Priced seconds ago (well inside PRICE_MIN_INTERVAL_S) with a figure the next pass
         # must replace: OpenCode has no session-end event, so its hook always prices.
         fresh = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
@@ -1868,6 +1878,7 @@ def test_opencode_hook_prices_after_its_upsert():
         assert hook.run(smoke._OC_ROOT, adapter=src, spawn=False) == smoke._OC_ROOT
         assert c.execute("SELECT cost_billed_usd FROM sessions WHERE session_id = ?",
                          (smoke._OC_ROOT,)).fetchone() == (0.0185,)
+        assert events() == per_message, events()
         c.close()
         assert hook.run(smoke._OC_ROOT, adapter=src, conn=caller, spawn=False) == smoke._OC_ROOT
         caller.commit()
@@ -2563,6 +2574,8 @@ def test_forced_waiter_coalesces_on_the_record_not_the_clock():
 
 
 def test_forced_pass_that_did_not_wait_prices_despite_a_matching_record():
+    """A single-file source (one that may coalesce) whose forced pass got the lock at
+    once: it prices even though the record equals the current stamp."""
     db, calls = _db_in_own_dir("s1"), []
     path = Path(tempfile.mkdtemp()) / "s1.jsonl"
     path.write_text("{}\n")
@@ -2570,10 +2583,11 @@ def test_forced_pass_that_did_not_wait_prices_despite_a_matching_record():
     _set_cost(db, 7.0, _now_z())
     polls, restore = _counting_locks()
     try:
-        r, err = _safely(db, path, _FakeAdapter("claude", "s1"), {"claude": _counting(calls)},
-                         force=True)
+        r, err = _safely(db, path, _FakeAdapter("opencode", "s1"),
+                         {"opencode": _counting(calls)}, force=True)
     finally:
         restore()
+    assert "opencode" in usage._COALESCE_SOURCES
     assert (r, err, calls, _cost(db), polls) == ("priced", "", ["s1"], 20.0, [False]), \
         (r, err, calls, polls)
     assert _lock_file(db).read_text() == _rec(path)
@@ -3853,6 +3867,60 @@ def test_unverified_empty_read_changes_nothing_stored():
     assert _session_row(conn, sid, "cost_billed_usd", "cost_usd", "input_tokens") == before
     assert r["cost_complete"] == 0 and len(lines) == 1 and "read failed" in lines[0], (r, lines)
     print("  ok  opencode: an unverified empty read keeps the stored events and figures")
+
+
+def _files_touched(fn) -> tuple:
+    """Run fn() while recording every path opened, stat'ed or listed (builtins/io open,
+    os.stat/lstat, os.scandir, os.listdir, sqlite3.connect); (fn's result, set of paths).
+    Integer file descriptors are not paths and are not recorded."""
+    import builtins
+    seen = set()
+    names = [(builtins, "open"), (io, "open"), (os, "stat"), (os, "lstat"),
+             (os, "scandir"), (os, "listdir"), (sqlite3, "connect")]
+    saved = [(mod, name, getattr(mod, name)) for mod, name in names]
+
+    def spy(real):
+        def wrapped(*a, **k):
+            target = a[0] if a else k.get("path", k.get("file", k.get("database")))
+            if isinstance(target, (str, bytes, os.PathLike)):
+                seen.add(os.path.abspath(os.fsdecode(target)))
+            return real(*a, **k)
+        return wrapped
+    for mod, name, real in saved:
+        setattr(mod, name, spy(real))
+    try:
+        return fn(), seen
+    finally:
+        for mod, name, real in saved:
+            setattr(mod, name, real)
+
+
+def test_coalescing_sources_extractors_read_only_their_own_file():
+    """usage._COALESCE_SOURCES lets a waiting pass skip on the stamp of the file at
+    `path` alone, which is only sound while those sources' extractors read nothing else:
+    no sibling, no directory listing, no database. Claude's does (its subagents/ tree) —
+    the positive control that the instrument sees such reads."""
+    import sources.base  # noqa: F401 — imported up front: an import stats files of its own
+    import sources.codex  # noqa: F401
+    import sources.opencode  # noqa: F401
+    import zstandard  # noqa: F401
+    cx = [_cx_ctx("gpt-5.5"), _cx_total(1000, 800, 50, 10)]
+    shutdown = {"type": "session.shutdown", "timestamp": "2026-11-29T10:00:00.000Z",
+                "data": {"modelMetrics": _CP_METRICS}}
+    _, mirror, root, _ = _oc_mixed_source(Path(tempfile.mkdtemp()))
+    cases = {"codex": (_cx_write(cx), "C"), "codex (zstd)": (_cx_write(cx, compress=True), "C"),
+             "copilot": (_copilot_file([shutdown]), "c0ffee00-1111-4222-8333-444455556666"),
+             "opencode": (mirror, root)}
+    for label, (path, sid) in cases.items():
+        events, seen = _files_touched(lambda: EXTRACTORS[label.split()[0]](path, sid))
+        assert events, (label, events)                       # it really read the file
+        assert seen == {os.path.abspath(path)}, (label, seen)
+    assert {lbl.split()[0] for lbl in cases} == set(usage._COALESCE_SOURCES)
+    main = _claude_fixture()
+    events, seen = _files_touched(lambda: extract_claude(main, "S"))
+    assert len(seen) > 1 and os.path.abspath(main) in seen, seen     # the control
+    assert "claude" not in usage._COALESCE_SOURCES
+    print("  ok  coalescing sources: codex, copilot and opencode extractors read only `path`")
 
 
 if __name__ == "__main__":
