@@ -906,7 +906,8 @@ def _mirror(path: Path, sid: str, models: dict, last_ms: int = 1_785_542_460_000
                      "time": {"created": last_ms - 60_000, "updated": last_ms}},
             "children": [],
             "stats": {"turn_count": 1, "first_message": "hello", "title": None,
-                      "model_used": max(models, key=lambda k: models[k]["output"]),
+                      "model_used": max(models, key=lambda k: models[k]["output"])
+                      if models else None,
                       "models": models,
                       "cost_usd": round(sum(m.get("cost") or 0 for m in models.values()), 6),
                       "start_time": last_ms - 60_000, "last_activity": last_ms,
@@ -2265,6 +2266,32 @@ def _oc_three_stored(sid: str):
     return conn, path, OpenCodeSource(data_dir=tmp / "data", mirror_dir=tmp / "mirror")
 
 
+def _with_read_failing(path: Path, fn):
+    """Run fn() with usage_extractors.open replaced by a file that yields `path`'s first
+    three lines (header, user message, one assistant message), then raises OSError."""
+    head = path.read_text().splitlines(keepends=True)[:3]
+
+    class _Cut:
+        def __init__(self, *a, **k):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def __iter__(self):
+            yield from head
+            raise OSError("disk went away")
+
+    usage_extractors.open = _Cut
+    try:
+        return fn()
+    finally:
+        del usage_extractors.open
+
+
 def _oc_rerecord(conn, path, src):
     err = io.StringIO()
     with redirect_stderr(err):
@@ -2276,6 +2303,8 @@ def _assert_all_kept(conn, sid, r, lines, reason):
     """Nothing deleted, the billed figure and tokens unchanged, the session incomplete,
     and exactly one stderr line naming the session and `reason`."""
     assert _ids(conn, sid) == [f"msg_{sid[4:]}_{k}" for k in range(3)], _ids(conn, sid)
+    assert _one(conn, "SELECT SUM(is_aggregate) FROM usage_events WHERE session_id = ?",
+                (sid,)) == (0,)
     assert (r["cost_billed_usd"], r["input_tokens"], r["cost_complete"]) == (0.06, 600, 0), r
     assert _session_row(conn, sid, "cost_billed_usd", "cost_complete") == (0.06, 0)
     assert len(lines) == 1 and lines[0].startswith(f"  ! usage: {sid}: ") and reason in lines[0], lines
@@ -2309,27 +2338,7 @@ def test_opencode_read_failing_part_way_deletes_nothing():
     unverified extraction)."""
     sid = "ses_" + "readFails".ljust(26, "0")
     conn, path, src = _oc_three_stored(sid)
-    head = path.read_text().splitlines(keepends=True)[:3]
-
-    class _Cut:
-        def __init__(self, *a, **k):
-            pass
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *a):
-            return False
-
-        def __iter__(self):
-            yield from head
-            raise OSError("disk went away")
-
-    usage_extractors.open = _Cut
-    try:
-        r, lines = _oc_rerecord(conn, path, src)
-    finally:
-        del usage_extractors.open
+    r, lines = _with_read_failing(path, lambda: _oc_rerecord(conn, path, src))
     _assert_all_kept(conn, sid, r, lines, "read failed: OSError")
     print("  ok  opencode: a read failing part-way deletes nothing; session incomplete")
 
@@ -2385,6 +2394,109 @@ def test_undated_aggregate_is_not_counted_as_a_guess():
         Path("x"), _header_adapter("copilot", "s1", "2026-11-29T10:00:00.000Z", ""), conn))
     assert (r["cost_usd"], r["cost_complete"]) == (20.0, 1), r
     print("  ok  record_session: an undated aggregate on a flat-priced model stays complete")
+
+
+# Fix round 3: an unverified read never replaces stored aggregates; a verified empty
+# read clears the session.
+def _oc_with_aggregates(sid: str):
+    """A three-model OpenCode session as the previous release stored it — one aggregate
+    "<sid>:<model>" per model, billed 0.06 — with a clean mirror of its three messages
+    on disk. Returns (conn, mirror path, source)."""
+    from sources.opencode import OpenCodeSource
+    tmp = Path(tempfile.mkdtemp())
+    path = _mirror(tmp / "mirror" / f"{sid}.jsonl", sid, _THREE)
+    src = OpenCodeSource(data_dir=tmp / "data", mirror_dir=tmp / "mirror")
+    conn = _temp_db()
+    indexer.upsert(src.parse_header(path), conn=conn)
+    usage.replace_session_events(conn, sid, [
+        UsageEvent(event_id=f"{sid}:{m}", session_id=sid, cli_source="opencode", model=m,
+                   is_aggregate=True, ts="2026-08-01T00:01:00.000Z", input_tokens=t["input"],
+                   output_tokens=t["output"] + t.get("reasoning", 0),
+                   cache_read_tokens=t.get("cache_read", 0), source_usd=t["cost"])
+        for m, t in _THREE.items()])
+    r = usage.rollup_session(conn, sid, usage.default_billing("opencode"))
+    assert r["cost_billed_usd"] == 0.06, r
+    return conn, path, src
+
+
+def _assert_aggregates_kept(conn, sid, r, lines, reason):
+    assert _one(conn, "SELECT COUNT(*), SUM(is_aggregate) FROM usage_events "
+                      "WHERE session_id = ?", (sid,)) == (3, 3), _ids(conn, sid)
+    assert (r["cost_billed_usd"], r["input_tokens"], r["cost_complete"]) == (0.06, 600, 0), r
+    assert _session_row(conn, sid, "cost_billed_usd", "cost_complete") == (0.06, 0)
+    assert len(lines) == 1 and lines[0].startswith(f"  ! usage: {sid}: ") and reason in lines[0], lines
+
+
+def test_truncated_mirror_never_replaces_stored_aggregates():
+    sid = "ses_" + "aggCutShort".ljust(26, "0")
+    conn, path, src = _oc_with_aggregates(sid)
+    path.write_text("\n".join(path.read_text().splitlines()[:3]) + "\n")
+    r, lines = _oc_rerecord(conn, path, src)
+    _assert_aggregates_kept(conn, sid, r, lines, "recorded costs sum to 0.01")
+    print("  ok  opencode upgrade: a truncated mirror leaves the stored aggregates and their "
+          "billed figure; session incomplete")
+
+
+def test_read_failing_part_way_never_replaces_stored_aggregates():
+    sid = "ses_" + "aggReadFails".ljust(26, "0")
+    conn, path, src = _oc_with_aggregates(sid)
+    r, lines = _with_read_failing(path, lambda: _oc_rerecord(conn, path, src))
+    _assert_aggregates_kept(conn, sid, r, lines, "read failed: OSError")
+    print("  ok  opencode upgrade: a read failing part-way leaves the stored aggregates; "
+          "session incomplete")
+
+
+def test_clean_mirror_replaces_stored_aggregates():
+    sid = "ses_" + "aggCleanRead".ljust(26, "0")
+    conn, path, src = _oc_with_aggregates(sid)
+    r, lines = _oc_rerecord(conn, path, src)
+    assert lines == [], lines
+    assert _ids(conn, sid) == [f"msg_{sid[4:]}_{k}" for k in range(3)], _ids(conn, sid)
+    assert _one(conn, "SELECT SUM(is_aggregate) FROM usage_events") == (0,)
+    head = json.loads(path.read_text().splitlines()[0])
+    assert r["cost_billed_usd"] == head["stats"]["cost_usd"] == 0.06, r
+    assert r["cost_complete"] == 1, r
+    print("  ok  opencode upgrade: a verified mirror replaces the aggregates; billed = header")
+
+
+def test_verified_empty_mirror_clears_the_session():
+    """Every assistant message undone: the mirror reconciles to no messages and $0, so
+    the stored events (per-message or aggregate) go and the row is written as zero —
+    not left holding the old figures, and not NULL."""
+    from sources.opencode import OpenCodeSource
+    sid = "ses_" + "allUndone".ljust(26, "0")
+    tmp, conn = Path(tempfile.mkdtemp()), _temp_db()
+    r, _ = _oc_recorded(conn, tmp, sid, dict(list(_THREE.items())[:2]))
+    assert (r["cost_billed_usd"], len(_ids(conn, sid))) == (0.03, 2), r
+    sid2 = "ses_" + "allUndoneAgg".ljust(26, "0")
+    conn2, path2, src2 = _oc_with_aggregates(sid2)
+    for c, s, (r, lines) in (
+            (conn, sid, _oc_rerecord(conn, _mirror(tmp / "mirror" / f"{sid}.jsonl", sid, {}),
+                                     OpenCodeSource(data_dir=tmp / "data",
+                                                    mirror_dir=tmp / "mirror"))),
+            (conn2, sid2, _oc_rerecord(conn2, _mirror(path2, sid2, {}), src2))):
+        assert lines == [] and _ids(c, s) == [], (lines, _ids(c, s))
+        got = (r["cost_billed_usd"], r["cost_usd"], r["cost_basis"], r["cost_complete"],
+               r["input_tokens"], r["output_tokens"])
+        assert got == (0.0, 0.0, "source", 1, 0, 0), got
+        assert _session_row(c, s, "cost_billed_usd", "cost_usd", "input_tokens",
+                            "output_tokens", "cache_read_tokens") == (0.0, 0.0, 0, 0, 0)
+    print("  ok  opencode: a verified empty mirror clears the session's events and writes $0")
+
+
+def test_unverified_empty_read_changes_nothing_stored():
+    """An unreadable mirror extracts nothing and verifies nothing: the stored events and
+    the billed figure stay (the session is flagged incomplete until a clean read)."""
+    sid = "ses_" + "unreadable".ljust(26, "0")
+    tmp, conn = Path(tempfile.mkdtemp()), _temp_db()
+    r, _ = _oc_recorded(conn, tmp, sid, dict(list(_THREE.items())[:2]))
+    before = _session_row(conn, sid, "cost_billed_usd", "cost_usd", "input_tokens")
+    assert before == (0.03, r["cost_usd"], 300) and r["cost_complete"] == 1, (before, r)
+    r, lines = _oc_rerecord(conn, tmp / "nonexistent.jsonl", _FakeAdapter("opencode", sid))
+    assert _ids(conn, sid) == [f"msg_{sid[4:]}_0", f"msg_{sid[4:]}_1"], _ids(conn, sid)
+    assert _session_row(conn, sid, "cost_billed_usd", "cost_usd", "input_tokens") == before
+    assert r["cost_complete"] == 0 and len(lines) == 1 and "read failed" in lines[0], (r, lines)
+    print("  ok  opencode: an unverified empty read keeps the stored events and figures")
 
 
 if __name__ == "__main__":

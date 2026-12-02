@@ -123,7 +123,10 @@ def replace_session_events(conn, session_id: str, events: list[UsageEvent], *,
 
     An empty list changes nothing: an extraction that found no usage (a transcript cut
     short, a format the extractor no longer reads) must not wipe events stored from an
-    earlier, fuller read.
+    earlier, fuller read. The one exception is an empty list passed with
+    `authoritative`: the caller has verified that the session now holds no usage at all
+    (an OpenCode undo removed every assistant message), so every stored row of this
+    session, aggregates included, is deleted.
 
     `authoritative` lifts the never-shrink rule for a source whose extraction is always
     the whole session (usage_extractors.AUTHORITATIVE — OpenCode, whose mirror is one
@@ -145,7 +148,9 @@ def replace_session_events(conn, session_id: str, events: list[UsageEvent], *,
               f"large to store (first: {bad[0]})", file=sys.stderr)
     seen = {ev.event_id for ev in events}
     events = storable
-    if events:
+    if authoritative and not seen:
+        conn.execute("DELETE FROM usage_events WHERE session_id = ?", (session_id,))
+    elif events:
         conn.execute("DELETE FROM usage_events WHERE session_id = ? AND is_aggregate = 1",
                      (session_id,))
         if authoritative:
@@ -204,7 +209,8 @@ def _round(usd: float | None) -> float | None:
     return None if usd is None else round(usd, 6)
 
 
-def rollup_session(conn, session_id: str, billing: dict, missing_events: int = 0) -> dict:
+def rollup_session(conn, session_id: str, billing: dict, missing_events: int = 0, *,
+                   empty_is_zero: bool = False) -> dict:
     """Recompute `session_id`'s figures from its stored usage events and write them onto
     its `sessions` row. Returns the values written ({} when it has no events).
 
@@ -237,7 +243,10 @@ def rollup_session(conn, session_id: str, billing: dict, missing_events: int = 0
     and a billed figure left over from an earlier pass would contradict the new cost.
 
     A session with no stored events is left untouched: zero tokens and a NULL cost would
-    overwrite figures an earlier pass wrote with a guess. And when no event could be
+    overwrite figures an earlier pass wrote with a guess — unless `empty_is_zero`, which
+    the caller passes only when the source verified that the session holds no usage (an
+    authoritative extraction that is complete and empty): then zero is the figure, and
+    the row is written with zero tokens and a cost, list and billed, of 0.0. And when no event could be
     priced (cost_usd would be NULL) on a row still labelled 'legacy', its cost_usd,
     cost_basis, cost_complete, cost_billed_usd and price_version are kept as they are:
     a NULL is no better a figure than the old one, and no row may lose a value it had.
@@ -259,7 +268,11 @@ def rollup_session(conn, session_id: str, billing: dict, missing_events: int = 0
         f"SUM(list_usd IS NULL AND {has_tokens}), SUM(source_usd IS NULL AND {has_tokens}) "
         "FROM usage_events WHERE session_id = ?", (session_id,)).fetchone()
     if not n:
-        return {}
+        if not empty_is_zero:
+            return {}
+        # Verified to hold no usage: every sum is a real zero, not an unknown.
+        inp = out = cache_read = cache_write = cache_1h = 0
+        list_sum = source_sum = 0.0
 
     # (model, output tokens over all events, over the main thread's, main-thread events)
     by_model = conn.execute(
@@ -349,8 +362,11 @@ def record_session(path: Path, adapter, conn, billing: dict | None = None) -> di
     events dated from the header (their price row is a guess). A source in
     usage_extractors.AUTHORITATIVE has its events stored with authoritative=True (see
     replace_session_events) only when the extraction is verified complete
-    (Extraction.complete); otherwise they are upserted without deleting anything, the
-    session is marked incomplete and one stderr line names the session and the reason. `billing` defaults to default_billing(adapter.name); an
+    (Extraction.complete) — a verified EMPTY extraction then clears the session and
+    rolls it up to zero tokens and a 0.0 cost. Otherwise the session is marked
+    incomplete, one stderr line names the session and the reason, and nothing stored is
+    lowered: what was read is upserted without deleting anything, or, if the session
+    still holds aggregate rows from an earlier release, its events are left untouched. `billing` defaults to default_billing(adapter.name); an
     unknown mode or cost provider raises ValueError before anything is written, so a bad
     config never leaves events replaced under a stale roll-up. Does not commit.
     """
@@ -397,15 +413,26 @@ def record_session(path: Path, adapter, conn, billing: dict | None = None) -> di
     skipped = (sum(1 for ev in events if not _storable(ev))
                + getattr(events, "skipped", 0) + undated)
     # A source in AUTHORITATIVE replaces its stored events outright only when the
-    # extractor verified this read is the whole session. Otherwise (a file cut short,
-    # an unparseable line, sums that do not match its own header) what was read is
-    # upserted, nothing is deleted, and the session is incomplete until a clean read.
+    # extractor verified this read is the whole session — even when that read is empty
+    # (every message undone): the session is then cleared and rolled up to zero.
+    # Otherwise (a file cut short, an unparseable line, sums that do not match its own
+    # header) the session is incomplete until a clean read, and its stored events are
+    # never lowered: what was read is upserted without deleting anything — or, when the
+    # session still holds whole-session aggregates from an earlier release, nothing is
+    # written at all, since any upsert deletes those aggregates and a partial read
+    # would then replace the session's whole recorded total with a part of it.
+    sid = header.session_id
     authoritative = adapter.name in getattr(usage_extractors, "AUTHORITATIVE", ())
     verified = authoritative and getattr(events, "complete", False)
     if authoritative and not verified:
         skipped += 1
-        print(f"  ! usage: {header.session_id}: {adapter.name} transcript not verified "
-              f"complete ({getattr(events, 'problem', '') or 'no verification'}); stored "
-              "events kept, session marked incomplete", file=sys.stderr)
-    replace_session_events(conn, header.session_id, events, authoritative=verified)
-    return rollup_session(conn, header.session_id, billing, missing_events=skipped)
+        print(f"  ! usage: {sid}: {adapter.name} transcript not verified complete "
+              f"({getattr(events, 'problem', '') or 'no verification'}); stored events "
+              "kept, session marked incomplete", file=sys.stderr)
+        if conn.execute("SELECT 1 FROM usage_events WHERE session_id = ? AND is_aggregate = 1 "
+                        "LIMIT 1", (sid,)).fetchone() is None:
+            replace_session_events(conn, sid, events)
+    else:
+        replace_session_events(conn, sid, events, authoritative=verified)
+    return rollup_session(conn, sid, billing, missing_events=skipped,
+                          empty_is_zero=verified and not events)
