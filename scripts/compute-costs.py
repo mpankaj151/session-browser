@@ -15,8 +15,9 @@ All the work per transcript is usage.record_session(): the source's extractor
 (usage_extractors.EXTRACTORS) reads its events, costs.price_event() prices each at the
 exact model id's dated list price, and the roll-up writes the session row — cost_usd
 (list price), cost_billed_usd and cost_basis (what was actually billed, and how that is
-known), cost_complete (0 when anything could not be priced). This script only walks the
-transcripts and reports.
+known), cost_complete (0 when anything could not be priced). How each source is billed
+comes from config.toml's [billing] tables (sbconfig.billing_for). This script only walks
+the transcripts and reports.
 
 Rules that keep the numbers honest:
   * A model pricing.json does not list by its exact id is never priced as a similar
@@ -24,9 +25,14 @@ Rules that keep the numbers honest:
     with one line per such model and how many events it has.
   * With no usable pricing table at all (pricing.json missing or unreadable) the pass
     does nothing: re-costing against an empty table would erase every stored figure.
+  * A source whose [billing] table names an unknown mode or cost provider is skipped
+    with one stderr line; its stored figures are kept and the other sources still run.
 
 Modes:
   (default)            every available source's live transcripts; `--source` limits it.
+                       Then every session with stored usage events but no live
+                       transcript is rolled up again from those events, so its billed
+                       figure and basis follow the current [billing] config.
   --legacy-from-vault  rows still labelled 'legacy' (a pre-v3 figure) whose transcript is
                        gone: re-costed from their raw-vault copy when one exists.
 
@@ -53,18 +59,40 @@ from sources.registry import build_source_registry  # noqa: E402
 from usage_extractors import EXTRACTORS  # noqa: E402
 
 
-def process(path: Path, adapter, conn) -> dict | None:
+def process(path: Path, adapter, conn, billing: dict | None = None) -> dict | None:
     """Cost one transcript: usage.record_session()'s values for its session, or None.
 
     None (or {}) means nothing was recorded: no pricing table to price with, no
     extractor for this source, a header that does not parse, no registry row for the
-    session, or no usage in the file. Billing is each source's default
-    (usage.default_billing) until per-source billing config exists. Does not commit;
-    main() commits after each file. Tests call it with a temp connection.
+    session, or no usage in the file. `billing` defaults to the source's configured
+    billing (sbconfig.billing_for). Does not commit; main() commits after each file.
+    Tests call it with a temp connection.
     """
     if not costs.load_pricing().get("models"):
         return None
-    return usage.record_session(path, adapter, conn)
+    return usage.record_session(path, adapter, conn, billing)
+
+
+def _billing(source: str, bad: set) -> dict | None:
+    """sbconfig.billing_for(source), or None when config gives the source an unknown mode
+    or cost provider — reported as one stderr line the first time per run (`bad` holds
+    the sources already reported), so the caller skips the source and moves on."""
+    try:
+        return sbconfig.billing_for(source)
+    except ValueError as e:
+        if source not in bad:
+            bad.add(source)
+            print(f"  ! {e}; {source} skipped, its stored costs kept", file=sys.stderr)
+        return None
+
+
+def _session_id(adapter, path: Path) -> str:
+    """The session id a transcript belongs to; its file stem when the adapter cannot
+    say (never raises — this only decides which sessions count as live)."""
+    try:
+        return adapter.session_id_for_path(path) or path.stem
+    except Exception:  # noqa: BLE001
+        return path.stem
 
 
 def _shown(r: dict) -> str:
@@ -113,7 +141,7 @@ def _spawned_subagents(path: Path) -> bool:
     return False
 
 
-def recost_legacy_from_vault(conn, registry: dict) -> int:
+def recost_legacy_from_vault(conn, registry: dict, bad: set | None = None) -> int:
     """Re-cost every 'legacy' row whose live transcript is gone from its raw-vault copy.
     Returns how many rows were re-costed.
 
@@ -124,7 +152,8 @@ def recost_legacy_from_vault(conn, registry: dict) -> int:
     Claude session whose copy shows a Task or Agent call is left marked incomplete.
     A row with a live transcript (the default pass's job), no vault copy, or a copy that
     yields no events keeps its legacy figure. The vault is walked once for the whole
-    pass, not once per row.
+    pass, not once per row. A source whose billing config is bad is skipped with one
+    stderr line (see _billing), however many rows it has.
 
     Each row is guarded on its own: a copy that cannot be read is one `  ! <sid>: <error>`
     stderr line, the row's uncommitted writes are rolled back (it keeps its previous
@@ -137,9 +166,13 @@ def recost_legacy_from_vault(conn, registry: dict) -> int:
     live: dict[str, set] = {}
     vault: dict | None = None
     done = 0
+    bad = set() if bad is None else bad
     for sid, source in rows:
         adapter = registry.get(source)
         if adapter is None or source not in EXTRACTORS:
+            continue
+        billing = _billing(source, bad)
+        if billing is None:
             continue
         try:
             if source not in live:
@@ -153,7 +186,7 @@ def recost_legacy_from_vault(conn, registry: dict) -> int:
                 continue
             # Read before the row is written, so no file is read inside its transaction.
             spawned = source == "claude" and _spawned_subagents(copy)
-            r = usage.record_session(copy, _AsSession(adapter, sid), conn)
+            r = usage.record_session(copy, _AsSession(adapter, sid), conn, billing)
             if r and spawned:
                 conn.execute("UPDATE sessions SET cost_complete = 0 WHERE session_id = ?",
                              (sid,))
@@ -163,6 +196,56 @@ def recost_legacy_from_vault(conn, registry: dict) -> int:
         except Exception as e:  # noqa: BLE001 — one bad copy must not end the pass
             # A failure after the row's events were replaced must not leave them
             # half-written for a later commit: undo this row, keep the others.
+            conn.rollback()
+            print(f"  ! {sid}: {e}", file=sys.stderr)
+    return done
+
+
+def relabel_without_transcript(conn, live: set, sources: list[str] | None,
+                               bad: set) -> int:
+    """Roll up again, from their stored usage events, the sessions that have events but
+    no live transcript, so a [billing] change reaches them too. Returns how many rows
+    changed basis.
+
+    The default pass re-records only sessions whose transcript it found (`live`, their
+    ids); a session whose CLI deleted its transcript would otherwise keep the basis and
+    billed figure of the config in force when it was last read, forever. Only a row whose
+    cost_basis differs from the one its source's billing now gives is rolled up
+    (usage.rollup_session; a 'legacy' row can still keep its figure there). A row with
+    no stored events is never touched: it keeps its 'legacy' figure. `sources` limits the
+    pass (`--source`); None means every source. A source with a bad billing config is
+    skipped (see _billing).
+
+    The stored events cannot say whether the last read of the transcript was whole, so
+    a row that was incomplete stays incomplete; and since nothing is re-priced, the row's
+    price_version is the one its events were priced with, not the current table's. Each
+    row is guarded and committed on its own, like the other passes.
+    """
+    rows = conn.execute(
+        "SELECT session_id, cli_source, cost_basis, cost_complete FROM sessions s "
+        "WHERE EXISTS (SELECT 1 FROM usage_events e WHERE e.session_id = s.session_id)"
+    ).fetchall()
+    done = 0
+    for sid, source, basis, complete in rows:
+        if sid in live or (sources is not None and source not in sources):
+            continue
+        billing = _billing(source, bad)
+        if billing is None:
+            continue
+        try:
+            if basis == usage.basis_of(billing):
+                continue
+            r = usage.rollup_session(conn, sid, billing,
+                                     missing_events=0 if complete == 1 else 1)
+            conn.execute(
+                "UPDATE sessions SET price_version = (SELECT MAX(price_version) FROM "
+                "usage_events WHERE session_id = ?) WHERE session_id = ? "
+                "AND cost_basis != 'legacy'", (sid, sid))
+            conn.commit()
+            # Counted only when the basis moved: a 'legacy' row that kept its figure
+            # is looked at again every run and is not news.
+            done += r.get("cost_basis") != basis
+        except Exception as e:  # noqa: BLE001 — one bad row must not end the pass
             conn.rollback()
             print(f"  ! {sid}: {e}", file=sys.stderr)
     return done
@@ -230,7 +313,7 @@ def main() -> None:
         registry = build_source_registry()
         if args.source:
             registry = {k: v for k, v in registry.items() if k == args.source}
-        n = recost_legacy_from_vault(conn, registry)
+        n = recost_legacy_from_vault(conn, registry, set())
         conn.commit()
         left = conn.execute(
             "SELECT COUNT(*) FROM sessions WHERE cost_basis = 'legacy'").fetchone()[0]
@@ -242,14 +325,22 @@ def main() -> None:
     if args.source:
         registry = {k: v for k, v in registry.items() if k == args.source}
     recorded = incomplete = 0
+    bad: set = set()
+    live: set = set()
     for name, adapter in registry.items():
         if name not in EXTRACTORS:
             continue
         files = list(adapter.discover())
+        # Every transcript found is live, costed or not: the relabel pass below leaves
+        # its session to this loop (and to the next run, if it failed here).
+        live.update(_session_id(adapter, p) for p in files)
+        billing = _billing(name, bad)
+        if billing is None:
+            continue
         print(f"[{name}] {len(files)} files")
         for path in files:
             try:
-                r = process(path, adapter, conn)
+                r = process(path, adapter, conn, billing)
                 # Commit before the next file is read, so its parsing never runs inside
                 # this one's write transaction (a no-op when nothing was written).
                 conn.commit()
@@ -265,9 +356,13 @@ def main() -> None:
                 # so the session keeps its previous events and figures.
                 conn.rollback()
                 print(f"  ! {path.name}: {e}", file=sys.stderr)
+    relabelled = relabel_without_transcript(
+        conn, live, [args.source] if args.source else None, bad)
     unpriced = _unpriced_models(conn, [n for n in registry if n in EXTRACTORS])
     conn.close()
     print(f"Sessions recorded: {recorded}, incomplete: {incomplete}.")
+    if relabelled:
+        print(f"Sessions without a transcript re-billed from stored events: {relabelled}.")
     for model, count in unpriced:
         print(f"  ? unpriced model '{model}': {count} event(s) — add its exact id to "
               "pricing.json if it has a public list price")

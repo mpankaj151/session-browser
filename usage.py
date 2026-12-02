@@ -26,6 +26,8 @@ from dataclasses import asdict, dataclass, fields
 from datetime import datetime, timezone
 from pathlib import Path
 
+import sbconfig
+
 
 @dataclass
 class UsageEvent:
@@ -170,15 +172,6 @@ def replace_session_events(conn, session_id: str, events: list[UsageEvent], *,
                         (session_id,)).fetchone()[0]
 
 
-def default_billing(source: str) -> dict:
-    """How a CLI's usage is billed when config says nothing: OpenCode runs on metered API
-    keys and records each message's cost itself, so its own figure is the billed one;
-    every other CLI runs under a flat subscription, where nothing is billed per session."""
-    if source == "opencode":
-        return {"mode": "api", "cost_provider": "source"}
-    return {"mode": "subscription", "cost_provider": "computed"}
-
-
 def _billed(billing: dict, cost_usd: float | None,
             source_usd: float | None) -> tuple[float | None, str]:
     """(cost_billed_usd, cost_basis) for a session under `billing`:
@@ -201,6 +194,13 @@ def _billed(billing: dict, cost_usd: float | None,
     if mode == "api" and provider == "source":
         return source_usd, "source"
     raise ValueError(f"unknown billing {billing!r}")
+
+
+def basis_of(billing: dict) -> str:
+    """The cost_basis a rolled-up session takes under `billing` (see _billed); raises
+    ValueError for a billing _billed() rejects. A 'legacy' row can still keep its label
+    (see rollup_session)."""
+    return _billed(billing, None, None)[1]
 
 
 def _round(usd: float | None) -> float | None:
@@ -250,7 +250,10 @@ def rollup_session(conn, session_id: str, billing: dict, missing_events: int = 0
     priced (cost_usd would be NULL) on a row still labelled 'legacy', its cost_usd,
     cost_basis, cost_complete, cost_billed_usd and price_version are kept as they are:
     a NULL is no better a figure than the old one, and no row may lose a value it had.
-    Its tokens, models, premium_requests and cost_computed_at are still written. Likewise models_used and
+    The exception is source billing (api / source) with any event carrying a recorded
+    cost (source_usd): that recorded cost is the billed figure, so the row takes it and
+    basis 'source' even though nothing was list-priced. Its tokens, models,
+    premium_requests and cost_computed_at are still written. Likewise models_used and
     model_used are kept when no event names a model; the returned dict then holds the
     kept values, so it always matches the row. Returns {} as well when there is no
     `sessions` row to write to. Does not commit.
@@ -318,10 +321,13 @@ def rollup_session(conn, session_id: str, billing: dict, missing_events: int = 0
             timespec="milliseconds").replace("+00:00", "Z"),
         "cost_billed_usd": billed, "cost_basis": basis,
     }
-    # :keep_cost is 1 when nothing was priced and the row is still 'legacy'; each cost
-    # column then keeps its stored value (the five are written, or kept, together).
+    # :keep_legacy is 1 when there is no new figure to offer — nothing was list-priced
+    # and, under source billing, no event recorded a cost either; a row still labelled
+    # 'legacy' then keeps each cost column's stored value (the five are written, or kept,
+    # together).
+    keep_legacy = cost_usd is None and not (basis == "source" and billed is not None)
     cost_cols = ("cost_usd", "cost_complete", "price_version", "cost_billed_usd", "cost_basis")
-    keep = ("CASE WHEN :cost_usd IS NULL AND cost_basis = 'legacy' "
+    keep = ("CASE WHEN :keep_legacy AND cost_basis = 'legacy' "
             "THEN {col} ELSE :{col} END")
     conn.execute(
         "UPDATE sessions SET input_tokens = :input_tokens, output_tokens = :output_tokens, "
@@ -334,7 +340,7 @@ def rollup_session(conn, session_id: str, billing: dict, missing_events: int = 0
         "cost_computed_at = :cost_computed_at, "
         + ", ".join(f"{c} = {keep.format(col=c)}" for c in cost_cols)
         + " WHERE session_id = :session_id",
-        {**values, "session_id": session_id})
+        {**values, "session_id": session_id, "keep_legacy": int(keep_legacy)})
     row = conn.execute(
         f"SELECT models_used, model_used, {', '.join(cost_cols)} FROM sessions "
         "WHERE session_id = ?", (session_id,)).fetchone()
@@ -366,11 +372,13 @@ def record_session(path: Path, adapter, conn, billing: dict | None = None) -> di
     rolls it up to zero tokens and a 0.0 cost. Otherwise the session is marked
     incomplete, one stderr line names the session and the reason, and nothing stored is
     lowered: what was read is upserted without deleting anything, or, if the session
-    still holds aggregate rows from an earlier release, its events are left untouched. `billing` defaults to default_billing(adapter.name); an
-    unknown mode or cost provider raises ValueError before anything is written, so a bad
-    config never leaves events replaced under a stale roll-up. Does not commit.
+    still holds aggregate rows from an earlier release, its events are left untouched.
+    `billing` defaults to sbconfig.billing_for(adapter.name) — the [billing] config, for
+    the nightly pass and the hooks' and watcher's record_session_safely alike; an unknown
+    mode or cost provider raises ValueError before anything is written, so a bad config
+    never leaves events replaced under a stale roll-up. Does not commit.
     """
-    billing = billing if billing is not None else default_billing(adapter.name)
+    billing = billing if billing is not None else sbconfig.billing_for(adapter.name)
     _billed(billing, None, None)      # validate now; raises ValueError
     try:
         # Imported here so this module works (and its tests run) without the extractor

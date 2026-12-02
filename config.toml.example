@@ -116,11 +116,27 @@ archive_dir = "~/claude-reasoning-archive"
 # "subscription" mode the per-session dollar figure is treated as a NOTIONAL
 # API-equivalent (what it *would* cost on the API) — useful as a usage/intensity
 # signal, but you are not billed per token. Set mode="api" if you actually pay
-# per token.
-[billing]
-mode        = "subscription"   # subscription | api
+# per token, mode="free" if nothing is paid (local or free models).
+# [billing] is the default for every CLI; a [billing.<cli>] table (claude, codex,
+# copilot, opencode) overrides it for that one CLI, key by key. cost_provider
+# (api mode only) says where the billed figure comes from: "computed" = tokens
+# at list price from pricing.json (the default), "source" = the cost the CLI
+# recorded itself. An unknown mode or cost_provider skips that CLI's cost pass
+# with one error line.
+[billing]                       # default for any source without its own table
+mode        = "subscription"    # subscription | api | free
 plan        = "Claude Max 5x"
-monthly_usd = 100              # flat monthly price of the plan (for context)
+monthly_usd = 100
+
+[billing.opencode]
+mode          = "api"
+plan          = ""
+cost_provider = "source"        # OpenCode records its own per-message cost
+
+# [billing.codex]
+# mode = "subscription"
+# plan = "ChatGPT Plus"
+# monthly_usd = 20
 
 # --- Embeddings / semantic search --------------------------------------------
 # Default backend is numpy brute-force cosine over BLOB embeddings (no native

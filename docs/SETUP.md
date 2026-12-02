@@ -89,6 +89,57 @@ sb ui        # http://127.0.0.1:7655
 sb stats     # terminal usage report
 ```
 
+### Billing per CLI
+
+Token counts are facts; whether a dollar figure is money you paid depends on how
+each CLI is billed. `[billing]` in `config.toml` is the default for every CLI, and a
+`[billing.<cli>]` table (`claude`, `codex`, `copilot`, `opencode`) overrides it for
+one CLI, key by key:
+
+| key | values |
+|---|---|
+| `mode` | `subscription` (flat plan: the figure is a `≈` list-price equivalent, nothing billed per session), `api` (pay per token: the figure is billed), `free` (local or free models: billed $0) |
+| `plan`, `monthly_usd` | the plan's name and monthly price, for display |
+| `cost_provider` | in `api` mode, where the billed figure comes from: `computed` (tokens at list price from `pricing.json`, the default) or `source` (the cost the CLI recorded itself — OpenCode does, per message) |
+
+With no billing settings at all, OpenCode already shows the cost OpenCode
+recorded: `config.toml.example` ships `[billing.opencode] mode = "api",
+cost_provider = "source"`, and a `config.toml` that has only the flat `[billing]`
+table (or none) keeps it. Every other CLI takes the flat `[billing]` table.
+
+A personal laptop — Claude Code on a subscription, OpenCode on local or free
+models:
+
+```toml
+[billing]
+mode        = "subscription"
+plan        = "Claude Max 5x"
+monthly_usd = 100
+
+[billing.opencode]
+mode = "free"
+```
+
+A work laptop — OpenCode routed through a gateway with the cost recorded by
+OpenCode, and Codex on a ChatGPT subscription:
+
+```toml
+[billing.opencode]
+mode          = "api"
+plan          = "<gateway>"
+cost_provider = "source"
+
+[billing.codex]
+mode        = "subscription"
+plan        = "ChatGPT Business"
+monthly_usd = 30
+```
+
+The nightly cost pass applies a change to every session, including those whose
+transcript the CLI has since deleted (re-billed from their stored usage events).
+An unknown `mode` or `cost_provider` skips that one CLI's cost pass with one error
+line naming the table and the allowed values; its stored figures are kept.
+
 ## 5. Background jobs on Linux (systemd --user)
 
 `install.sh` installs the two background jobs itself: launchd agents on macOS,

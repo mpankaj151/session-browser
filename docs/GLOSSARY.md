@@ -73,9 +73,9 @@ each term. Terms are grouped by theme; **bold** marks the defined term.
 - **Cost basis** — where a session's billed figure comes from: `subscription` (nothing
   billed per session), `source` (the CLI's own recorded cost), `list-price`, `free`, or
   `legacy` (a figure from before per-event pricing, kept until it is re-costed).
-  `list-price` and `free` are set by per-source billing, which arrives in a later
-  release; until then nothing writes them. `cost_complete` is 0 when any event could
-  not be priced.
+  Which one a session gets is set per CLI by config.toml's `[billing]` table and its
+  `[billing.<cli>]` overrides (see docs/SETUP.md, "Billing per CLI"). `cost_complete`
+  is 0 when any event could not be priced.
 - **Pricing tier** — one price row in `pricing.json`: the per-million-token prices for a
   model, listed under its exact id and in force from a dated `from` day. A few models
   split a row into prompt-size tiers, chosen per request.

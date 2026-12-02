@@ -323,13 +323,6 @@ def test_billing_basis_matrix():
     print("  ok  roll-up: billed figure and cost basis follow the billing mode")
 
 
-def test_default_billing():
-    assert usage.default_billing("opencode") == {"mode": "api", "cost_provider": "source"}
-    for src in ("claude", "codex", "copilot"):
-        assert usage.default_billing(src) == {"mode": "subscription", "cost_provider": "computed"}
-    print("  ok  default_billing: OpenCode bills from its own record, the rest are subscriptions")
-
-
 def test_rollup_with_no_events_leaves_row_alone():
     """A session with no stored events has nothing to roll up: writing zero tokens and a
     NULL cost over a figure an earlier pass wrote would lose a value the row had."""
@@ -3467,7 +3460,7 @@ def test_opencode_stored_aggregates_give_way_to_message_events():
                       cache_write_5m_tokens=t.get("cache_write", 0), source_usd=t["cost"])
            for m, t in models.items()]
     usage.replace_session_events(conn, sid, old)
-    before = usage.rollup_session(conn, sid, usage.default_billing("opencode"))
+    before = usage.rollup_session(conn, sid, sbconfig.billing_for("opencode"))
     r = usage.record_session(path, src, conn)
     assert _ids(conn, sid) == [f"msg_{sid[4:]}_0", f"msg_{sid[4:]}_1"], _ids(conn, sid)
     assert _one(conn, "SELECT SUM(is_aggregate) FROM usage_events") == (0,)
@@ -3784,7 +3777,7 @@ def _oc_with_aggregates(sid: str):
                    output_tokens=t["output"] + t.get("reasoning", 0),
                    cache_read_tokens=t.get("cache_read", 0), source_usd=t["cost"])
         for m, t in _THREE.items()])
-    r = usage.rollup_session(conn, sid, usage.default_billing("opencode"))
+    r = usage.rollup_session(conn, sid, sbconfig.billing_for("opencode"))
     assert r["cost_billed_usd"] == 0.06, r
     return conn, path, src
 
@@ -3921,6 +3914,341 @@ def test_coalescing_sources_extractors_read_only_their_own_file():
     assert len(seen) > 1 and os.path.abspath(main) in seen, seen     # the control
     assert "claude" not in usage._COALESCE_SOURCES
     print("  ok  coalescing sources: codex, copilot and opencode extractors read only `path`")
+
+
+# --- Task 8: per-source billing ---
+def _cfg(text: str | None) -> dict:
+    """The config sbconfig would load from a config.toml holding `text` (None: no
+    config.toml at all), layered over the committed config.toml.example."""
+    path = Path(tempfile.mkdtemp()) / "config.toml"
+    if text is not None:
+        path.write_text(text)
+    return sbconfig.load_config(path, _REPO / "config.toml.example")
+
+
+# Billing in every test of this suite follows the committed defaults, never the
+# config.toml of the machine running it (record_session with billing=None reads it).
+sbconfig.CONFIG["billing"] = _cfg(None)["billing"]
+
+
+def _with_billing(text: str | None, fn):
+    """Run fn() with sbconfig's [billing] as config.toml `text` layered over the example."""
+    saved = sbconfig.CONFIG.get("billing")
+    sbconfig.CONFIG["billing"] = _cfg(text).get("billing", {})
+    try:
+        return fn()
+    finally:
+        sbconfig.CONFIG["billing"] = saved
+
+
+_OLD_FLAT = '[billing]\nmode = "subscription"\nplan = "Claude Max 5x"\nmonthly_usd = 100\n'
+_OC_SOURCE = {"mode": "api", "plan": "", "cost_provider": "source"}
+
+
+def _billing_of(cfg, source, *keys):
+    b = sbconfig.billing_for(source, cfg)
+    return {k: b[k] for k in keys} if keys else b
+
+
+def test_billing_for_layers_source_over_default():
+    cfg = _cfg(None)
+    assert sbconfig.BILLING_MODES == ("subscription", "api", "free")
+    assert sbconfig.billing_for("claude", cfg) == {
+        "mode": "subscription", "plan": "Claude Max 5x", "monthly_usd": 100,
+        "cost_provider": "computed"}
+    oc = sbconfig.billing_for("opencode", cfg)
+    assert oc["mode"] == "api" and oc["cost_provider"] == "source", oc
+    assert set(oc) == {"mode", "plan", "monthly_usd", "cost_provider"}, oc
+    # With no argument it reads sbconfig.CONFIG — the committed defaults in this suite.
+    assert sbconfig.billing_for("opencode")["cost_provider"] == "source"
+    assert sbconfig.billing_for("codex") == sbconfig.billing_for("claude", cfg)
+    print("  ok  billing_for: [billing.<source>] layered over the flat [billing] default")
+
+
+def test_legacy_flat_billing_config_still_works():
+    """The three config.toml shapes a machine can have from before per-source billing.
+    In each, OpenCode stays api/source (its recorded cost is the billed figure) because
+    the example's [billing.opencode] survives the layering, and every other source takes
+    the user's flat mode."""
+    for label, text in (("no [billing] table", '[enrichment]\nprovider = "auto"\n'),
+                        ("old flat table", _OLD_FLAT),
+                        ("portability's pre-plan config", '[billing]\nmode = "subscription"\n'
+                         'plan = "ChatGPT Business"\nmonthly_usd = 30\n')):
+        cfg = _cfg(text)
+        assert _billing_of(cfg, "opencode", *_OC_SOURCE) == _OC_SOURCE, (label, cfg["billing"])
+        for src in ("claude", "codex", "copilot"):
+            b = sbconfig.billing_for(src, cfg)
+            assert (b["mode"], b["cost_provider"]) == ("subscription", "computed"), (label, src, b)
+    assert sbconfig.billing_for("codex", _cfg(_OLD_FLAT)) == {
+        "mode": "subscription", "plan": "Claude Max 5x", "monthly_usd": 100,
+        "cost_provider": "computed"}
+    # How the loader merges: the user's flat keys replace the example's flat keys, and the
+    # example's [billing.opencode] sub-table survives a [billing] table that does not name it.
+    merged = _cfg(_OLD_FLAT.replace('"subscription"', '"api"'))["billing"]
+    assert merged["mode"] == "api" and merged["opencode"]["cost_provider"] == "source", merged
+    # The old flat table with mode = "api": the user's mode is the default for every source
+    # without its own table; OpenCode keeps its own.
+    cfg = _cfg(_OLD_FLAT.replace('"subscription"', '"api"'))
+    for src in ("claude", "codex", "copilot"):
+        b = sbconfig.billing_for(src, cfg)
+        assert (b["mode"], b["cost_provider"], b["plan"]) == ("api", "computed", "Claude Max 5x"), (src, b)
+    assert _billing_of(cfg, "opencode", *_OC_SOURCE) == _OC_SOURCE
+    # A user's own [billing.opencode] overrides only the keys it names.
+    cfg = _cfg(_OLD_FLAT + '[billing.opencode]\nplan = "Portkey"\n')
+    assert _billing_of(cfg, "opencode", "mode", "plan", "cost_provider") == {
+        "mode": "api", "plan": "Portkey", "cost_provider": "source"}
+    cfg = _cfg(_OLD_FLAT + '[billing.opencode]\nmode = "free"\n')
+    assert sbconfig.billing_for("opencode", cfg)["mode"] == "free"
+    cfg = _cfg(_OLD_FLAT + '[billing.opencode]\ncost_provider = "computed"\n')
+    assert _billing_of(cfg, "opencode", "mode", "cost_provider") == {
+        "mode": "api", "cost_provider": "computed"}
+    # The work-laptop shape from docs/SETUP.md.
+    cfg = _cfg(_OLD_FLAT + '[billing.opencode]\nmode = "api"\nplan = "Portkey"\n'
+               'cost_provider = "source"\n\n[billing.codex]\nmode = "subscription"\n'
+               'plan = "ChatGPT Business"\nmonthly_usd = 30\n')
+    assert sbconfig.billing_for("codex", cfg) == {
+        "mode": "subscription", "plan": "ChatGPT Business", "monthly_usd": 30,
+        "cost_provider": "computed"}
+    assert sbconfig.billing_for("claude", cfg)["plan"] == "Claude Max 5x"
+    print("  ok  billing_for: no table / old flat table / flat api — OpenCode stays api+source")
+
+
+def test_unknown_billing_mode_is_loud():
+    cfg = _cfg(_OLD_FLAT + '[billing.codex]\nmode = "prepaid"\n')
+    try:
+        sbconfig.billing_for("codex", cfg)
+        raise AssertionError("no ValueError for mode = 'prepaid'")
+    except ValueError as e:
+        assert "codex" in str(e) and "subscription | api | free" in str(e), str(e)
+    assert sbconfig.billing_for("claude", cfg)["mode"] == "subscription"    # others unaffected
+    cfg = _cfg(_OLD_FLAT + '[billing.codex]\nmode = "api"\ncost_provider = "gateway"\n')
+    try:
+        sbconfig.billing_for("codex", cfg)
+        raise AssertionError("no ValueError for cost_provider = 'gateway'")
+    except ValueError as e:
+        assert "codex" in str(e) and "computed | source" in str(e), str(e)
+    # A bad flat mode names the source asked about, too.
+    try:
+        sbconfig.billing_for("copilot", _cfg('[billing]\nmode = "metered"\n'))
+        raise AssertionError("no ValueError for a bad flat mode")
+    except ValueError as e:
+        assert "copilot" in str(e) and "subscription | api | free" in str(e), str(e)
+    # sbconfig itself imports cleanly with a bad billing table: validation is per call.
+    home = Path(tempfile.mkdtemp())
+    (home / "config.toml").write_text('[billing.codex]\nmode = "prepaid"\n')
+    env = {**os.environ, "SB_CONFIG": str(home / "config.toml")}
+    p = subprocess.run([sys.executable, "-c", "import sbconfig; print(sbconfig.cost_is_notional"
+                        "('codex'), sbconfig.cost_is_notional('claude'))"],
+                       cwd=_REPO, env=env, capture_output=True, text=True, timeout=60)
+    assert p.returncode == 0 and p.stdout.split() == ["True", "True"], p.stdout + p.stderr
+    print("  ok  billing_for: unknown mode / cost provider -> ValueError naming source and values")
+
+
+def test_cost_is_notional_per_source():
+    def notional(text, *sources):
+        return _with_billing(text, lambda: [sbconfig.cost_is_notional(s) for s in sources]
+                             + [sbconfig.cost_is_notional()])
+    # The old flat subscription: every subscription source is notional, OpenCode is not,
+    # and a total over the enabled sources is notional (as COST_IS_NOTIONAL was).
+    assert notional(_OLD_FLAT, "claude", "codex", "opencode") == [True, True, False, True]
+    # The old flat api: nothing is notional, as before.
+    assert notional(_OLD_FLAT.replace('"subscription"', '"api"'),
+                    "claude", "opencode") == [False, False, False]
+    assert notional(_OLD_FLAT + '[billing.codex]\nmode = "free"\n', "codex") == [True, True]
+    assert notional(_OLD_FLAT + '[billing.codex]\nmode = "prepaid"\n', "codex") == [True, True]
+    b = _with_billing(_OLD_FLAT + '[billing.codex]\nmode = "prepaid"\n',
+                      lambda: sbconfig.billing_shown("codex"))
+    assert b["mode"] is None and "prepaid" in b["error"], b
+    print("  ok  cost_is_notional: per source from billing_for; a bad table reads as notional")
+
+
+def test_record_session_uses_configured_billing():
+    """billing=None takes sbconfig.billing_for(adapter.name) — on the nightly path and
+    on the hooks' and watcher's record_session_safely alike."""
+    conn = _db_with_session()
+    r = _with_billing(_OLD_FLAT + '[billing.claude]\nmode = "api"\n', lambda: _with_extractors(
+        {"claude": _one_event}, lambda: usage.record_session(Path("/t/s1.jsonl"),
+                                                             _FakeAdapter("claude"), conn)))
+    assert (r["cost_usd"], r["cost_billed_usd"], r["cost_basis"]) == (20.0, 20.0, "list-price"), r
+    db = _committed_db("s1")
+    got = _with_billing(_OLD_FLAT + '[billing.claude]\nmode = "api"\n', lambda: _safely(
+        db, Path("/t/s1.jsonl"), _FakeAdapter("claude", "s1"), {"claude": _one_event}))
+    assert got == ("priced", ""), got
+    c = sqlite3.connect(db)
+    assert c.execute("SELECT cost_billed_usd, cost_basis FROM sessions").fetchone() == (20.0, "list-price")
+    c.close()
+    got = _with_billing(_OLD_FLAT + '[billing.claude]\nmode = "free"\n', lambda: _safely(
+        db, Path("/t/s1.jsonl"), _FakeAdapter("claude", "s1"), {"claude": _one_event}, force=True))
+    assert got == ("priced", ""), got
+    c = sqlite3.connect(db)
+    assert c.execute("SELECT cost_billed_usd, cost_basis FROM sessions").fetchone() == (0.0, "free")
+    c.close()
+    # A bad billing table on the hook path: one [usage] line naming the source, no raise,
+    # and the row keeps what it had.
+    r, err = _with_billing(_OLD_FLAT + '[billing.claude]\nmode = "prepaid"\n', lambda: _safely(
+        db, Path("/t/s1.jsonl"), _FakeAdapter("claude", "s1"), {"claude": _one_event}, force=True))
+    assert r == "error" and len(err.splitlines()) == 1 and err.startswith("[usage] "), (r, err)
+    assert "claude" in err and "subscription | api | free" in err, err
+    c = sqlite3.connect(db)
+    assert c.execute("SELECT cost_billed_usd, cost_basis FROM sessions").fetchone() == (0.0, "free")
+    c.close()
+    print("  ok  record_session / record_session_safely: billing=None follows the config")
+
+
+class _NamedLoopAdapter(_LoopAdapter):
+    def __init__(self, name, paths=()):
+        super().__init__(paths)
+        self.name = name
+
+
+def test_compute_costs_skips_a_source_with_bad_billing():
+    """[billing.codex] mode = "prepaid": one stderr line naming codex and the allowed
+    modes, codex left as it was (its transcript-less rows too), every other source
+    costed, and main() returns normally (exit 0)."""
+    db = _committed_db("s1")
+    c = indexer.connect(db)
+    c.executemany("INSERT INTO sessions (session_id, cli_source) VALUES (?, 'codex')",
+                  [("x1",), ("x2",), ("gone",)])
+    usage.replace_session_events(c, "gone", [_stored("g1", "claude-opus-5-5", "gone", output_tokens=M)])
+    usage.rollup_session(c, "gone", _SUBSCRIPTION)
+    c.commit()
+    c.close()
+
+    def codex_event(path, sid):
+        return [UsageEvent(event_id=f"{sid}-e1", session_id=sid, cli_source="codex",
+                           ts="2026-11-29T10:00:00Z", model="claude-opus-5-5", output_tokens=M)]
+    registry = {"claude": _NamedLoopAdapter("claude", [Path("/t/s1.jsonl")]),
+                "codex": _NamedLoopAdapter("codex", [Path("/t/x1.jsonl"), Path("/t/x2.jsonl")])}
+    out, err = _with_billing(_OLD_FLAT + '[billing.codex]\nmode = "prepaid"\n', lambda: _run_cost_pass(
+        db, registry, {"claude": _one_event, "codex": codex_event}))
+    assert len(err.splitlines()) == 1, err
+    assert "codex" in err and "subscription | api | free" in err and "Traceback" not in err, err
+    assert "Sessions recorded: 1" in out, out
+    c = sqlite3.connect(db)
+    got = {r[0]: r[1:] for r in c.execute("SELECT session_id, cost_usd, cost_basis FROM sessions")}
+    assert got == {"s1": (20.0, "subscription"), "x1": (None, None), "x2": (None, None),
+                   "gone": (20.0, "subscription")}, got
+    c.close()
+    # The vault pass resolves billing once per source too: one line, no row touched.
+    c = indexer.connect(db)
+    c.execute("UPDATE sessions SET cost_usd = 1.5, cost_basis = 'legacy' WHERE cli_source = 'codex'")
+    c.commit()
+    err = io.StringIO()
+    with redirect_stderr(err):
+        n = _with_billing(_OLD_FLAT + '[billing.codex]\nmode = "prepaid"\n',
+                          lambda: cc.recost_legacy_from_vault(c, {"codex": _NamedLoopAdapter("codex")}))
+    assert n == 0 and len(err.getvalue().splitlines()) == 1 and "codex" in err.getvalue(), err.getvalue()
+    c.close()
+    print("  ok  compute-costs: a bad [billing.<source>] skips that source with one line, exit 0")
+
+
+def _transcriptless_db() -> str:
+    """A registry with stored events and no transcript for: an OpenCode session billed
+    from its recorded cost ("oc"), a complete Claude session ("c1"), an incomplete one
+    ("c2"); and a legacy Claude row with no events at all ("old")."""
+    db = _committed_db("c1", "c2", "old", "live")
+    c = indexer.connect(db)
+    c.execute("INSERT INTO sessions (session_id, cli_source) VALUES ('oc', 'opencode')")
+    usage.replace_session_events(c, "oc", [
+        UsageEvent(event_id=f"oc-{k}", session_id="oc", cli_source="opencode",
+                   ts="2026-11-29T10:00:00Z", model="portkey/glm-5.1", output_tokens=100,
+                   source_usd=usd, price_version="2026-01-01")
+        for k, usd in enumerate((0.0185, 0.0215))])
+    usage.rollup_session(c, "oc", sbconfig.billing_for("opencode"))
+    for sid in ("c1", "c2"):
+        ev = _stored(f"{sid}-e", "claude-opus-5-5", sid, output_tokens=M)
+        ev.price_version = "2026-01-01"
+        usage.replace_session_events(c, sid, [ev])
+        usage.rollup_session(c, sid, _SUBSCRIPTION, missing_events=sid == "c2")
+    c.execute("UPDATE sessions SET cost_usd = 3.0, cost_basis = 'legacy', price_version = 'v1' "
+              "WHERE session_id = 'old'")
+    c.commit()
+    c.close()
+    return db
+
+
+def _rows(db: str) -> dict:
+    c = sqlite3.connect(db)
+    try:
+        return {r[0]: r[1:] for r in c.execute(
+            "SELECT session_id, cost_usd, cost_billed_usd, cost_basis, cost_complete, "
+            "price_version FROM sessions ORDER BY session_id")}
+    finally:
+        c.close()
+
+
+def _run_one_source(db_path: str, registry: dict, extractors: dict, source: str):
+    """_run_cost_pass() with `--source <source>` on the command line."""
+    real = cc.argparse.ArgumentParser.parse_args
+
+    def parse_args(self, args=None, namespace=None):
+        return real(self, ["--source", source], namespace)
+    cc.argparse.ArgumentParser.parse_args = parse_args
+    try:
+        return _run_cost_pass(db_path, registry, extractors)
+    finally:
+        cc.argparse.ArgumentParser.parse_args = real
+
+
+def test_compute_costs_relabels_sessions_without_a_transcript():
+    db = _transcriptless_db()
+    registry = {"claude": _NamedLoopAdapter("claude", [Path("/t/live.jsonl")])}
+    before = _rows(db)
+    assert before["oc"][:4] == (None, 0.04, "source", 0), before   # glm: no list price
+    assert before["c1"][1:4] == (None, "subscription", 1) and before["c2"][3] == 0, before
+
+    def run(text):
+        return _with_billing(text, lambda: _run_cost_pass(db, registry, {"claude": _one_event}))
+    out, err = run(_OLD_FLAT)
+    assert err == "", err
+    same = _rows(db)
+    assert {k: v for k, v in same.items() if k != "live"} == {
+        k: v for k, v in before.items() if k != "live"}, same
+    out, err = run(_OLD_FLAT + '[billing.claude]\nmode = "api"\n')
+    assert err == "", err
+    flipped = _rows(db)
+    assert flipped["c1"] == (20.0, 20.0, "list-price", 1, "2026-01-01"), flipped
+    assert flipped["c2"] == (20.0, 20.0, "list-price", 0, "2026-01-01"), flipped   # stays incomplete
+    assert flipped["oc"] == before["oc"] and flipped["old"] == before["old"], flipped
+    assert flipped["live"][1:3] == (20.0, "list-price"), flipped     # the main loop's own row
+    out, err = run(_OLD_FLAT)
+    back = _rows(db)
+    assert back["c1"] == (20.0, None, "subscription", 1, "2026-01-01"), back
+    assert back["c2"] == (20.0, None, "subscription", 0, "2026-01-01"), back
+    assert back["oc"] == before["oc"] and back["old"] == (3.0, None, "legacy", None, "v1"), back
+    # --source limits the relabel pass to that source.
+    _with_billing(_OLD_FLAT + '[billing.claude]\nmode = "api"\n', lambda: _run_one_source(
+        db, registry, {"claude": _one_event}, "opencode"))
+    assert _rows(db)["c1"][2] == "subscription", _rows(db)
+    print("  ok  compute-costs: transcript-less sessions follow the billing config from stored events")
+
+
+def test_keep_legacy_yields_to_a_recorded_source_cost():
+    """Under api/source a legacy row whose events carry a recorded cost but no list price
+    takes that recorded cost and basis 'source'; with no recorded cost either, or under a
+    billing that does not bill from the source, it keeps its legacy figure."""
+    def legacy_row(sid, source_usd):
+        conn = _db_with_session(sid, "opencode")
+        conn.execute("UPDATE sessions SET cost_usd = 0.5, cost_basis = 'legacy', "
+                     "price_version = 'v1' WHERE session_id = ?", (sid,))
+        usage.replace_session_events(conn, sid, [UsageEvent(
+            event_id=f"{sid}-1", session_id=sid, cli_source="opencode",
+            ts="2026-11-29T10:00:00Z", model="portkey/glm-5.1", output_tokens=100,
+            source_usd=source_usd)])
+        return conn
+    oc = {"mode": "api", "cost_provider": "source"}
+    conn = legacy_row("a", 0.0185)
+    r = usage.rollup_session(conn, "a", oc)
+    assert (r["cost_billed_usd"], r["cost_basis"]) == (0.0185, "source"), r
+    assert _session_row(conn, "a", "cost_usd", "cost_billed_usd", "cost_basis") == (None, 0.0185, "source")
+    conn = legacy_row("b", None)
+    r = usage.rollup_session(conn, "b", oc)
+    assert _session_row(conn, "b", "cost_usd", "cost_billed_usd", "cost_basis", "price_version") == (
+        0.5, None, "legacy", "v1"), r
+    conn = legacy_row("c", 0.0185)
+    usage.rollup_session(conn, "c", _SUBSCRIPTION)
+    assert _session_row(conn, "c", "cost_usd", "cost_basis") == (0.5, "legacy")
+    print("  ok  roll-up: a recorded source cost replaces a legacy figure only under source billing")
 
 
 if __name__ == "__main__":

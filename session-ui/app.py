@@ -190,13 +190,27 @@ def _row_to_dict(row, raw_index: dict | None = None) -> dict:
     # record, as OpenCode is — the cost the CLI recorded. `notional` carries the caveat
     # with the number: under a flat monthly subscription no per-session money is actually
     # billed, so the UI shows the figure prefixed with "≈" as an intensity signal, not a bill.
+    # It is per row: each CLI is billed as its own [billing] table says
+    # (sbconfig.cost_is_notional).
     d["cost"] = {
         "usd": d.pop("display_cost", None),
         "input": d.get("input_tokens"), "output": d.get("output_tokens"),
         "cache_read": d.get("cache_read_tokens"), "cache_write": d.get("cache_write_tokens"),
-        "notional": sbconfig.COST_IS_NOTIONAL,
+        "notional": sbconfig.cost_is_notional(d.get("cli_source") or "claude"),
     }
     return d
+
+
+def _billing_payload() -> dict:
+    """The billing fields /api/stats and /api/stats/timeseries return: `billing` — the
+    {mode, plan, monthly_usd} the header and the usage note read, taken from Claude's
+    billing (the flat [billing] table unless a [billing.claude] overrides it) — and
+    `billing_by_source`, every configured CLI's full billing_for() dict. Never raises:
+    a bad table shows as mode null (sbconfig.billing_shown)."""
+    claude = sbconfig.billing_shown("claude")
+    return {"billing": {k: claude[k] for k in ("mode", "plan", "monthly_usd")},
+            "billing_by_source": {s: sbconfig.billing_shown(s)
+                                  for s in sbconfig.CONFIG.get("sources", {})}}
 
 
 def _is_active(last_activity: str | None) -> bool:
@@ -1018,7 +1032,7 @@ def api_stats_timeseries():
     and per-model / per-project / per-source breakdowns.
 
     GET /api/stats/timeseries -> {per_day, by_model, by_project, by_source, totals,
-    month_cost, billing, notional}. No parameters. Always 200.
+    month_cost, billing, billing_by_source, notional}. No parameters. Always 200.
 
     Every list is `[{"...": name, "sessions": n, "tokens": n, "cost": usd}, ...]`. All five
     queries share the same shape, so read the first one and the rest follow:
@@ -1029,7 +1043,8 @@ def api_stats_timeseries():
       * `cost` sums indexer.DISPLAY_COST: the public list-price equivalent, or a
         source-billed session's recorded cost (OpenCode). `notional` in the response says
         whether it is money actually billed — under a flat subscription it is not, and the
-        UI prefixes it with "≈".
+        UI prefixes it with "≈"; it is true when any enabled CLI is notional
+        (sbconfig.cost_is_notional()). `billing` / `billing_by_source`: _billing_payload().
 
     Read-only.
     """
@@ -1089,14 +1104,15 @@ def api_stats_timeseries():
         conn.close()
     return jsonify({"per_day": per_day, "by_model": by_model, "by_project": by_project,
                     "by_source": by_source, "totals": totals, "month_cost": month_cost,
-                    "billing": sbconfig.BILLING, "notional": sbconfig.COST_IS_NOTIONAL})
+                    **_billing_payload(), "notional": sbconfig.cost_is_notional()})
 
 
 @app.get("/api/stats")
 def api_stats():
     """GET /api/stats -> the counts in the page header.
 
-    Body: {total, enriched, folders, archived, by_source, billing}. `enriched` is how many
+    Body: {total, enriched, folders, archived, by_source, billing, billing_by_source}
+    (the billing fields: _billing_payload()). `enriched` is how many
     of those sessions have a written summary; `by_source` is {"claude": 41, "codex": 7};
     `archived` is always the full Archived-tab count regardless of scope, because it is
     what the tab's own badge shows. Always 200, read-only.
@@ -1134,7 +1150,7 @@ def api_stats():
     finally:
         conn.close()
     return jsonify({"total": total, "enriched": enriched, "folders": folders,
-                    "archived": archived, "by_source": by_source, "billing": sbconfig.BILLING})
+                    "archived": archived, "by_source": by_source, **_billing_payload()})
 
 
 # Only when this file is RUN (`python session-ui/app.py`), not when it is imported — the

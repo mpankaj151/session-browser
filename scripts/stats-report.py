@@ -45,9 +45,10 @@ import sbconfig  # noqa: E402
 _TOK = ("COALESCE(input_tokens,0)+COALESCE(output_tokens,0)"
         "+COALESCE(cache_read_tokens,0)+COALESCE(cache_write_tokens,0)")
 # Printed before every dollar amount. "≈" under a flat subscription, where the
-# figure is a list-price equivalent rather than money billed; empty when
-# [billing].mode = "api" and the numbers are real.
-PFX = "≈" if sbconfig.COST_IS_NOTIONAL else ""
+# figure is a list-price equivalent rather than money billed; empty when every
+# enabled CLI is billed with mode = "api" and the numbers are real
+# (sbconfig.cost_is_notional() over the [billing] tables).
+PFX = "≈" if sbconfig.cost_is_notional() else ""
 
 
 def _h(n: int) -> str:
@@ -154,9 +155,11 @@ def main() -> None:
     args = ap.parse_args()
 
     conn = indexer.connect()
-    plan = sbconfig.BILLING.get("plan", "")
+    # The flat plan named in the header: Claude's (the [billing] default unless a
+    # [billing.claude] table overrides it), as it always was.
+    plan = sbconfig.billing_shown("claude")["plan"]
     print(_bold("Session Browser — usage report"))
-    if sbconfig.COST_IS_NOTIONAL:
+    if PFX:
         print(f"  plan: {plan} (flat-rate) · $ = public API list-price equivalent, not billed")
 
     print(f"\n{_bold('By window')}")

@@ -170,12 +170,74 @@ REPORT_STYLE_OVERRIDE = _expand(CONFIG.get("reports", {}).get(
 EMBED_MODEL = CONFIG.get("embeddings", {}).get("model", "all-MiniLM-L6-v2")
 EMBED_BACKEND = CONFIG.get("embeddings", {}).get("backend", "auto")
 
-# How to present money. Under a flat subscription no session is billed individually, so
-# the dollar figure computed from token counts is only a list-price equivalent — the UI
-# shows it with "≈". `mode = "api"` (pay per request) is the one case where it is real.
-BILLING = CONFIG.get("billing", {"mode": "subscription", "plan": "subscription", "monthly_usd": None})
-BILLING_MODE = BILLING.get("mode", "subscription")
-COST_IS_NOTIONAL = BILLING_MODE != "api"
+# How each CLI's usage is billed, which decides what a session's billed figure is. Under a
+# flat subscription no session is billed individually, so the dollar figure computed from
+# token counts is only a list-price equivalent — the UI shows it with "≈". `mode = "api"`
+# (pay per request) is the case where it is real money; "free" means nothing is paid.
+BILLING_MODES = ("subscription", "api", "free")
+# Where an "api" source's billed figure comes from: "computed" prices its tokens at list
+# price (pricing.json); "source" takes the cost the CLI recorded itself (OpenCode).
+COST_PROVIDERS = ("computed", "source")
+
+
+def billing_for(source: str, config: dict | None = None) -> dict:
+    """How `source` (e.g. "claude", "opencode") is billed: exactly
+    {"mode", "plan", "monthly_usd", "cost_provider"}.
+
+    Starts from the flat `[billing]` keys (mode, plan, monthly_usd) — the default for every
+    source without a table of its own — and overlays `[billing.<source>]`. cost_provider
+    defaults to "computed" and is read only from the source's own table.
+
+    Resolved over CONFIG, so over the layering load_config() does: a config.toml that has
+    only the old flat `[billing]` table (or none at all) still inherits the example's
+    `[billing.opencode]` (mode "api", cost_provider "source"), because a nested table the
+    override does not name is kept; and a user's own `[billing.opencode]` overrides only
+    the keys it sets. `config` replaces CONFIG — for the tests.
+
+    Raises ValueError naming the source and the allowed values for a mode outside
+    BILLING_MODES or a cost provider outside COST_PROVIDERS. Called per use, never at
+    import, so a bad table fails the one source's cost pass and nothing else.
+    """
+    table = (CONFIG if config is None else config).get("billing")
+    table = table if isinstance(table, dict) else {}
+    own = table.get(source)
+    own = own if isinstance(own, dict) else {}
+    out = {"mode": table.get("mode", "subscription"), "plan": table.get("plan", ""),
+           "monthly_usd": table.get("monthly_usd"), "cost_provider": "computed"}
+    out.update({key: own[key] for key in out if key in own})
+    if out["mode"] not in BILLING_MODES:
+        where = (f"[billing.{source}] mode" if "mode" in own
+                 else f"[billing] mode (the default for {source})")
+        raise ValueError(f"{where} = {out['mode']!r} is not one of "
+                         f"{' | '.join(BILLING_MODES)}")
+    if out["cost_provider"] not in COST_PROVIDERS:
+        raise ValueError(f"[billing.{source}] cost_provider = {out['cost_provider']!r} is not "
+                         f"one of {' | '.join(COST_PROVIDERS)}")
+    return out
+
+
+def billing_shown(source: str) -> dict:
+    """billing_for(source) for display — the UI's and reports' readers — never raising:
+    a table billing_for() rejects comes back as mode None with its message under "error",
+    so a bad config shows as unknown rather than failing the page."""
+    try:
+        return billing_for(source)
+    except ValueError as e:
+        return {"mode": None, "plan": "", "monthly_usd": None, "cost_provider": None,
+                "error": str(e)}
+
+
+def cost_is_notional(source: str | None = None) -> bool:
+    """Is the dollar figure shown for `source` a list-price equivalent rather than money
+    actually billed? True unless the source's mode is "api".
+
+    With no source: a total over every enabled source, notional when any of them is — so
+    a config with only the flat `[billing]` table answers exactly as that table's mode
+    did. A billing table billing_for() rejects counts as notional: a figure that cannot
+    be confirmed as billed is never presented as billed.
+    """
+    names = [source] if source else enabled_sources()
+    return not names or any(billing_shown(name)["mode"] != "api" for name in names)
 
 # Per-model prices, committed with the repo rather than configured: they are facts about
 # the vendors, not a user preference.
