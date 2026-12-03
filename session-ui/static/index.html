@@ -1110,9 +1110,9 @@ async function renderStats(){
       ${statTile(humanTokens(sum('cache_read_tokens')), 'tokens read from cache')}
       ${statTile(usd(d.month.list_usd), 'this month at API list price')}
     </div>
-    <div class="rounded-xl border border-slate-200 dark:border-slate-800 p-4 mb-5 bg-white dark:bg-slate-900 space-y-1">
-      ${usageHeadline(d.month).map(p('text-sm text-slate-700 dark:text-slate-200')).join('')}
-      ${billingErrorLines(d.billing_errors).map(p('text-sm text-rose-600 dark:text-rose-400')).join('')}
+    <div class="rounded-xl border border-slate-200 dark:border-slate-800 p-4 mb-5 bg-white dark:bg-slate-900 space-y-2">
+      ${usageHeadline(d.month).map(p('text-sm text-slate-600 dark:text-slate-300')).join('')}
+      ${billingErrorLines(d.billing_errors).map(p('text-sm text-red-500')).join('')}
       ${coverageLines(d.coverage).map(p('text-xs text-slate-500 dark:text-slate-400')).join('')}
     </div>
     <div class="rounded-xl border border-slate-200 dark:border-slate-800 p-4 mb-5 bg-white dark:bg-slate-900 overflow-x-auto">
@@ -1121,15 +1121,15 @@ async function renderStats(){
     </div>
     <div class="grid md:grid-cols-2 gap-5">
       <div class="rounded-xl border border-slate-200 dark:border-slate-800 p-4 bg-white dark:bg-slate-900">
-        <h3 class="text-sm font-semibold mb-3">By model <span class="font-normal text-xs text-slate-500">work tokens · list value</span></h3>${barRows(d.by_model,'model',false)}
+        <h3 class="text-sm font-semibold mb-3">By model <span class="text-xs text-slate-500">work tokens · list value</span></h3>${barRows(d.by_model,'model',false)}
       </div>
       <div class="rounded-xl border border-slate-200 dark:border-slate-800 p-4 bg-white dark:bg-slate-900">
-        <h3 class="text-sm font-semibold mb-3">By project <span class="font-normal text-xs text-slate-500">work tokens · list value · billed</span></h3>${barRows(d.by_project,'project',true)}
+        <h3 class="text-sm font-semibold mb-3">By project <span class="text-xs text-slate-500">work tokens · list value · billed</span></h3>${barRows(d.by_project,'project',true)}
       </div>
     </div>
     <div class="rounded-xl border border-slate-200 dark:border-slate-800 p-4 mt-5 bg-white dark:bg-slate-900">
       <h3 class="text-sm font-semibold mb-3">By CLI</h3>
-      <div class="flex flex-col gap-2">${d.by_source.map(sourceRow).join('')}</div>
+      <div class="space-y-2">${d.by_source.map(sourceRow).join('')}</div>
     </div>`;
 }
 // One of the four summary boxes at the top of the Usage tab: a large value and

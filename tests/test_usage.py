@@ -5748,6 +5748,23 @@ def test_demo_seeds_usage_events_with_a_mix_of_bases():
           "a legacy row; only the demo registry is opened")
 
 
+def test_usage_tab_uses_only_classes_the_vendored_stylesheet_has():
+    """session-ui/static/tailwind.css is a vendored subset with no build step: a class the
+    Usage tab or the cards use that is not in it silently does nothing."""
+    import re
+    css = (_REPO / "session-ui" / "static" / "tailwind.css").read_text()
+    src = "\n".join(_js_function_source(n) for n in (
+        "costHtml", "barRows", "sourceRow", "renderStats", "statTile", "heatmap"))
+    used = set()
+    for group in re.findall(r'class="([^"$]*)"', src) + re.findall(r"p\('([^']*)'\)", src) + \
+            re.findall(r"'(text-[a-z]+-\d+)'", src):
+        used.update(group.split())
+    used -= {"hm"}
+    missing = [c for c in sorted(used) if "." + re.sub(r"([:/.\[\]])", r"\\\1", c) not in css]
+    assert not missing, missing
+    print("  ok  Usage tab and cards: every class exists in the vendored tailwind.css")
+
+
 if __name__ == "__main__":
     print("Session Browser cost-accounting tests")
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
