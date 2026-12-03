@@ -123,6 +123,12 @@ CLI's own table — the Usage tab shows that subscription as "Claude Max 5x $100
 adds its fee to the subscription total (the headline says "+ a default plan not
 confirmed"), and `sb stats` marks it "(default)".
 
+The flat `[billing]` table applies to every CLI that has no table of its own, so
+check it after upgrading and give each CLI on a different plan its own
+`[billing.<cli>]` table (a gateway or other per-use CLI: `mode = "api"`). A
+subscription shared by several CLIs lists them ("Claude Max 5x $100/mo (claude,
+codex)"), and `sb doctor` points out the example's plan named for several CLIs.
+
 A personal laptop — Claude Code on a subscription, OpenCode on local or free
 models:
 

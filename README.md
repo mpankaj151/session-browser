@@ -130,6 +130,14 @@ in `config.toml` (`[billing]`, see [docs/SETUP.md](docs/SETUP.md)).
   recompute them from the raw vault, run once:
   `.venv/bin/python scripts/compute-costs.py --legacy-from-vault`
 - The registry grows (roughly double), because per-response usage is stored.
+- Run `sb refresh` once after pulling (or wait for the nightly run). Until then the
+  Usage tab covers only the sessions priced since the upgrade, and marks its
+  figures as lower bounds ("≥", "not counted yet").
+- Check the flat `[billing]` table in your `config.toml`: it applies to every CLI
+  that has no `[billing.<cli>]` table of its own. Give each CLI on a different
+  plan its own table (a gateway or other per-use CLI: `mode = "api"`).
+- MCP: `get_session_summary`'s `cost_usd` is now `cost_list_usd`, beside the new
+  `cost_billed_usd`, `cost_basis`, `cost_complete` and `cost_billed_complete`.
 
 Also available in the terminal: `sb stats` (today / 7d / 30d / this month / all,
 with `list` and `billed` columns), and the same month's figures in the work-journal

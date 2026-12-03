@@ -163,10 +163,14 @@ a partial figure as "≥ $X", and an unknown amount as a word ("unpriced", "not
 recorded") — never one merged number; the MCP server hands both figures, the basis
 and both flags to the client as they are. The usage route, `sb stats` and the
 work-journal reports read the events through `usage_report` (`build()` for the Usage
-tab, `window()` for any range of UTC days), so a month is the same figure everywhere:
+tab's UTC month, `window()` for any span — UTC days for `sb stats`, the UTC instants
+a report's local dates start and end at), so a month is the same figure everywhere:
 its list value, its metered spend, and the flat subscriptions in use with their fees
 — a plan taken from `config.toml.example` rather than the user's config is marked
-`assumed` and shown as a default.
+`assumed`, shown as a default and never counted in `subscription_usd`. A session
+with usage but no stored events yet (between an upgrade and the nightly pass) is
+in none of the figures: each period counts it as `uncounted_sessions`, by its
+last activity, and its figures are shown as lower bounds.
 
 **Works on any laptop.** `is_available()` means transcripts on disk, never
 the binary (`has_binary()` is a separate, optional hint for resume/bridge);

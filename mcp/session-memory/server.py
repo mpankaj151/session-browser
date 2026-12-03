@@ -151,7 +151,7 @@ def search_sessions(query: str, limit: int = 5) -> list[dict]:
 # "completed" / "debugging"); `turn_count` is how many user messages it held; `decisions`
 # come from session_artifacts, the per-turn items scripts/extract-reasoning.py pulled out.
 # The cost fields are the registry's two figures and their labels (docs/GLOSSARY.md,
-# "Usage and money"): cost_usd (list value), cost_billed_usd, cost_basis, and the two
+# "Usage and money"): cost_list_usd (list value), cost_billed_usd, cost_basis, and the two
 # completeness flags as booleans (null when unknown). They are passed through as stored,
 # never merged into one number: which one is money spent depends on the basis.
 # Returns {"error": "not found"} rather than raising — the assistant can then say so.
