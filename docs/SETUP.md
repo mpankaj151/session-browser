@@ -110,7 +110,9 @@ flat `[billing]` table (or none) keeps it. Every other CLI takes the flat
 `monthly_usd`: a `plan` you name without one — in `[billing]` or a `[billing.<cli>]` —
 has an unknown fee, never another plan's price, and the usage data then reports that
 fee as not set and the month's subscription total as incomplete. Plan names are
-compared ignoring case and surrounding spaces.
+compared ignoring case and surrounding spaces. A `[billing.<cli>]` table that sets
+`monthly_usd` without a `plan` is a separate subscription with the same plan name at
+that fee — so name the plan when a CLI has its own fee.
 
 A personal laptop — Claude Code on a subscription, OpenCode on local or free
 models:

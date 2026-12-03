@@ -282,12 +282,24 @@ def _plan_and_fee(source: str | None, defaults: dict, user: dict) -> tuple:
               neither plan nor fee inherits the flat pair
     So a user's [billing] plan = "ChatGPT Plus" with no fee has fee None, not the
     example's Claude Max price; a [billing.<cli>] naming another plan without a fee has
-    fee None; one restating the flat plan (in any case or spacing) shares its fee."""
+    fee None; one restating the flat plan (in any case or spacing) shares its fee.
+
+    A per-use source pays no flat fee: when the source's own table sets a mode other
+    than "subscription" ("api" or "free" — the user's table first, else the example's)
+    and neither layer's table for it sets plan or monthly_usd, it resolves to ("", None)
+    rather than the flat pair. A source with no table of its own (Claude under a flat
+    mode = "api") keeps the flat pair, and an own table with mode "subscription" and
+    no plan or fee joins the flat subscription."""
     pair = _over(("", None), _table(defaults, "billing"))
     pair = _over(pair, _table(user, "billing"))
     if source is not None:
-        pair = _over(pair, _table(defaults, "billing", source))
-        pair = _over(pair, _table(user, "billing", source))
+        own_d, own_u = _table(defaults, "billing", source), _table(user, "billing", source)
+        mode = _word(own_u.get("mode", own_d.get("mode")))
+        if (mode is not None and mode != "subscription"
+                and not any(k in t for t in (own_d, own_u) for k in ("plan", "monthly_usd"))):
+            return "", None
+        pair = _over(pair, own_d)
+        pair = _over(pair, own_u)
     return pair
 
 

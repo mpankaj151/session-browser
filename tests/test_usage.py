@@ -4116,11 +4116,10 @@ def test_billing_for_normalises_values():
         cfg = _cfg(_OLD_FLAT + f'[billing.codex]\nmonthly_usd = {raw}\n')
         assert sbconfig.billing_for("codex", cfg)["monthly_usd"] == want, (raw, want)
     assert sbconfig.billing_for("codex", {"billing": {"mode": "api"}})["monthly_usd"] is None
-    # OpenCode is billed per use (api): the example no longer gives it a plan or fee, so
-    # it shows the flat pair, which matters only under mode = "subscription".
+    # OpenCode is billed per use (its own table sets mode "api"): no plan, no flat fee.
     oc = sbconfig.billing_for("opencode", _cfg(_OLD_FLAT))
     assert (oc["mode"], oc["cost_provider"], oc["plan"], oc["monthly_usd"]) == (
-        "api", "source", "Claude Max 5x", 100), oc
+        "api", "source", "", None), oc
     assert sbconfig.billing_for("claude", _cfg(_OLD_FLAT))["monthly_usd"] == 100
     print("  ok  billing_for: mode / cost_provider ignore case and spaces; monthly_usd is a number")
 
@@ -5061,6 +5060,56 @@ def test_subscription_total_is_rounded():
     total, complete, subs = _month_of(db, cfg)
     assert (total, complete, len(subs)) == (29.99, True, 2), (total, subs)
     print("  ok  usage v2: subscription_usd is rounded like every money figure")
+
+
+# --- Task 9, fix round 3 ---
+_PER_USE_OC = {"mode": "api", "plan": "", "monthly_usd": None, "cost_provider": "source"}
+
+
+def _max5x(mode="subscription"):
+    return {"mode": mode, "plan": "Claude Max 5x", "monthly_usd": 100, "cost_provider": "computed"}
+
+
+def test_a_per_use_source_carries_no_plan_or_fee_unless_its_table_sets_one():
+    """A source whose own [billing.<source>] table sets mode "api" or "free" pays no flat
+    fee: with no plan or monthly_usd in either layer's table for it, it resolves to plan
+    "" and monthly_usd None. Sources without a table of their own are unchanged."""
+    for label, text in (("no config.toml", None),
+                        ("no [billing] table", '[enrichment]\nprovider = "auto"\n'),
+                        ("old flat table", _OLD_FLAT)):
+        cfg = _cfg(text)
+        assert sbconfig.billing_for("opencode", cfg) == _PER_USE_OC, label
+        for src in ("claude", "codex", "copilot"):
+            assert sbconfig.billing_for(src, cfg) == _max5x(), (label, src)
+    flat_api = _OLD_FLAT.replace('"subscription"', '"api"')
+    cfg = _cfg(flat_api)
+    for src in ("claude", "codex", "copilot"):
+        assert sbconfig.billing_for(src, cfg) == _max5x("api"), src
+    assert sbconfig.billing_for("opencode", cfg) == _PER_USE_OC
+    portkey = _OLD_FLAT + '[billing.opencode]\nmode = "api"\nplan = "Portkey"\n'
+    b = sbconfig.billing_for("opencode", _cfg(portkey))
+    assert (b["plan"], b["monthly_usd"]) == ("Portkey", None), b
+    b = sbconfig.billing_for("opencode", _cfg(portkey + "monthly_usd = 0\n"))
+    assert (b["plan"], b["monthly_usd"]) == ("Portkey", 0), b
+    b = sbconfig.billing_for("copilot", _cfg(_OLD_FLAT + '[billing.copilot]\nmode = "free"\n'))
+    assert (b["mode"], b["plan"], b["monthly_usd"]) == ("free", "", None), b
+    b = sbconfig.billing_for("opencode", _cfg(_OLD_FLAT + '[billing.opencode]\nmode = "subscription"\n'))
+    assert (b["mode"], b["plan"], b["monthly_usd"]) == ("subscription", "Claude Max 5x", 100), b
+    # Through the routes: OpenCode's billing shows no plan and no fee.
+    oc_db = _usage_db([("c1", "claude", "2026-11-10T18:00:00.000Z", "a"),
+                       ("o1", "opencode", "2026-11-11T18:00:00.000Z", "b")],
+                      [_ue("c-e", "c1", "claude", "2026-11-05T10:00:00Z", list_usd=1.0,
+                           output_tokens=1),
+                       _ue("o-e", "o1", "opencode", "2026-11-05T10:00:00Z",
+                           model="portkey/glm-5.1", source_usd=0.1, output_tokens=1)])
+    d = _usage_get(oc_db)
+    oc = next(r for r in d["v2"]["by_source"] if r["source"] == "opencode")
+    assert oc["billing"] == _PER_USE_OC, oc
+    assert d["billing_by_source"]["opencode"] == _PER_USE_OC, d["billing_by_source"]
+    assert _usage_get(oc_db, path="/api/stats")["billing_by_source"]["opencode"] == _PER_USE_OC
+    assert d["v2"]["month"]["subscriptions"] == [
+        {"plan": "Claude Max 5x", "monthly_usd": 100, "sources": ["claude"]}], d["v2"]["month"]
+    print("  ok  billing: a per-use source has no plan or fee unless its own table sets one")
 
 
 def test_pricing_age_is_never_negative():
