@@ -92,14 +92,16 @@ sb stats     # terminal usage report
 ### Billing per CLI
 
 Token counts are facts; whether a dollar figure is money you paid depends on how
-each CLI is billed. `[billing]` in `config.toml` is the default for every CLI, and a
-`[billing.<cli>]` table (`claude`, `codex`, `copilot`, `opencode`) overrides it for
-one CLI, key by key:
+each CLI is billed. Every session has a *list value* (its tokens at public API list
+price) and, when it was billed per use, a *billed figure*; the Usage tab, `sb stats`
+and the reports keep the two apart. `[billing]` in `config.toml` is the default for
+every CLI, and a `[billing.<cli>]` table (`claude`, `codex`, `copilot`, `opencode`)
+overrides it for one CLI, key by key:
 
 | key | values |
 |---|---|
-| `mode` | `subscription` (flat plan: the figure is a `≈` list-price equivalent, nothing billed per session), `api` (pay per token: the figure is billed), `free` (local or free models: billed $0) |
-| `plan`, `monthly_usd` | the plan's name and monthly price (a number; `0` when billed per use), for display |
+| `mode` | `subscription` (a flat plan: sessions show their value "at API list price", nothing is billed per session, and the plan's fee is counted once a month), `api` (pay per use: the billed figure is money spent — "metered" or, with `cost_provider = "source"`, "billed"), `free` (local or free models: billed $0) |
+| `plan`, `monthly_usd` | under `subscription`, the plan's name and monthly fee (a number), shown on the Usage tab as "Claude Max 5x $100/mo" and summed into the month's subscription total; under `api`, `plan` is only a label ("per use · Portkey") and `monthly_usd` is not used |
 | `cost_provider` | in `api` mode, where the billed figure comes from: `computed` (tokens at list price from `pricing.json`, the default) or `source` (the cost the CLI recorded itself — OpenCode does, per message) |
 
 With no billing settings at all, OpenCode already shows the cost OpenCode
@@ -113,6 +115,12 @@ fee as not set and the month's subscription total as incomplete. Plan names are
 compared ignoring case and surrounding spaces. A `[billing.<cli>]` table that sets
 `monthly_usd` without a `plan` is a separate subscription with the same plan name at
 that fee — so name the plan when a CLI has its own fee.
+
+The plan and fee in `config.toml.example` ("Claude Max 5x", $100) are an example.
+Until your own `config.toml` sets `plan` or `monthly_usd` — in `[billing]` or the
+CLI's own table — the Usage tab shows that subscription as "Claude Max 5x $100/mo
+(default — set your plan in config.toml)" and leaves it out of the "N× the fee"
+comparison, and `sb stats` marks it "(default)".
 
 A personal laptop — Claude Code on a subscription, OpenCode on local or free
 models:
@@ -132,9 +140,8 @@ OpenCode, and Codex on a ChatGPT subscription:
 
 ```toml
 [billing.opencode]
-mode          = "api"
-plan          = "<gateway>"
-monthly_usd   = 0               # no flat fee: billed per use
+mode          = "api"           # billed per use: no flat fee
+plan          = "<gateway>"     # a label only ("per use · <gateway>")
 cost_provider = "source"
 
 [billing.codex]
@@ -148,7 +155,8 @@ transcript the CLI has since deleted (re-billed from their stored usage events).
 An unknown `mode` or `cost_provider`, or a plain value where a table belongs
 (`billing = "subscription"`, `[billing] opencode = "free"`), skips the cost pass of
 the CLIs that table governs with one error line naming the table; their stored
-figures are kept.
+figures are kept, and the Usage tab says "Billing settings for <cli> could not be
+read: …" until it is fixed.
 
 ## 5. Background jobs on Linux (systemd --user)
 

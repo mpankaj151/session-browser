@@ -7,9 +7,10 @@ those counts; this script stores them as usage events (one per billed API respon
 usage.py) and rolls each session up into its token columns and dollar figures. The token
 kinds and why they cost so differently are explained in costs.py and docs/GLOSSARY.md.
 
-Under a flat monthly subscription no money is billed per session at all, so the figure is
-the public list-price equivalent and the UI shows it with `≈` — an intensity signal, not
-an invoice (docs/ARCHITECTURE.md, "Cost is notional under a subscription").
+Under a flat monthly subscription no money is billed per session at all, so the list
+figure is the session's value at API list price — an intensity measure, not an invoice —
+and the billed figure stays empty (docs/ARCHITECTURE.md, "Two figures: list value and
+billed money").
 
 All the work per transcript is usage.record_session(): the source's extractor
 (usage_extractors.EXTRACTORS) reads its events, costs.price_event() prices each at the

@@ -197,8 +197,8 @@ ADDITIVE_COLUMNS = [
     "cache_read_tokens INTEGER",
     #   cache_write — putting that history into the cache; slightly dearer than input.
     "cache_write_tokens INTEGER",
-    # The model that did most of the work, e.g. 'claude-opus-5'. Indexing pass. Used to
-    # pick a pricing tier in pricing.json.
+    # The model that did most of the work, e.g. 'claude-opus-5'. Indexing pass. Shown on
+    # the card; pricing goes by each usage event's own model.
     "model_used TEXT",
     # JSON array of every model seen in the session, for sessions that switched mid-way.
     # Written by the cost pass, which has to read them all anyway.
@@ -218,9 +218,9 @@ ADDITIVE_COLUMNS = [
     # When the SessionEnd hook last saw this session finish. Used to tell "ended and
     # settled" from "still being written to".
     "end_logged_at TIMESTAMP",
-    # List-price equivalent in US dollars for the token counts above. Written by
-    # scripts/compute-costs.py. Under a flat subscription nothing is actually billed per
-    # session, so the UI shows this with '≈' as an intensity signal.
+    # Value at public API list price, in US dollars, of the token counts above. Written
+    # by scripts/compute-costs.py. Under a flat subscription nothing is actually billed
+    # per session, so the UI labels it "at API list price", never as money spent.
     "cost_usd REAL",
     # When the LLM enrichment pass last ran for this session. scripts/enrich-sessions.py
     # compares it with last_activity to skip sessions that have not changed since.

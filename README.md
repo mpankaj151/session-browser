@@ -26,8 +26,9 @@ formats you can't search, resume from elsewhere, or carry between tools.
 Session Browser unifies them into one searchable index and adds the things the
 CLIs don't give you:
 
-- **"What would this have cost on the API?"** — real token volume + public
-  list-price equivalent, so a flat-rate Max/Pro plan finally has a usage signal.
+- **"What would this have cost on the API?"** — real token volume, its value at
+  public API list price, and the money actually billed, kept apart: a flat-rate
+  Max/Pro plan finally has a usage signal, and per-use spend is never confused with it.
 - **Resume from anywhere** — not just the original project directory.
 - **Port a session to another CLI** — Claude ↔ Copilot ↔ Codex ↔ OpenCode handoff.
 - **Nothing ages out** — a session whose transcript the CLI deleted stays in
@@ -81,10 +82,23 @@ sb refresh [--enrich] # run the indexing pipeline now
 
 ### Usage dashboard — the shareable one
 
-A GitHub-style activity heatmap, per-day/model/project/CLI token and cost
-breakdowns, and the headline number: *"the same work billed at public API list
-prices would be ≈$X this month"* — an intensity signal, not money you paid on a
-flat plan.
+A GitHub-style activity heatmap, per-model/project/CLI breakdowns, and a
+headline in two figures, never one:
+
+- *"Subscriptions: $100 this month (Claude Max 5x $100/mo). The same work at API
+  list price: $171 (1.7× the fee)."* — what your flat plans cost, and what the
+  same work would have cost at public API prices: an intensity measure, not money
+  you paid. A plan you never set in `config.toml` is marked as the shipped default
+  and left out of the multiple.
+- *"Metered spend this month: $0.13."* — money actually billed per use (an API
+  key, or a gateway whose cost OpenCode recorded).
+
+Work tokens (input, output, cache writes) and cache reads are shown as separate
+numbers, and a coverage line says how much could be priced: sessions priced,
+incomplete figures (shown as "≥ $X"), sessions on the old method, the models with
+no list price, and the prices' version. A figure nobody knows is "—", never $0.
+Each session card says which figure it shows: "$X at API list price" (subscription),
+"$X metered", "$X billed" (the CLI's own recorded cost), "free" or "(old method)".
 
 ![Usage dashboard](docs/screenshot-usage.png)
 
@@ -95,7 +109,9 @@ priced per API response — each response counted once, however many transcript
 lines repeat it — and include the subagents they spawned. An unknown model is
 left unpriced and the session marked incomplete, never guessed. OpenCode sessions
 carry their own per-message USD for every provider; that recorded cost is shown
-as-is (cost basis "source"), even for models `pricing.json` does not list.
+as-is as the billed figure (cost basis "source"), even for models `pricing.json`
+does not list. How each CLI is billed — subscription, per use, free — is set per CLI
+in `config.toml` (`[billing]`, see [docs/SETUP.md](docs/SETUP.md)).
 
 **Upgrading to per-response costs.** After pulling this version:
 
@@ -110,7 +126,9 @@ as-is (cost basis "source"), even for models `pricing.json` does not list.
   `.venv/bin/python scripts/compute-costs.py --legacy-from-vault`
 - The registry grows (roughly double), because per-response usage is stored.
 
-Also available in the terminal: `sb stats` (today / 7d / 30d / all).
+Also available in the terminal: `sb stats` (today / 7d / 30d / this month / all,
+with `list` and `billed` columns), and the same month's figures in the work-journal
+reports.
 
 ### Search everything, three ways
 
@@ -274,7 +292,7 @@ Adding another (Gemini, Aider, Ollama, …) is one file — see
 
 - Decision-trail → PR description export
 - Gemini CLI, Aider adapters
-- Budget alerts on notional spend
+- Budget alerts on metered spend
 - Homebrew / pipx packaging
 
 Contributions welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).

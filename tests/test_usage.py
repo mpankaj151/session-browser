@@ -5664,10 +5664,15 @@ def test_no_approx_sign_in_ui_or_reports():
     files = ["session-ui/static/index.html", "session-ui/app.py", "scripts/stats-report.py",
              "scripts/report-data.py", "skills/work-journal/templates/timeline.html",
              "skills/work-journal/SKILL.md", "skills/work-journal/references/report-style.md",
-             "mcp/session-memory/server.py", "usage_report.py", "sbconfig.py"]
+             "mcp/session-memory/server.py", "usage_report.py", "sbconfig.py", "costs.py",
+             "scripts/compute-costs.py", "scripts/migrate-db.py", "config.toml.example",
+             "README.md", *(str(p.relative_to(_REPO)) for p in (_REPO / "docs").glob("*.md"))]
     for f in files:
         assert "≈" not in (_REPO / f).read_text(), f
-    print("  ok  no ≈ in the UI, the API, the MCP server, the reports or the work-journal skill")
+    for f in ("README.md", "docs/ARCHITECTURE.md", "docs/GLOSSARY.md", "docs/SETUP.md"):
+        text = (_REPO / f).read_text()
+        assert "notional" not in text.lower() and "DISPLAY_COST" not in text, f
+    print("  ok  no ≈ in the UI, the API, the MCP server, the reports, the skill or the docs")
 
 
 def test_work_journal_skill_names_the_money_honestly():
