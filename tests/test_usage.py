@@ -6086,34 +6086,35 @@ def test_timeline_marks_bounds_and_never_counts_a_default_fee_as_spent():
 
 
 def test_bridges_are_written_beside_the_active_registry():
+    """sbconfig.bridges_dir() is resolved per call from the registry in use (SB_DB, or the
+    connection's own file); the app writes a bridge beside the registry its connection
+    has open, whatever sbconfig's import-time DB_PATH is."""
     home = Path(tempfile.mkdtemp())
     reg = Path(tempfile.mkdtemp()) / "demo" / "registry.db"
     reg.parent.mkdir()
     env = {k: v for k, v in os.environ.items() if k not in ("SB_CONFIG",)}
     env.update({"HOME": str(home), "SB_DB": str(reg)})
-    p = subprocess.run([sys.executable, "-c", "import sbconfig; print(sbconfig.BRIDGES_DIR)"],
+    p = subprocess.run([sys.executable, "-c", "import sbconfig; print(sbconfig.bridges_dir())"],
                        cwd=_REPO, env=env, capture_output=True, text=True, timeout=60)
     assert p.returncode == 0 and p.stdout.strip() == str(reg.parent / "bridges"), p.stdout + p.stderr
+    # A registry still at the legacy ~/.claude location keeps them out of ~/.claude.
+    assert sbconfig.bridges_dir(sbconfig._OLD_DB) == sbconfig._NEW_DB.parent / "bridges"
+    assert not hasattr(sbconfig, "BRIDGES_DIR"), "a module constant frozen at import"
     db = _usage_db([("s1", "claude", "2026-11-10T18:00:00.000Z", "a")], [])
     spec = _ilu.spec_from_file_location("sb_app_br", _REPO / "session-ui" / "app.py")
     app = _ilu.module_from_spec(spec)
     spec.loader.exec_module(app)
-    saved = sbconfig.BRIDGES_DIR
-    sbconfig.BRIDGES_DIR = Path(tempfile.mkdtemp()) / "bridges"
     conn = indexer.connect(db)
     try:
         out = app._build_bridge(conn, "s1", "codex")
     finally:
         conn.close()
-        target, sbconfig.BRIDGES_DIR = sbconfig.BRIDGES_DIR, saved
-    assert Path(out["path"]).parent == target and Path(out["path"]).exists(), out["path"]
+    assert Path(out["path"]).parent == Path(db).parent / "bridges" and Path(out["path"]).exists()
     demo = (_REPO / "scripts" / "demo.py").read_text()
     assert "~/.session-browser/bridges" not in demo, "demo docstring still sends bridges home"
     print("  ok  bridges: written beside the active registry (the demo's stay in its sandbox)")
 
 
-
-# --- Task 10, fix round 2 ---
 def _in_zone(tz: str, db: str, body: str) -> dict:
     """Run `body` (Python; prints one JSON line) in a process whose local zone is `tz`,
     with report-data loaded as `rd`, its registry `db` and billing = _OLD_FLAT."""

@@ -4145,6 +4145,45 @@ def test_restore_blocker_prefers_no_raw_copy_over_unsupported():
     print("  ok  restore_blocker names the fact that is actually missing")
 
 
+def test_bridge_primer_lands_beside_the_registry_in_use_never_the_home():
+    """The bridges folder follows the registry the app actually has open — resolved at
+    call time from the connection, not a path frozen when sbconfig was imported. With
+    HOME left as the process found it, a bridge post under the harness writes beside
+    the pinned temp registry and creates nothing under ~/.session-browser."""
+    import os
+    from sources.claude import ClaudeSource
+    home = os.environ.get("HOME")
+    real = Path.home() / ".session-browser"
+
+    def listing():
+        return sorted((str(p), p.stat().st_mtime_ns) for p in real.rglob("*")
+                      if "bridges" in p.parts) if real.exists() else None
+    before = listing()
+    sb, conn, root, restore = _app_harness()
+    try:
+        os.environ["HOME"] = home or ""                 # undo the harness's HOME override
+        db_path = conn.execute("PRAGMA database_list").fetchone()[2]
+        indexer.upsert(_header("s1", cwd=str(root), project_path=str(root / "claude" / "-p")),
+                       conn=conn)
+        conn.commit()
+        sb.SOURCES = {"claude": ClaudeSource(root / "claude")}
+        bins = root / "bins"
+        bins.mkdir()
+        for b in ("claude", "codex"):
+            (bins / b).write_text("#!/bin/sh\nexit 0\n")
+            (bins / b).chmod(0o755)
+        os.environ["PATH"] = str(bins)
+        r = sb.app.test_client().post("/api/sessions/s1/bridge?target=codex",
+                                      headers={"X-Requested-With": "x"})
+        assert r.status_code == 200, r.data
+        path = Path(r.get_json()["path"])
+        assert path.parent == Path(db_path).parent / "bridges" and path.exists(), path
+    finally:
+        restore()
+    assert listing() == before, "a bridge was written under ~/.session-browser"
+    print("  ok  bridge primers land beside the registry in use, never under the home folder")
+
+
 def test_bridge_and_resume_say_when_the_recorded_cwd_is_gone():
     """`cd <cwd> && <cli> …` died at the cd for a directory from another
     machine, after the user had already pasted the command. With no such

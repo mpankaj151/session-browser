@@ -155,11 +155,18 @@ else:
     # new one. Never both: _NEW_DB wins, so a half-finished migration is not ambiguous.
     DB_PATH = _NEW_DB if _NEW_DB.exists() else (_OLD_DB if _OLD_DB.exists() else _NEW_DB)
 
-# Bridge primers (the handoff files the UI's Bridge button writes) live beside the registry
-# in use — ~/.session-browser/bridges on a normal install — so a sandbox with its own
-# registry (`sb demo`, the tests) keeps them inside the sandbox. A registry still at the
-# legacy ~/.claude location keeps them in ~/.session-browser, never under ~/.claude.
-BRIDGES_DIR = (_NEW_DB.parent if DB_PATH == _OLD_DB else DB_PATH.parent) / "bridges"
+
+def bridges_dir(db_path: str | Path | None = None) -> Path:
+    """Where Bridge primers (the handoff files the UI's Bridge button writes) go: a
+    bridges/ folder beside the registry in use — `db_path`, the file the caller's
+    connection has open, or DB_PATH when None — ~/.session-browser/bridges on a normal
+    install. Resolved per call, never frozen at import, so a sandbox with its own registry
+    (`sb demo`, a test that pins a temp one) keeps them inside the sandbox. A registry
+    still at the legacy ~/.claude location keeps them in ~/.session-browser, never under
+    ~/.claude."""
+    db = Path(db_path) if db_path else DB_PATH
+    return (_NEW_DB.parent if db == _OLD_DB else db.parent) / "bridges"
+
 
 # Enrichment output (the short structured summary a model writes about a session) is
 # stored twice: as JSON files here, and in registry columns. The files are the durable

@@ -42,7 +42,7 @@ and serves it.
 Nothing reaches the real registry: SB_DB is set before any project module is imported,
 so sbconfig.DB_PATH — the one path every reader and writer opens — is the demo's file,
 and main() refuses to serve if it is not. A Bridge clicked in the demo writes its primer
-beside that registry (sbconfig.BRIDGES_DIR: <temp dir>/bridges/), so the sandbox holds
+beside that registry (sbconfig.bridges_dir(): <temp dir>/bridges/), so the sandbox holds
 everything the demo writes. Nothing cleans up the temp directory: it is a
 mkdtemp under the system temp dir, and leaving it lets you poke at demo.db afterwards.
 """

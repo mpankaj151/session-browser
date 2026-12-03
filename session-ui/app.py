@@ -32,7 +32,7 @@ exactly two writes, both of them explicit user actions:
   * POST /api/sessions/<sid>/restore — copies an aged-out transcript back into the CLI's
     own directory (restore.py) so the session can be resumed again;
   * POST /api/sessions/<sid>/bridge  — writes a primer file under
-    `sbconfig.BRIDGES_DIR` (`~/.session-browser/bridges/`, beside the registry) for the
+    `sbconfig.bridges_dir()` (`~/.session-browser/bridges/`, beside the registry) for the
     handoff command it hands back.
 
 Cross-cutting rules worth knowing before reading any single route:
@@ -852,7 +852,8 @@ def _build_bridge(conn, sid: str, target: str) -> dict | None:
 
     Takes the context primer from _build_context(), puts a short instruction header in
     front of it ("you are taking over an in-progress task ..."), saves the result to
-    `<sbconfig.BRIDGES_DIR>/<id8>-<source>-to-<target>.md`, and formats the matching
+    `<bridges dir beside the registry>/<id8>-<source>-to-<target>.md` (sbconfig.bridges_dir
+    of the file `conn` has open), and formats the matching
     _BRIDGE_CMD template around that path.
 
     Returns {command, primer, path, target, source, origin_cwd_exists}, or None if there
@@ -897,9 +898,12 @@ def _build_bridge(conn, sid: str, target: str) -> dict | None:
     # The primer goes to a file rather than into the command itself: it is a page of
     # Markdown, far past what a shell will accept as one pasted argument, and a file can
     # be re-read or edited before the handoff is actually run.
-    # Beside the registry in use (sbconfig.BRIDGES_DIR), so `sb demo` writes into its own
-    # sandbox rather than the real ~/.session-browser.
-    bridges = sbconfig.BRIDGES_DIR
+    # Beside the registry this connection has open (sbconfig.bridges_dir, resolved now,
+    # not when sbconfig was imported), so `sb demo` — or a test that pins a temp
+    # registry — writes into its own sandbox rather than the real ~/.session-browser.
+    # An in-memory registry has no file (''), and falls back to sbconfig.DB_PATH's folder.
+    db_file = next((r[2] for r in conn.execute("PRAGMA database_list") if r[1] == "main"), "")
+    bridges = sbconfig.bridges_dir(db_file or None)
     bridges.mkdir(parents=True, exist_ok=True)
     fpath = bridges / f"{sid[:8]}-{source}-to-{target}.md"
     fpath.write_text(primer, encoding="utf-8")
@@ -936,7 +940,7 @@ def api_bridge(sid: str):
     403 the CSRF header is missing. 400 the target is unknown. 409 the target CLI is not
     installed on this machine. 404 no session with that id.
 
-    Side effect: writes one file under sbconfig.BRIDGES_DIR (~/.session-browser/bridges/
+    Side effect: writes one file under sbconfig.bridges_dir() (~/.session-browser/bridges/
     on a normal install). Nothing is executed.
     """
     # This endpoint writes a primer file to disk. POST + a custom header keeps
