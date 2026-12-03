@@ -5682,6 +5682,67 @@ def test_work_journal_skill_names_the_money_honestly():
     print("  ok  work-journal skill and timeline: list value is never called spending")
 
 
+
+def test_demo_seeds_usage_events_with_a_mix_of_bases():
+    """`sb demo` seeds usage events and rolls them up, so the Usage tab and the cards show
+    the real cost display: a Claude session with a subagent's events, an OpenCode session
+    on a model with no list price, Codex, Copilot with premium requests, and one legacy
+    archived session with no events. Every row with a cost has a basis, and the demo
+    database is the only registry it opens."""
+    home = Path(tempfile.mkdtemp())
+    probe = (
+        "import importlib.util, json, sqlite3, sys\n"
+        f"sys.path.insert(0, {str(_REPO)!r})\n"
+        "sys.argv = ['demo.py']\n"
+        f"spec = importlib.util.spec_from_file_location('demo', {str(_REPO / 'scripts' / 'demo.py')!r})\n"
+        "demo = importlib.util.module_from_spec(spec); spec.loader.exec_module(demo)\n"
+        "import sbconfig\n"
+        "demo.seed()\n"
+        "sys.path.insert(0, " + repr(str(_REPO / "session-ui")) + ")\n"
+        "import app\n"
+        "c = app.app.test_client()\n"
+        "con = sqlite3.connect(str(demo._DB)); con.row_factory = sqlite3.Row\n"
+        "print(json.dumps({'db': str(sbconfig.DB_PATH), 'demo_db': str(demo._DB),\n"
+        "  'rows': [dict(r) for r in con.execute('SELECT session_id, cli_source, archived, cost_usd, "
+        "cost_billed_usd, cost_basis, cost_complete, billed_complete, premium_requests, "
+        "(SELECT COUNT(*) FROM usage_events e WHERE e.session_id = s.session_id) AS events, "
+        "(SELECT COUNT(*) FROM usage_events e WHERE e.session_id = s.session_id AND e.is_subagent) "
+        "AS subagent FROM sessions s')],\n"
+        "  'usage': c.get('/api/stats/timeseries').get_json(),\n"
+        "  'cards': [s['cost'] for s in c.get('/api/sessions').get_json()] + "
+        "[s['cost'] for s in c.get('/api/sessions?state=archived').get_json()]}))\n")
+    env = {k: v for k, v in os.environ.items() if k not in ("SB_DB", "SB_CONFIG")}
+    env["HOME"] = str(home)
+    p = subprocess.run([sys.executable, "-c", probe], env=env, cwd=_REPO, capture_output=True,
+                       text=True, timeout=120)
+    assert p.returncode == 0, p.stderr[-1500:]
+    out = json.loads(p.stdout.strip().splitlines()[-1])
+    assert out["db"] == out["demo_db"] and str(home) not in out["db"], out["db"]
+    assert not (home / ".session-browser" / "registry.db").exists()
+    rows = {r["session_id"]: r for r in out["rows"]}
+    assert all(r["cost_basis"] for r in rows.values() if r["cost_usd"] is not None
+               or r["cost_billed_usd"] is not None), rows
+    by = lambda src: [r for r in rows.values() if r["cli_source"] == src]  # noqa: E731
+    assert any(r["subagent"] for r in by("claude")) and all(
+        r["cost_basis"] == "subscription" for r in by("claude") if r["events"]), by("claude")
+    oc = by("opencode")[0]
+    assert (oc["cost_basis"], oc["cost_usd"], oc["cost_billed_usd"], oc["billed_complete"]) == (
+        "source", None, 0.31, 1), oc
+    assert all(r["premium_requests"] for r in by("copilot")), by("copilot")
+    assert any(r["events"] for r in by("codex")), by("codex")
+    legacy = [r for r in rows.values() if r["cost_basis"] == "legacy"]
+    assert len(legacy) == 1 and legacy[0]["archived"] and legacy[0]["events"] == 0, legacy
+    u = out["usage"]
+    assert u["error"] is None and u["coverage"]["legacy"] == 1, u["coverage"]
+    assert {r["source"] for r in u["by_source"]} == {"claude", "codex", "copilot", "opencode"}, u
+    assert u["month"]["subscriptions"] and u["month"]["subscriptions"][0]["assumed"] is True, u["month"]
+    labels = sorted({usage_report.cost_label(c)[0].split(" ", 1)[-1] for c in out["cards"]})
+    assert {"at API list price", "billed", "(old method)"} <= set(labels), labels
+    assert all(usage_report.cost_label(c)[0] for c in out["cards"]), out["cards"]
+    print("  ok  sb demo: usage events with a subagent, gateway, Copilot premium requests and "
+          "a legacy row; only the demo registry is opened")
+
+
 if __name__ == "__main__":
     print("Session Browser cost-accounting tests")
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
