@@ -38,7 +38,8 @@ here is the Usage tab's month to the cent. `stats.sessions` counts sessions STAR
 the window; `stats.sessions_with_usage` counts the sessions with usage in it — the
 population every money figure covers. Two figures, never one: `list_usd` is the value at API
 list price (under a subscription NOT money spent); `billed_usd` is money actually
-metered (null when nothing was). A subscription's money is its fee: `subscription_usd`.
+metered (null when nothing was). A subscription's money is its fee: `subscription_usd`,
+the known fees of the user's own (non-assumed) plans — null when there is none.
 """
 from __future__ import annotations
 
@@ -398,16 +399,24 @@ def build_report(conn, lo: date, hi: date, label: str,
             # recorded; free CLIs: 0). None when nothing was metered — never 0.
             "billed_usd": money["billed_usd"],
             # The flat subscriptions in use; each carries months (calendar months used in
-            # the window) and fee_total (monthly_usd × months), and subscription_usd is
-            # the sum of the known fee_totals. An `assumed` one is the shipped default
-            # plan, not the user's: never report its fee as money spent. Incomplete when
-            # a fee is not configured.
+            # the window) and fee_total (monthly_usd × months). subscription_usd is the
+            # sum of the known fee_totals of the NON-assumed ones only — null when none of
+            # them was in use. An `assumed` one is the shipped default plan, not the
+            # user's: listed, counted in assumed_subscriptions, never in subscription_usd,
+            # never reported as money spent. Incomplete when a fee of the user's own plans
+            # is not configured.
             "subscription_usd": money["subscription_usd"],
             "subscription_usd_complete": money["subscription_usd_complete"],
+            "assumed_subscriptions": money["assumed_subscriptions"],
             "subscriptions": money["subscriptions"],
             # Sessions whose list value / billed figure is only a lower bound.
             "incomplete_sessions": money["incomplete_sessions"],
             "billed_incomplete_sessions": money["billed_incomplete_sessions"],
+            # Sessions active in the window whose usage is in none of the figures yet
+            # (no usage events until the nightly cost pass): any makes every figure a
+            # lower bound; those on a metered CLI make billed_usd one too.
+            "uncounted_sessions": money["uncounted_sessions"],
+            "uncounted_billed_sessions": money["uncounted_billed_sessions"],
             # Sessions on the old per-line figure: in none of the money above.
             "legacy_sessions": legacy,
         },

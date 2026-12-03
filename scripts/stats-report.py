@@ -134,9 +134,11 @@ def window_start(days: int, today) -> str:
 
 def _window_line(label: str, w: dict) -> str:
     """One usage_report.window() as a line, its list / billed figure marked '≥' when a
-    session in it has usage that could not be priced."""
+    session in it has usage that could not be priced, or is not counted yet (for the
+    billed figure: one on a metered CLI)."""
     return _line(label, w["sessions"], w["work_tokens"], w["cache_read_tokens"], w["list_usd"],
-                 w["billed_usd"], w["incomplete_sessions"], w["billed_incomplete_sessions"])
+                 w["billed_usd"], w["incomplete_sessions"] + w["uncounted_sessions"],
+                 w["billed_incomplete_sessions"] + w["uncounted_billed_sessions"])
 
 
 def window_line(conn, label: str, start: str | None) -> str:
@@ -145,15 +147,14 @@ def window_line(conn, label: str, start: str | None) -> str:
 
 
 def subscriptions_line(m: dict) -> str:
-    """This month's subscriptions: the user's own plans' fees as the total — a plan taken
-    from config.toml.example is listed, marked "(default)", and never added in."""
+    """This month's subscriptions: the user's own plans' fees as the total (the window's
+    subscription_usd) — a plan taken from config.toml.example is listed, marked
+    "(default)", and never added in."""
     mine = [s for s in m["subscriptions"] if not s["assumed"]]
-    known = [s for s in mine if s["fee_total"] is not None]
     total = ""
-    if known:
-        partial = len(known) < len(mine) or not m["subscription_usd_complete"]
-        total = f"${_fee(sum(s['fee_total'] for s in known))}" + (
-            " (total incomplete)" if partial else "")
+    if any(s["fee_total"] is not None for s in mine) and m["subscription_usd"] is not None:
+        total = f"${_fee(m['subscription_usd'])}" + (
+            "" if m["subscription_usd_complete"] else " (total incomplete)")
     elif mine:
         total = "fee not set"           # never a "$0" that reads as money spent
     if any(s["assumed"] for s in m["subscriptions"]):
@@ -192,6 +193,9 @@ def main() -> None:
             and not (month["incomplete_sessions"] or month["billed_incomplete_sessions"]):
         print("  ≥ marks a lower bound: some sessions in that window have usage that could "
               "not be priced")
+    if any(w["uncounted_sessions"] for _, w in windows) and not month["uncounted_sessions"]:
+        print("  ≥ marks a lower bound: some sessions in that window are not counted yet — "
+              "figures fill in after the next nightly run (or run sb refresh)")
     if month["subscriptions"]:
         print("\n" + subscriptions_line(month))
 
@@ -210,11 +214,7 @@ def main() -> None:
         print(f"  {r['source']:<10} {billing_text(r['billing'])}")
     for e in report["billing_errors"]:
         print(f"  Billing settings for {e['source']} could not be read: {e['error']}")
-    c = report["coverage"]
-    print(f"\n  {c['priced']} of {c['sessions']} sessions priced · {c['incomplete']} incomplete"
-          + (f" · {c['billed_incomplete']} with an incomplete billed figure"
-             if c["billed_incomplete"] else "")
-          + f" · {c['legacy']} on the old method · prices as of {c['price_version'] or '—'}")
+    print(f"\n  {usage_report.coverage_line(report['coverage'])}")
 
 
 if __name__ == "__main__":

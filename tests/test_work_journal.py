@@ -547,9 +547,11 @@ def test_build_report_structure():
         st = rep["stats"]
         assert "cost_usd" not in st and "cost_is_notional" not in st, st
         # Money from the usage events, as the Usage tab counts it: the list value, no
-        # metered spend (Claude is on the example's subscription), the plan's fee.
+        # metered spend (Claude is on the example's subscription), and no fee counted as
+        # spent — the example's plan is an assumed default, listed but not in the total.
         assert (st["list_usd"], st["billed_usd"], st["subscription_usd"],
-                st["subscription_usd_complete"]) == (1.25, None, 100, True), st
+                st["subscription_usd_complete"], st["assumed_subscriptions"]) == (
+            1.25, None, None, True, 1), st
         assert [(x["plan"], x["sources"], x["list_usd"]) for x in st["subscriptions"]] == [
             ("Claude Max 5x", ["claude"], 1.25)], st
         assert (st["incomplete_sessions"], st["billed_incomplete_sessions"],

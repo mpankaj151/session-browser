@@ -72,14 +72,22 @@ figures and the subscription fees, never one "cost":
   Only this figure, and the fees of the user's own plans, may be called "spent"
   or "cost".
 - `subscriptions` — the flat plans in use, each with `monthly_usd`, `months` (the
-  calendar months of the window it was used in) and `fee_total` (fee × months);
-  `subscription_usd` is the sum of the known `fee_total`s. A plan with
-  `"assumed": true` is the shipped default, not a plan the user configured:
-  never state its fee as money spent — name it as an unconfirmed default and leave
-  it out of any total you call spending. `subscription_usd_complete: false` means a
-  fee is not configured — say the total is incomplete.
+  calendar months of the window it was used in), `fee_total` (fee × months) and
+  `sources` (the CLIs on it). `subscription_usd` is the sum of the known
+  `fee_total`s of the NON-assumed subscriptions only — `null` when there is no
+  non-assumed subscription at all. A plan with `"assumed": true` is the shipped
+  default, not a plan the user configured. Describe it as
+  "a default plan, not confirmed — not counted as spent": never state its fee as
+  money spent, and leave it out of any total you call spending;
+  `assumed_subscriptions` counts them.
+  `subscription_usd_complete: false` means a fee of the user's own plans is not
+  configured — say the total is incomplete.
 - `incomplete_sessions` / `billed_incomplete_sessions` — when > 0, the list value
-  / billed figure is a lower bound: write "at least $X". `legacy_sessions` —
+  / billed figure is a lower bound: write "at least $X". `uncounted_sessions` —
+  sessions active in the window whose usage is not counted yet (the nightly cost
+  pass has not stored their usage): when > 0 every money figure is a lower bound
+  ("at least $X"), and say how many sessions are not counted yet;
+  `uncounted_billed_sessions` > 0 makes `billed_usd` one too. `legacy_sessions` —
   sessions on the old method, outside all of these figures.
 - `sessions` counts sessions STARTED in the window; `sessions_with_usage` counts
   the sessions with usage in it, which is the population the money figures cover —

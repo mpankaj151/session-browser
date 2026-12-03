@@ -1006,11 +1006,11 @@ function barRows(rows, keyName, billed){
   }).join('');
 }
 
-// A figure that is only a lower bound: "≥ $X", with the reason as its tooltip. `n` is how
-// many sessions behind it have usage that could not be priced; 0 leaves the text as is.
-// `text` is plain (e.g. "<$0.01") and is escaped here; the result is HTML.
-function lowerBound(text, n){
-  return n>0 ? `<span title="${esc(n)} session(s) this month have usage that could not be priced">≥ ${esc(text)}</span>` : esc(text);
+// A figure that is only a lower bound: "≥ $X", with the reasons as its tooltip. `why` is
+// the list of sentences that make it one (boundSentences); an empty list leaves the text
+// as is. `text` is plain (e.g. "<$0.01") and is escaped here; the result is HTML.
+function lowerBound(text, why){
+  return why.length ? `<span title="${esc(why.join(' '))}">≥ ${esc(text)}</span>` : esc(text);
 }
 // A breakdown row's list / billed figure as plain text, by the row's own counts (the
 // same rule as the periods): "≥ $X" when a session in the row has usage that makes the
@@ -1044,14 +1044,15 @@ function multipleText(list, fee){
 // own config (`assumed`) says so, and gets no multiple — the shipped default is not a fact
 // about this machine. The multiple is this subscription's own list value over its own
 // fee, and only for a plan with a known fee and a list value; a list value that is a lower
-// bound makes the multiple one too ("≥"). An empty plan name is "(unnamed plan)".
+// bound (a partial list value, or sessions of its CLIs not counted yet) makes the multiple
+// one too ("≥"). An empty plan name is "(unnamed plan)".
 function subPlain(s, dup){
   const plan = String(s.plan ?? '').trim() ? String(s.plan) : '(unnamed plan)';
   let t = plan + (s.monthly_usd==null ? ' — fee not set' : ` $${feeText(s.monthly_usd)}/mo`);
   if(dup || (s.sources||[]).length>1) t += ` (${(s.sources||[]).join(', ')})`;
   if(s.assumed) t += ' (default — set your plan in config.toml)';
   if(s.list_usd!=null){
-    const lb = s.incomplete_sessions>0 ? '≥ ' : '';
+    const lb = (s.incomplete_sessions>0 || s.uncounted_sessions>0) ? '≥ ' : '';
     t += ` · ${lb}${usd(s.list_usd)} of work at list price`;
     const fee = s.fee_total ?? s.monthly_usd;
     if(!s.assumed && fee!=null && fee>0) t += ` (${lb}${multipleText(s.list_usd, fee)})`;
@@ -1073,11 +1074,13 @@ function billingText(b){ return esc(billingPlain(b)); }
 // billing situation present:
 //   Subscriptions: $S this month (<each plan>). The same work at API list price: $L.
 //   Metered spend this month: $B.
-// $S is what the user's own plans cost: the known fees of the subscriptions NOT assumed
-// ("(total incomplete)" when one has no fee); a plan taken from config.toml.example is
-// listed but never added in — it reads "+ a default plan not confirmed". $L is the list
-// value of the subscriptions' own work. Each multiple sits inside its own plan
-// (subPlain). A figure that is a lower bound is "≥ $X" with the reason as a tooltip.
+// $S is what the user's own plans cost: the response's subscription_usd, the known fees of
+// the subscriptions NOT assumed ("(total incomplete)" when one has no fee); a plan taken
+// from config.toml.example is listed but never added in — it reads "+ a default plan not
+// confirmed". $L is the list value of the subscriptions' own work. Each multiple sits
+// inside its own plan (subPlain). A figure that is a lower bound is "≥ $X" with its
+// reasons as a tooltip (boundSentences). A month whose only sessions are not counted yet
+// says so rather than "No usage recorded this month."
 function usageHeadline(m){
   const lines = [];
   const subs = (m && m.subscriptions) || [];
@@ -1086,12 +1089,9 @@ function usageHeadline(m){
     const plans = subs.map((s,i) => subLabel(s, keys.filter(k => k===keys[i]).length>1)).join(', ');
     const mine = subs.filter(s => !s.assumed);
     const assumed = subs.some(s => s.assumed);
-    const known = mine.filter(s => s.monthly_usd!=null);
     let total = '';
-    if(known.length){
-      const fees = known.reduce((a,s) => a+(s.fee_total ?? s.monthly_usd), 0);
-      const partial = known.length<mine.length || m.subscription_usd_complete===false;
-      total = `$${feeText(fees)}${partial ? ' (total incomplete)' : ''}`;
+    if(mine.some(s => s.monthly_usd!=null) && m.subscription_usd!=null){
+      total = `$${feeText(m.subscription_usd)}${m.subscription_usd_complete===false ? ' (total incomplete)' : ''}`;
     } else if(mine.length){
       total = 'fee not set';          // never a "$0" that reads as money spent
     }
@@ -1099,21 +1099,32 @@ function usageHeadline(m){
     const priced = subs.filter(s => s.list_usd!=null);
     const L = priced.length ? priced.reduce((a,s) => a+s.list_usd, 0) : null;
     const partialL = subs.reduce((a,s) => a+(s.incomplete_sessions||0), 0);
+    const uncountedL = subs.reduce((a,s) => a+(s.uncounted_sessions||0), 0);
     lines.push(`Subscriptions: ${esc(total)} this month (${plans}). `
-      + `The same work at API list price: ${lowerBound(usd(L), L==null ? 0 : partialL)}.`);
+      + `The same work at API list price: ${lowerBound(usd(L), L==null ? [] : boundSentences(partialL, 0, uncountedL))}.`);
   }
-  if(m && m.billed_usd!=null) lines.push(`Metered spend this month: ${lowerBound(usd(m.billed_usd), m.billed_incomplete_sessions)}.`);
+  if(m && m.billed_usd!=null) lines.push(`Metered spend this month: ${lowerBound(usd(m.billed_usd), boundSentences(0, m.billed_incomplete_sessions, m.uncounted_billed_sessions))}.`);
   if(!lines.length) lines.push(m && m.list_usd!=null
-    ? `Value at API list price this month: ${lowerBound(usd(m.list_usd), m.incomplete_sessions)}.` : 'No usage recorded this month.');
+    ? `Value at API list price this month: ${lowerBound(usd(m.list_usd), boundSentences(m.incomplete_sessions, 0, m.uncounted_sessions))}.`
+    : m && m.uncounted_sessions>0 ? 'Usage this month is not counted yet.' : 'No usage recorded this month.');
   return lines;
+}
+// The sentences that make a figure a lower bound, as plain text, for `list` sessions whose
+// usage could not be priced, `billed` whose billed figure is incomplete and `uncounted` not
+// counted yet (no events stored); a count of 0 (or none) adds nothing. The tooltips of the
+// "≥" figures and the notes under the headline both use them; usage_report.bound_notes()
+// prints the same words.
+function boundSentences(list, billed, uncounted){
+  const out = [];
+  if(list>0) out.push(`${list} session(s) this month have usage that could not be priced.`);
+  if(billed>0) out.push(`${billed} session(s) this month have a billed figure that is incomplete.`);
+  if(uncounted>0) out.push(`${uncounted} session(s) this month are not counted yet — figures fill in after the next nightly run (or run sb refresh).`);
+  return out;
 }
 // The "≥" reasons as visible lines under the headline (a tooltip alone is out of reach
 // on touch screens and from the keyboard), HTML-escaped; none for a clean month.
 function boundNotes(m){
-  const out = [];
-  if(m && m.incomplete_sessions>0) out.push(esc(`${m.incomplete_sessions} session(s) this month have usage that could not be priced.`));
-  if(m && m.billed_incomplete_sessions>0) out.push(esc(`${m.billed_incomplete_sessions} session(s) this month have a billed figure that is incomplete.`));
-  return out;
+  return m ? boundSentences(m.incomplete_sessions, m.billed_incomplete_sessions, m.uncounted_sessions).map(esc) : [];
 }
 // A CLI's name as people say it; an unknown source shows as its id.
 function sourceName(src){
@@ -1122,14 +1133,22 @@ function sourceName(src){
 // The coverage lines under the tiles, HTML-escaped: how much of the usage could be
 // priced, so every figure above can be read for what it is.
 //   P of N sessions priced · I incomplete [· B with an incomplete billed figure] ·
-//   G on the old method · prices as of <version>
+//   G on the old method [(not in the totals)] [· U not counted yet (not in the totals)] ·
+//   prices as of <version>
 //   No list price: <model> (<events>), …
 //   Recorded at $0 by <CLI>: <model> (<events>), …   (one line per CLI)
+// "(not in the totals)" on the old method when those rows have no events ("(L not in the
+// totals)" when only L of them have none). usage_report.coverage_line() is the twin of
+// the first line (`sb stats` prints it).
 function coverageLines(c){
   if(!c) return [];
   let line = `${c.priced} of ${c.sessions} sessions priced · ${c.incomplete} incomplete`;
   if(c.billed_incomplete>0) line += ` · ${c.billed_incomplete} with an incomplete billed figure`;
-  line += ` · ${c.legacy} on the old method · prices as of ${c.price_version || '—'}`;
+  line += ` · ${c.legacy} on the old method`;
+  const outL = c.legacy_uncounted || 0;
+  if(outL>0) line += outL>=c.legacy ? ' (not in the totals)' : ` (${outL} not in the totals)`;
+  if(c.uncounted>0) line += ` · ${c.uncounted} not counted yet (not in the totals)`;
+  line += ` · prices as of ${c.price_version || '—'}`;
   const out = [esc(line)];
   const list = ms => ms.map(x => `${x.model} (${x.events})`).join(', ');
   if((c.unpriced_models||[]).length) out.push(esc('No list price: ' + list(c.unpriced_models)));
@@ -1176,13 +1195,15 @@ async function renderStats(){
   if(d.error){ v.innerHTML = `<div class="text-center text-slate-500 py-16">Could not build the usage figures: ${esc(d.error)}</div>`; return; }
   const sum = k => d.by_source.reduce((a,s) => a+(s[k]||0), 0);
   const p = cls => line => `<p class="${cls}">${line}</p>`;
+  // The tiles count only what the totals hold: sessions not counted yet (no events
+  // stored) are left out of them, as the coverage line says.
+  const monthWhy = boundSentences(d.month.incomplete_sessions, 0, d.month.uncounted_sessions);
   v.innerHTML = `
     <div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-5">
-      ${statTile(d.coverage.sessions.toLocaleString(), 'sessions, all time')}
+      ${statTile((d.coverage.sessions - (d.coverage.uncounted||0)).toLocaleString(), 'sessions, all time')}
       ${statTile(humanTokens(sum('work_tokens')), 'work tokens, all time (input, output, cache writes)')}
       ${statTile(humanTokens(sum('cache_read_tokens')), 'tokens read from cache, all time')}
-      ${statTile((d.month.list_usd!=null && d.month.incomplete_sessions>0 ? '≥ ' : '') + usd(d.month.list_usd), 'this month at API list price', false,
-                 d.month.incomplete_sessions>0 ? `${d.month.incomplete_sessions} session(s) this month have usage that could not be priced` : '')}
+      ${statTile((d.month.list_usd!=null && monthWhy.length ? '≥ ' : '') + usd(d.month.list_usd), 'this month at API list price', false, monthWhy.join(' '))}
     </div>
     <div class="rounded-xl border border-slate-200 dark:border-slate-800 p-4 mb-5 bg-white dark:bg-slate-900 space-y-2">
       ${usageHeadline(d.month).map(p('text-sm text-slate-600 dark:text-slate-300')).join('')}

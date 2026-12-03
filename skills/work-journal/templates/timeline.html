@@ -213,33 +213,38 @@
     return '$' + parts[0].replace(/\B(?=(\d{3})+(?!\d))/g, ',') + '.' + parts[1];
   }
   // The money tiles, as [value, label] pairs. What was spent: the metered figure and the
-  // fees of the user's own plans. What the work is worth at API list price is labelled
-  // as such. "≥" marks a figure that is a lower bound (sessions with usage that could not
-  // be priced). A plan taken from the shipped default (`assumed`) is listed on its own,
-  // marked as not confirmed, and never added into the fees total. A plan shared by several
-  // CLIs names them. A null figure is unknown and is left out, never shown as $0.
+  // fees of the user's own plans (subscription_usd: never an assumed plan's). What the work
+  // is worth at API list price is labelled as such. "≥" marks a figure that is a lower
+  // bound (sessions with usage that could not be priced, or not counted yet). A plan taken
+  // from the shipped default (`assumed`) is listed on its own as "a default plan, not
+  // confirmed — not counted as spent", and never added into the fees total. A plan shared
+  // by several CLIs names them. A null figure is unknown and is left out, never shown as $0.
   function moneyTiles(st) {
     var out = [];
+    var uncounted = st.uncounted_sessions > 0;
     if (typeof st.billed_usd === 'number') {
-      out.push([(st.billed_incomplete_sessions > 0 ? '≥ ' : '') + usdText(st.billed_usd), 'spent (metered)']);
+      var billedLow = st.billed_incomplete_sessions > 0 || st.uncounted_billed_sessions > 0;
+      out.push([(billedLow ? '≥ ' : '') + usdText(st.billed_usd), 'spent (metered)']);
     }
     var subs = Array.isArray(st.subscriptions) ? st.subscriptions : [];
     var mine = subs.filter(function (x) { return !x.assumed; });
     var known = mine.filter(function (x) { return typeof x.fee_total === 'number'; });
-    if (known.length) {
-      var total = known.reduce(function (a, x) { return a + x.fee_total; }, 0);
-      var partial = known.length < mine.length || st.subscription_usd_complete === false;
-      out.push([usdText(total) + (partial ? '+' : ''), 'subscription fees' + (partial ? ' (incomplete)' : '')]);
+    if (known.length && typeof st.subscription_usd === 'number') {
+      var partial = st.subscription_usd_complete === false;
+      out.push([usdText(st.subscription_usd) + (partial ? '+' : ''), 'subscription fees' + (partial ? ' (incomplete)' : '')]);
     }
     subs.forEach(function (x) {
       var plan = String(x.plan || '').trim() ? String(x.plan) : '(unnamed plan)';
       if (Array.isArray(x.sources) && x.sources.length > 1) plan += ' (' + x.sources.join(', ') + ')';
       if (x.months > 1) plan += ' × ' + x.months + ' months';
-      if (x.assumed) plan += ' (default plan — not confirmed)';
+      if (x.assumed) plan += ' (a default plan, not confirmed — not counted as spent)';
       out.push([typeof x.fee_total === 'number' ? usdText(x.fee_total) : 'fee not set', plan]);
     });
     if (typeof st.list_usd === 'number') {
-      out.push([(st.incomplete_sessions > 0 ? '≥ ' : '') + usdText(st.list_usd), 'value at API list price']);
+      out.push([(st.incomplete_sessions > 0 || uncounted ? '≥ ' : '') + usdText(st.list_usd), 'value at API list price']);
+    }
+    if (uncounted) {
+      out.push([String(st.uncounted_sessions), 'sessions not counted yet (figures are lower bounds)']);
     }
     return out;
   }
