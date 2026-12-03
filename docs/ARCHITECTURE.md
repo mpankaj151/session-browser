@@ -150,7 +150,9 @@ CLI's own recorded cost, as OpenCode's — `list-price`, `free`, or `legacy` for
 pre-v3 figure not yet re-costed; which basis a CLI's sessions get is set by its
 `[billing.<cli>]` table over the flat `[billing]` default — `sbconfig.billing_for()`),
 and
-`cost_complete` = 0 when anything could not be priced; an unknown model is NULL, never $0 — except that a `legacy` row whose
+`cost_complete` = 0 when anything could not be priced at list price; an unknown model is NULL, never $0 — and
+`billed_complete` says the same of the billed figure (NULL under a subscription), so a
+gateway model with no list price but a recorded cost is list-incomplete yet billed-exact — except that a `legacy` row whose
 re-cost prices nothing keeps its old figure rather than lose it. Screens show
 `indexer.DISPLAY_COST`: the recorded cost for a `source` row (its list price if
 nothing was recorded), else `cost_usd`.

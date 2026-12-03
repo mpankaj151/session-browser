@@ -93,8 +93,9 @@ def test_schema_v3_tables_and_columns():
     ev = {r[1] for r in conn.execute("PRAGMA table_info(usage_events)")}
     assert {"event_id", "cache_write_5m_tokens", "cache_write_1h_tokens",
             "list_usd", "source_usd", "is_aggregate"} <= ev, ev
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
-    print("  ok  schema v3: usage_events table, cost provenance columns, user_version=3")
+    assert "billed_complete" in cols, cols                       # schema v4
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+    print("  ok  schema v3+v4: usage_events table, cost provenance columns, user_version=4")
 
 
 def test_migration_marks_existing_costs_legacy():
@@ -637,10 +638,13 @@ def test_source_billing_with_unrecorded_event_is_incomplete():
         _stored("e1", "claude-opus-5-5", "o1", output_tokens=M, source_usd=0.5),
         _stored("e2", "claude-opus-5-5", "o1", output_tokens=M)])        # no recorded cost
     r = usage.rollup_session(conn, "o1", {"mode": "api", "cost_provider": "source"})
-    assert (r["cost_billed_usd"], r["cost_basis"], r["cost_complete"]) == (0.5, "source", 0), r
-    # The same events under a subscription: the list price is complete.
+    # Schema v4: the billed sum is partial (billed_complete 0); the list value, every
+    # event priced, is complete — cost_complete no longer looks at source_usd.
+    assert (r["cost_billed_usd"], r["cost_basis"], r["cost_complete"], r["billed_complete"]) == (
+        0.5, "source", 1, 0), r
+    # The same events under a subscription: the list price is complete, nothing billed.
     r = usage.rollup_session(conn, "o1", _SUBSCRIPTION)
-    assert r["cost_complete"] == 1, r
+    assert (r["cost_complete"], r["billed_complete"]) == (1, None), r
     print("  ok  roll-up: a partial recorded sum under api/source is flagged incomplete")
 
 
@@ -758,7 +762,7 @@ def test_v2_registry_self_heals_through_connect():
     raw.commit()
     raw.close()
     conn = indexer.connect(tmp.name)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
     idx = {r[0] for r in conn.execute(
         "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'usage_events'")}
     assert {"idx_usage_session", "idx_usage_ts"} <= idx, idx
@@ -766,7 +770,7 @@ def test_v2_registry_self_heals_through_connect():
         "SELECT session_id, cost_usd, cost_billed_usd, cost_basis, cost_complete FROM sessions")}
     assert rows == {"c1": (6013.52, None, "legacy", 0), "o1": (0.0185, 0.0185, "source", 1),
                     "n1": (None, None, None, None)}, rows
-    print("  ok  indexer.connect(): a v2 registry heals to v3 with indexes and cost labels")
+    print("  ok  indexer.connect(): a v2 registry heals to v4 with indexes and cost labels")
 
 
 # --- Task 5: compute-costs on events, the temporary adapters, display compatibility ---
@@ -4378,6 +4382,214 @@ def test_keep_legacy_yields_to_a_recorded_source_cost():
     assert _session_row(conn, "f", "cost_usd", "cost_billed_usd", "cost_basis") == (
         None, 0.02, "source")
     print("  ok  roll-up: only a whole recorded source cost replaces a legacy figure")
+
+
+# --- Task 9: usage API on events ---
+_OC_API = {"mode": "api", "plan": "", "monthly_usd": 0, "cost_provider": "source"}
+_API_COMPUTED = {"mode": "api", "plan": "", "monthly_usd": None, "cost_provider": "computed"}
+_FREE = {"mode": "free", "plan": "", "monthly_usd": None, "cost_provider": "computed"}
+
+
+def _oc_event(eid, sid, source_usd, model="portkey/glm-5.1", **kw):
+    """An OpenCode per-message event, priced as record_session prices it (a Portkey GLM
+    model has no list price, so list_usd stays None)."""
+    kw.setdefault("ts", "2026-11-29T10:00:00Z")
+    kw.setdefault("output_tokens", 100)
+    ev = UsageEvent(event_id=eid, session_id=sid, cli_source="opencode", model=model,
+                    source_usd=source_usd, **kw)
+    ev.list_usd = costs.price_event(ev)
+    ev.price_version = costs.load_pricing()["version"]
+    return ev
+
+
+def _flags(conn, sid):
+    return _session_row(conn, sid, "cost_complete", "billed_complete")
+
+
+def test_billed_complete_splits_from_list_completeness_for_opencode():
+    """An OpenCode gateway session on a model with no list price and a recorded cost on
+    every message: the list value is incomplete, the billed figure is exact."""
+    conn = _db_with_session("oc", "opencode")
+    usage.replace_session_events(conn, "oc", [_oc_event("m1", "oc", 0.0185),
+                                              _oc_event("m2", "oc", 0.0215)])
+    r = usage.rollup_session(conn, "oc", _OC_API)
+    assert (r["cost_usd"], r["cost_billed_usd"], r["cost_basis"]) == (None, 0.04, "source"), r
+    assert (r["cost_complete"], r["billed_complete"]) == (0, 1), r
+    assert _flags(conn, "oc") == (0, 1)
+    # One message without a recorded cost: the billed sum is partial.
+    usage.replace_session_events(conn, "oc", [_oc_event("m3", "oc", None)])
+    r = usage.rollup_session(conn, "oc", _OC_API)
+    assert (r["cost_complete"], r["billed_complete"]) == (0, 0), r
+    assert _flags(conn, "oc") == (0, 0)
+    # A list-priced model with one unrecorded message: the LIST value is now complete
+    # (cost_complete no longer depends on source_usd), the billed one is not.
+    conn = _db_with_session("oc2", "opencode")
+    usage.replace_session_events(conn, "oc2", [
+        _oc_event("g1", "oc2", 0.01, model="claude-opus-5-5"),
+        _oc_event("g2", "oc2", None, model="claude-opus-5-5")])
+    r = usage.rollup_session(conn, "oc2", _OC_API)
+    assert r["cost_usd"] is not None and (r["cost_complete"], r["billed_complete"]) == (1, 0), r
+    # Events that could not be stored leave both incomplete.
+    conn = _db_with_session("oc3", "opencode")
+    usage.replace_session_events(conn, "oc3", [_oc_event("h1", "oc3", 0.5)])
+    r = usage.rollup_session(conn, "oc3", _OC_API, missing_events=1)
+    assert (r["cost_complete"], r["billed_complete"]) == (0, 0), r
+    print("  ok  billed_complete: OpenCode no-list-price + recorded cost -> list 0, billed 1")
+
+
+def test_billed_complete_by_basis():
+    conn = _db_with_session("sub")
+    usage.replace_session_events(conn, "sub", [_stored("a1", "claude-opus-5-5", "sub",
+                                                       output_tokens=M)])
+    r = usage.rollup_session(conn, "sub", _SUBSCRIPTION)
+    assert (r["cost_basis"], r["cost_complete"], r["billed_complete"]) == ("subscription", 1, None), r
+    assert _flags(conn, "sub") == (1, None)
+    # api / computed: the billed figure IS the list figure, so the flags are equal.
+    for missing, want in ((0, 1), (1, 0)):
+        r = usage.rollup_session(conn, "sub", _API_COMPUTED, missing_events=missing)
+        assert (r["cost_basis"], r["cost_complete"], r["billed_complete"]) == (
+            "list-price", want, want), (missing, r)
+        assert _flags(conn, "sub") == (want, want)
+    usage.replace_session_events(conn, "sub", [_stored("a2", "gpt-9-max", "sub", output_tokens=5)])
+    r = usage.rollup_session(conn, "sub", _API_COMPUTED)
+    assert (r["cost_complete"], r["billed_complete"]) == (0, 0), r       # unpriced model
+    # free: nothing is paid, so the billed 0.0 is exact whatever the list value.
+    r = usage.rollup_session(conn, "sub", _FREE)
+    assert (r["cost_basis"], r["cost_billed_usd"], r["cost_complete"], r["billed_complete"]) == (
+        "free", 0.0, 0, 1), r
+    # The keep-legacy branch keeps both flags as they are.
+    conn = _db_with_session("lg")
+    conn.execute("UPDATE sessions SET cost_usd = 2.5, cost_basis = 'legacy', cost_complete = 0, "
+                 "billed_complete = 0 WHERE session_id = 'lg'")
+    usage.replace_session_events(conn, "lg", [_stored("l1", "gpt-9-max", "lg", output_tokens=7)])
+    r = usage.rollup_session(conn, "lg", _API_COMPUTED)
+    assert (r["cost_usd"], r["cost_basis"], r["cost_complete"], r["billed_complete"]) == (
+        2.5, "legacy", 0, 0), r
+    assert _flags(conn, "lg") == (0, 0)
+    # A verified-empty OpenCode session: zero is exact on both counts.
+    conn = _db_with_session("e", "opencode")
+    r = usage.rollup_session(conn, "e", _OC_API, empty_is_zero=True)
+    assert (r["cost_complete"], r["billed_complete"]) == (1, 1), r
+    print("  ok  billed_complete: subscription NULL, api/computed = cost_complete, free 1, "
+          "legacy kept")
+
+
+# The `sessions` table as schema v3 left it: v2's columns then v3's cost columns. Frozen,
+# like _V2_SESSIONS_DDL: it is the shape of a registry that has not pulled v4 yet.
+_V3_SESSIONS_DDL = _V2_SESSIONS_DDL.replace(
+    "archived_reason TEXT, archived_at TIMESTAMP\n",
+    "archived_reason TEXT, archived_at TIMESTAMP,\n"
+    "    cache_write_1h_tokens INTEGER, cost_billed_usd REAL, cost_basis TEXT,\n"
+    "    cost_complete INTEGER, price_version TEXT, premium_requests REAL,\n"
+    "    cost_computed_at TIMESTAMP\n")
+
+
+def _v3_db(rows: list[tuple], events: list[tuple]) -> sqlite3.Connection:
+    """A v3 registry (user_version 3, no billed_complete) in a private temp directory,
+    holding `rows` (session_id, cli_source, cost_usd, cost_billed_usd, cost_basis,
+    cost_complete) and `events` (event_id, session_id, output_tokens, source_usd).
+    A plain sqlite3 connection, so migrate() is called by the test itself."""
+    db = Path(tempfile.mkdtemp()) / "registry.db"
+    conn = sqlite3.connect(str(db))
+    conn.executescript(_V3_SESSIONS_DDL)
+    mig = _load_script("migrate-db")
+    conn.executescript(mig.BASE_DDL)            # usage_events exactly as v3 created it
+    assert "billed_complete" not in {r[1] for r in conn.execute("PRAGMA table_info(sessions)")}
+    conn.executemany("INSERT INTO sessions (session_id, cli_source, cost_usd, cost_billed_usd, "
+                     "cost_basis, cost_complete) VALUES (?, ?, ?, ?, ?, ?)", rows)
+    conn.executemany("INSERT INTO usage_events (event_id, session_id, cli_source, ts, model, "
+                     "output_tokens, source_usd) VALUES (?, ?, 'opencode', "
+                     "'2026-11-29T10:00:00Z', 'portkey/glm-5.1', ?, ?)", events)
+    conn.execute("PRAGMA user_version = 3")
+    conn.commit()
+    return conn
+
+
+def test_migration_backfills_billed_complete_on_a_v3_registry():
+    rows = [("lg", "claude", 6.0, None, "legacy", 0),
+            ("fr", "claude", 1.0, 0.0, "free", 0),
+            ("lp1", "claude", 2.0, 2.0, "list-price", 1),
+            ("lp0", "claude", 2.0, 2.0, "list-price", 0),
+            ("src_whole", "opencode", None, 0.04, "source", 0),
+            ("src_part", "opencode", None, 0.02, "source", 0),
+            ("src_zero_tok", "opencode", None, 0.02, "source", 0),
+            ("src_pre_v3", "opencode", 0.0185, 0.0185, "source", 1),
+            ("sub", "claude", 3.0, None, "subscription", 1),
+            ("never", "codex", None, None, None, None)]
+    events = [("w1", "src_whole", 100, 0.02), ("w2", "src_whole", 50, 0.02),
+              ("p1", "src_part", 100, 0.02), ("p2", "src_part", 100, None),
+              ("z1", "src_zero_tok", 100, 0.02), ("z2", "src_zero_tok", 0, None)]
+    conn = _v3_db(rows, events)
+    migrate(conn)
+    first = {r[0]: r[1:] for r in conn.execute(
+        "SELECT session_id, billed_complete, cost_complete FROM sessions")}
+    assert first == {"lg": (0, 0), "fr": (1, 0), "lp1": (1, 1), "lp0": (0, 0),
+                     "src_whole": (1, 0), "src_part": (0, 0), "src_zero_tok": (1, 0),
+                     "src_pre_v3": (1, 1), "sub": (None, 1), "never": (None, None)}, first
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+    # Idempotent, and only rows still NULL: a value a roll-up wrote is never overwritten.
+    conn.execute("UPDATE sessions SET billed_complete = 0 WHERE session_id = 'src_whole'")
+    conn.commit()
+    migrate(conn)
+    again = {r[0]: r[1:] for r in conn.execute(
+        "SELECT session_id, billed_complete, cost_complete FROM sessions")}
+    assert again == {**first, "src_whole": (0, 0)}, again
+    print("  ok  migrate v3 -> v4: billed_complete backfilled per basis, once, cost_complete "
+          "untouched")
+
+
+def _v2_db_private(session_id: str, cost_usd: float, cli_source: str) -> str:
+    """_v2_db_with_row(), but in a private temp directory; returns the file's path."""
+    db = Path(tempfile.mkdtemp()) / "registry.db"
+    conn = sqlite3.connect(str(db))
+    conn.executescript(_V2_SESSIONS_DDL)
+    conn.execute("INSERT INTO sessions (session_id, cli_source, cost_usd) VALUES (?, ?, ?)",
+                 (session_id, cli_source, cost_usd))
+    conn.execute("PRAGMA user_version = 2")
+    conn.commit()
+    conn.close()
+    return str(db)
+
+
+def test_office_laptop_glm_session_is_billed_complete_after_upgrade():
+    """A v2 registry with a Portkey GLM session: the self-heal labels its pre-v3 figure
+    and backfills billed_complete 1, and after one nightly pass the session's billed
+    figure — OpenCode's recorded cost, with no list price anywhere — is still exact and
+    flagged complete, while its list value is flagged incomplete."""
+    from sources.opencode import OpenCodeSource
+    sid = "ses_" + "officeGlmV4".ljust(26, "0")
+    db = _v2_db_private(sid, 0.0185, "opencode")
+    conn = indexer.connect(db)                                   # v2 -> v4
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+    assert _session_row(conn, sid, "cost_basis", "cost_billed_usd", "billed_complete") == (
+        "source", 0.0185, 1)
+    tmp = Path(tempfile.mkdtemp())
+    path = _mirror(tmp / "mirror" / f"{sid}.jsonl", sid, {"portkey/glm-5.1": {
+        "input": 120, "output": 900, "cache_read": 5000, "cache_write": 300, "cost": 0.0185}})
+    src = OpenCodeSource(data_dir=tmp / "data", mirror_dir=tmp / "mirror")
+    r = _with_billing(_PRE_PLAN_CONFIG, lambda: cc.process(path, src, conn))
+    conn.commit()
+    assert (r["cost_billed_usd"], r["cost_basis"], r["billed_complete"]) == (0.0185, "source", 1), r
+    assert _session_row(conn, sid, "cost_usd", "cost_billed_usd", "cost_complete",
+                        "billed_complete") == (None, 0.0185, 0, 1)
+    print("  ok  office laptop: after upgrade + one nightly pass a GLM session is billed-complete")
+
+
+def test_vault_recost_with_subagents_marks_the_billed_figure_incomplete_too():
+    """--legacy-from-vault marks a Claude copy that spawned a subagent incomplete; under
+    api/computed its billed figure is the list figure, so billed_complete follows."""
+    vault = Path(tempfile.mkdtemp())
+    task = _asst("msg_T9", {"output_tokens": 5})
+    task["message"]["content"] = [{"type": "tool_use", "id": "t1", "name": "Task", "input": {}}]
+    _write_jsonl(vault / "raw" / "2026" / "11" / "spawner.jsonl", [task])
+    conn = _db_with_session("spawner")
+    conn.execute("UPDATE sessions SET cost_usd = 99.5, cost_basis = 'legacy', cost_complete = 0")
+    n = _with_billing(_OLD_FLAT + '[billing.claude]\nmode = "api"\n', lambda: _with_archive(
+        vault, lambda: cc.recost_legacy_from_vault(conn, {"claude": _VaultAdapter(None)})))
+    assert n == 1, n
+    assert _session_row(conn, "spawner", "cost_basis", "cost_complete", "billed_complete") == (
+        "list-price", 0, 0)
+    print("  ok  --legacy-from-vault: a subagent-spawning copy is billed-incomplete under api")
 
 
 if __name__ == "__main__":

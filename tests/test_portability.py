@@ -297,9 +297,11 @@ def test_office_laptop_opencode_portkey_v2_registry():
     assert "✗" not in out and "Traceback" not in out, out[-1500:]
     db = sqlite3.connect(lap.env["SB_DB"])
     try:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 4
         rows = {sid: (basis, billed, computed) for sid, basis, billed, computed in db.execute(
             "SELECT session_id, cost_basis, cost_billed_usd, cost_computed_at FROM sessions")}
+        flags = {sid: (lc, bc) for sid, lc, bc in db.execute(
+            "SELECT session_id, cost_complete, billed_complete FROM sessions")}
         events = {sid: (eid, agg, usd) for sid, eid, agg, usd in db.execute(
             "SELECT session_id, event_id, is_aggregate, source_usd FROM usage_events")}
         n_events = db.execute("SELECT COUNT(*) FROM usage_events").fetchone()[0]
@@ -309,6 +311,11 @@ def test_office_laptop_opencode_portkey_v2_registry():
     for sid, (_, cost) in _OFFICE.items():
         basis, billed, computed = rows[sid]
         assert basis == "source" and billed == cost and computed, (sid, rows[sid])
+        # The recorded cost is the exact billed figure — flagged complete for every model,
+        # the GLM one included although it has no list price (its list value is incomplete).
+        assert flags[sid][1] == 1, (sid, flags[sid])
+    glm = next(sid for sid, (model, _) in _OFFICE.items() if "glm" in model)
+    assert flags[glm] == (0, 1), flags
     # The cost pass wrote the new tables: one per-message event per session (each mirror
     # holds one assistant message), carrying the cost OpenCode recorded for it.
     assert n_events == 3, events

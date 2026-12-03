@@ -15,9 +15,10 @@ All the work per transcript is usage.record_session(): the source's extractor
 (usage_extractors.EXTRACTORS) reads its events, costs.price_event() prices each at the
 exact model id's dated list price, and the roll-up writes the session row — cost_usd
 (list price), cost_billed_usd and cost_basis (what was actually billed, and how that is
-known), cost_complete (0 when anything could not be priced). How each source is billed
-comes from config.toml's [billing] tables (sbconfig.billing_for). This script only walks
-the transcripts and reports.
+known), cost_complete (0 when anything could not be priced at list price) and
+billed_complete (0 when the billed figure is partial; NULL under a subscription). How
+each source is billed comes from config.toml's [billing] tables (sbconfig.billing_for).
+This script only walks the transcripts and reports.
 
 Rules that keep the numbers honest:
   * A model pricing.json does not list by its exact id is never priced as a similar
@@ -100,10 +101,14 @@ def _session_id(adapter, path: Path) -> str:
 
 
 def _shown(r: dict) -> str:
-    """The dollar column of a per-file line: list price, else the billed figure."""
-    usd = r["cost_usd"] if r["cost_usd"] is not None else r["cost_billed_usd"]
+    """The dollar column of a per-file line: list price, else the billed figure — each
+    marked incomplete by its own flag (cost_complete for the list price,
+    billed_complete for the billed figure; cost_complete when there is neither)."""
+    usd, complete = r["cost_usd"], r["cost_complete"]
+    if usd is None and r["cost_billed_usd"] is not None:
+        usd, complete = r["cost_billed_usd"], r.get("billed_complete")
     text = "unpriced" if usd is None else f"${usd:.4f}"
-    return text + ("" if r["cost_complete"] else " (incomplete)")
+    return text + ("" if complete else " (incomplete)")
 
 
 class _AsSession:
@@ -192,8 +197,11 @@ def recost_legacy_from_vault(conn, registry: dict, bad: set | None = None) -> in
             spawned = source == "claude" and _spawned_subagents(copy)
             r = usage.record_session(copy, _AsSession(adapter, sid), conn, billing)
             if r and spawned:
-                conn.execute("UPDATE sessions SET cost_complete = 0 WHERE session_id = ?",
-                             (sid,))
+                # Calls are missing (the subagents'), so the list value is incomplete, and
+                # so is a billed figure computed from it — or recorded per call.
+                conn.execute("UPDATE sessions SET cost_complete = 0, billed_complete = "
+                             "CASE WHEN cost_basis IN ('list-price', 'source') THEN 0 "
+                             "ELSE billed_complete END WHERE session_id = ?", (sid,))
             conn.commit()
             if r:
                 done += 1
@@ -222,7 +230,10 @@ def relabel_without_transcript(conn, live: set, sources: list[str] | None,
     skipped (see _billing).
 
     The stored events cannot say whether the last read of the transcript was whole, so
-    a row that was incomplete stays incomplete; and since nothing is re-priced, the row's
+    a row whose cost_complete was 0 is rolled up as if events were missing — it stays
+    incomplete, and so does its billed figure, even where its list value alone was the
+    gap (the safe direction: never an exact flag on a guess); and since nothing is
+    re-priced, the row's
     price_version is the one its events were priced with (the row's previous one when
     they carry none), not the current table's. Each
     row is guarded and committed on its own, like the other passes.

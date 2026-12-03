@@ -14,7 +14,8 @@ scripts/migrate-db.py creates.
 It also owns that table's writes and the session figures derived from it:
   * replace_session_events() stores one session's events;
   * rollup_session() sums them onto the session's `sessions` row — tokens, models, the
-    list-price cost, whether that cost is complete, and the billed figure and its basis;
+    list-price cost and whether it is complete, and the billed figure, its basis and
+    whether it is complete;
   * record_session() does the whole pass for one transcript: extract, price, store, roll up.
 None of them commits; the caller owns the transaction.
 """
@@ -226,19 +227,29 @@ def rollup_session(conn, session_id: str, billing: dict, missing_events: int = 0
                                       (ties: alphabetical first), over the subagents
                                       only when there is no main thread
       cost_usd                        sum of the priced events' list_usd; NULL if none
-      cost_complete                   1 unless an event with tokens is unpriced, or an
+      cost_complete                   completeness of cost_usd, the LIST value only: 1
+                                      unless an event with tokens is unpriced, or an
                                       aggregate event sits on a model priced by prompt
-                                      size (its figure is then only a lower bound), or —
-                                      when the billed figure is the source's own record
-                                      (api / source) — an event with tokens has no
-                                      recorded cost, so the billed sum is partial; or
+                                      size (its figure is then only a lower bound), or
                                       `missing_events` of the session's events could
-                                      not be stored at all
+                                      not be stored at all. It does not look at
+                                      source_usd — that is billed_complete's business
       price_version                   the current pricing.json version
       cost_computed_at                now, UTC
       cost_billed_usd / cost_basis    by `billing` — see _billed()
+      billed_complete                 completeness of cost_billed_usd, by basis:
+                                        'source'        1 when every event with tokens
+                                                        has a recorded source_usd and
+                                                        `missing_events` is 0, else 0
+                                        'list-price'    cost_complete
+                                        'free'          1
+                                        'subscription'  NULL (nothing billed per session)
+                                      So a gateway OpenCode session on a model with no
+                                      list price, with a cost recorded on every message,
+                                      is cost_complete 0 and billed_complete 1.
 
-    cost_usd, cost_basis and cost_billed_usd are always written together, in one
+    cost_usd, cost_basis, cost_billed_usd and both completeness flags are always
+    written together, in one
     statement: the nightly migration labels any row with a cost and no basis 'legacy',
     and a billed figure left over from an earlier pass would contradict the new cost.
 
@@ -249,7 +260,8 @@ def rollup_session(conn, session_id: str, billing: dict, missing_events: int = 0
     the row is written with zero tokens and a cost, list and billed, of 0.0. And when no event could be
     priced (cost_usd would be NULL) on a row still labelled 'legacy', its cost_usd,
     cost_basis, cost_complete, cost_billed_usd and price_version are kept as they are:
-    a NULL is no better a figure than the old one, and no row may lose a value it had.
+    a NULL is no better a figure than the old one, and no row may lose a value it had
+    (billed_complete is kept with them).
     The exception is source billing (api / source) with a WHOLE recorded cost — at least
     one event carries source_usd, every event with tokens does, and no event is missing
     (`missing_events` 0): that recorded sum is the billed figure, so the row takes it
@@ -312,6 +324,11 @@ def rollup_session(conn, session_id: str, billing: dict, missing_events: int = 0
     cost_usd = _round(list_sum)
     billed, basis = _billed(billing, cost_usd, _round(source_sum))
     partial_source = basis == "source" and bool(unrecorded)
+    # The two completeness flags (see the docstring): the list value's, and the billed
+    # figure's by basis.
+    cost_complete = 0 if (unpriced or aggregate_tiered or missing_events) else 1
+    billed_complete = {"source": 0 if (partial_source or missing_events) else 1,
+                       "list-price": cost_complete, "free": 1}.get(basis)
     values = {
         "input_tokens": inp, "output_tokens": out, "cache_read_tokens": cache_read,
         "cache_write_tokens": cache_write, "cache_write_1h_tokens": cache_1h,
@@ -319,16 +336,16 @@ def rollup_session(conn, session_id: str, billing: dict, missing_events: int = 0
         "models_used": json.dumps(models) if models else None,
         "model_used": model_used,
         "cost_usd": cost_usd,
-        "cost_complete": 0 if (unpriced or aggregate_tiered or partial_source
-                               or missing_events) else 1,
+        "cost_complete": cost_complete,
         "price_version": pricing.get("version", ""),
         "cost_computed_at": datetime.now(timezone.utc).isoformat(
             timespec="milliseconds").replace("+00:00", "Z"),
         "cost_billed_usd": billed, "cost_basis": basis,
+        "billed_complete": billed_complete,
     }
     # :keep_legacy is 1 when there is no new figure to offer — nothing was list-priced
     # and, under source billing, the recorded sum is absent or partial; a row still
-    # labelled 'legacy' then keeps each cost column's stored value (the five are written,
+    # labelled 'legacy' then keeps each cost column's stored value (the six are written,
     # or kept, together).
     whole_source = (basis == "source" and billed is not None and not partial_source
                     and not missing_events)
@@ -337,7 +354,8 @@ def rollup_session(conn, session_id: str, billing: dict, missing_events: int = 0
             "SELECT cost_basis FROM sessions WHERE session_id = ?",
             (session_id,)).fetchone() or (None,))[0] == "legacy":
         return {}
-    cost_cols = ("cost_usd", "cost_complete", "price_version", "cost_billed_usd", "cost_basis")
+    cost_cols = ("cost_usd", "cost_complete", "price_version", "cost_billed_usd", "cost_basis",
+                 "billed_complete")
     keep = ("CASE WHEN :keep_legacy AND cost_basis = 'legacy' "
             "THEN {col} ELSE :{col} END")
     conn.execute(

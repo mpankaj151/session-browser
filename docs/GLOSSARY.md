@@ -75,7 +75,8 @@ each term. Terms are grouped by theme; **bold** marks the defined term.
   `legacy` (a figure from before per-event pricing, kept until it is re-costed).
   Which one a session gets is set per CLI by config.toml's `[billing]` table and its
   `[billing.<cli>]` overrides (see docs/SETUP.md, "Billing per CLI"). `cost_complete`
-  is 0 when any event could not be priced.
+  is 0 when any event could not be priced at list price; `billed_complete` is 0 when
+  the billed figure is partial (NULL under a subscription, where nothing is billed).
 - **Pricing tier** — one price row in `pricing.json`: the per-million-token prices for a
   model, listed under its exact id and in force from a dated `from` day. A few models
   split a row into prompt-size tiers, chosen per request.
