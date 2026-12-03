@@ -524,8 +524,11 @@ def test_build_report_structure():
     conn = _temp_db()
     try:
         _digest_fixture(conn)  # 3 sessions on 2026-06-01, one unsummarized
-        conn.execute("UPDATE sessions SET turn_count=8, cost_usd=1.25 "
-                     "WHERE session_id='a1'")
+        conn.execute("UPDATE sessions SET turn_count=8, cost_usd=1.25, cost_basis='subscription', "
+                     "cost_complete=1 WHERE session_id='a1'")
+        conn.execute("INSERT INTO usage_events (event_id, session_id, cli_source, ts, model, "
+                     "output_tokens, list_usd) VALUES ('e1', 'a1', 'claude', "
+                     "'2026-06-01T10:00:00Z', 'claude-opus-5-5', 10, 1.25)")
         conn.execute("INSERT INTO session_artifacts (session_id, type, content, turn_index) "
                      "VALUES ('a1','decision','ship it — see https://github.com/x/y/pull/7',0)")
         conn.commit()
@@ -541,7 +544,18 @@ def test_build_report_structure():
         assert a1["journal"].startswith("## Accomplishments")
         assert a1["links"] == ["https://github.com/x/y/pull/7"]
         assert a1["week"] == "2026-W23" and not a1["trivial"]
-        assert rep["stats"]["cost_usd"] == 1.25
+        st = rep["stats"]
+        assert "cost_usd" not in st and "cost_is_notional" not in st, st
+        # Money from the usage events, as the Usage tab counts it: the list value, no
+        # metered spend (Claude is on the example's subscription), and no fee counted as
+        # spent — the example's plan is an assumed default, listed but not in the total.
+        assert (st["list_usd"], st["billed_usd"], st["subscription_usd"],
+                st["subscription_usd_complete"], st["assumed_subscriptions"]) == (
+            1.25, None, None, True, 1), st
+        assert [(x["plan"], x["sources"], x["list_usd"]) for x in st["subscriptions"]] == [
+            ("Claude Max 5x", ["claude"], 1.25)], st
+        assert (st["incomplete_sessions"], st["billed_incomplete_sessions"],
+                st["legacy_sessions"]) == (0, 0, 0), st
         # out-of-window -> empty
         empty = rd.build_report(conn, date(2026, 7, 1), date(2026, 7, 31), "July",
                                 tz=_tz.utc)

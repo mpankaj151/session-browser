@@ -278,10 +278,16 @@ spec = importlib.util.spec_from_file_location("sb_mcp", sys.argv[1] + "/mcp/sess
 mcp = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mcp)
 rows = c.get("/api/sessions").get_json()
-print(json.dumps({"rows": {s["session_id"]: s["cost"]["usd"] for s in rows},
-                  "mcp": {s["session_id"]: mcp.get_session_summary(s["session_id"])["cost_usd"]
+usage = c.get("/api/stats/timeseries").get_json()
+print(json.dumps({"rows": {s["session_id"]: s["cost"]["billed_usd"] for s in rows},
+                  "complete": {s["session_id"]: s["cost"]["billed_complete"] for s in rows},
+                  "mcp": {s["session_id"]: mcp.get_session_summary(s["session_id"])["cost_billed_usd"]
                           for s in rows},
-                  "total": c.get("/api/stats/timeseries").get_json()["totals"]["cost"]}))
+                  "mcp_complete": {s["session_id"]:
+                                   mcp.get_session_summary(s["session_id"])["cost_billed_complete"]
+                                   for s in rows},
+                  "total": sum(r["billed_usd"] for r in usage["by_source"]),
+                  "error": usage["error"]}))
 """
 
 
@@ -297,29 +303,45 @@ def test_office_laptop_opencode_portkey_v2_registry():
     assert "✗" not in out and "Traceback" not in out, out[-1500:]
     db = sqlite3.connect(lap.env["SB_DB"])
     try:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 4
         rows = {sid: (basis, billed, computed) for sid, basis, billed, computed in db.execute(
             "SELECT session_id, cost_basis, cost_billed_usd, cost_computed_at FROM sessions")}
-        events = db.execute("SELECT COUNT(*), SUM(is_aggregate) FROM usage_events").fetchone()
+        flags = {sid: (lc, bc) for sid, lc, bc in db.execute(
+            "SELECT session_id, cost_complete, billed_complete FROM sessions")}
+        events = {sid: (eid, agg, usd) for sid, eid, agg, usd in db.execute(
+            "SELECT session_id, event_id, is_aggregate, source_usd FROM usage_events")}
+        n_events = db.execute("SELECT COUNT(*) FROM usage_events").fetchone()[0]
     finally:
         db.close()
     assert set(rows) == set(_OFFICE), rows
     for sid, (_, cost) in _OFFICE.items():
         basis, billed, computed = rows[sid]
         assert basis == "source" and billed == cost and computed, (sid, rows[sid])
-    assert events == (3, 3), events                  # the cost pass wrote the new tables
+        # The recorded cost is the exact billed figure — flagged complete for every model,
+        # the GLM one included although it has no list price (its list value is incomplete).
+        assert flags[sid][1] == 1, (sid, flags[sid])
+    glm = next(sid for sid, (model, _) in _OFFICE.items() if "glm" in model)
+    assert flags[glm] == (0, 1), flags
+    # The cost pass wrote the new tables: one per-message event per session (each mirror
+    # holds one assistant message), carrying the cost OpenCode recorded for it.
+    assert n_events == 3, events
+    assert events == {sid: (f"msg_{sid[4:]}_0", 0, c) for sid, (_, c) in _OFFICE.items()}, events
     p = lap.run(sys.executable, "-c", _SHOWN, str(_REPO))
     assert p.returncode == 0, _out(p)[-1500:]
     shown = json.loads(p.stdout.strip().splitlines()[-1])
     assert shown["rows"] == {sid: c for sid, (_, c) in _OFFICE.items()}, shown
-    assert shown["mcp"] == shown["rows"], shown
-    assert abs(shown["total"] - sum(c for _, c in _OFFICE.values())) < 1e-9, shown
+    assert shown["complete"] == {sid: True for sid in _OFFICE}, shown
+    assert shown["mcp"] == shown["rows"] and shown["mcp_complete"] == shown["complete"], shown
+    assert shown["error"] is None and abs(shown["total"] - sum(c for _, c in _OFFICE.values())) < 1e-9, shown
+    total = round(sum(c for _, c in _OFFICE.values()), 6)          # 0.133
     stats = lap.script("stats-report.py")            # `sb stats`: the all-time line
     all_line = next(ln for ln in stats.stdout.splitlines() if ln.strip().startswith("all"))
-    assert stats.returncode == 0 and all_line.rstrip().endswith("0.13"), _out(stats)[-800:]
+    assert stats.returncode == 0 and all_line.split()[-1] == f"${total:.2f}", _out(stats)[-800:]
+    assert "Traceback" not in _out(stats), _out(stats)[-800:]
     rep = lap.script("report-data.py", "--window", "all")    # the work-journal report
     assert rep.returncode == 0, _out(rep)[-800:]
-    assert json.loads(rep.stdout)["stats"]["cost_usd"] == 0.13, rep.stdout[-800:]
+    st = json.loads(rep.stdout)["stats"]
+    assert st["billed_usd"] == total and st["billed_incomplete_sessions"] == 0, st
     print("  ok  office laptop: v2 registry + pre-plan config + Portkey OpenCode -> recorded "
           "costs in UI, MCP, stats and report")
 

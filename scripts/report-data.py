@@ -30,6 +30,16 @@ sessions in the window have no summary yet (`unenriched_ids`) or have been used
 since they were last summarised (`stale_ids`), plus an all-time count of
 transcripts on disk versus rows indexed. A consumer that ignores it can silently
 write a review of half the quarter's work.
+
+Money (in `stats`) comes from usage_report.window() — the same events, billing and
+rules as the UI's Usage tab — over the UTC instants the window's local dates denote
+(stated in the output as `usage_window_utc`); on a machine whose zone is UTC this month
+here is the Usage tab's month to the cent. `stats.sessions` counts sessions STARTED in
+the window; `stats.sessions_with_usage` counts the sessions with usage in it — the
+population every money figure covers. Two figures, never one: `list_usd` is the value at API
+list price (under a subscription NOT money spent); `billed_usd` is money actually
+metered (null when nothing was). A subscription's money is its fee: `subscription_usd`,
+the known fees of the user's own (non-assumed) plans — null when there is none.
 """
 from __future__ import annotations
 
@@ -38,13 +48,13 @@ import json
 import re
 import sys
 from collections import defaultdict
-from datetime import date, datetime, timedelta, timezone, tzinfo
+from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import indexer  # noqa: E402
-import sbconfig  # noqa: E402
+import usage_report  # noqa: E402
 
 # Pulls URLs out of summaries, journals and decisions so a report can link to the
 # PR or issue a session was about. Matches http:// or https:// followed by
@@ -214,7 +224,8 @@ def _artifacts(conn, sids: list[str], kind: str) -> dict[str, list[str]]:
 
 
 def build_report(conn, lo: date, hi: date, label: str,
-                 tz: tzinfo | None = None, on_disk: dict[str, int] | None = None) -> dict:
+                 tz: tzinfo | None = None, on_disk: dict[str, int] | None = None,
+                 today: date | None = None) -> dict:
     """Build the whole report object for one window. Read-only; no model call.
 
     `lo`/`hi` are inclusive local dates from resolve_window, `label` the phrase to
@@ -226,7 +237,10 @@ def build_report(conn, lo: date, hi: date, label: str,
     sessions) and `weeks`. Sessions are nested under projects because that is how
     the reports read — per project, then chronologically.
 
-    `conn` is an open registry connection; tests pass a temporary one.
+    `conn` is an open registry connection; tests pass a temporary one. `today` (the
+    local date; tests pin it) decides whether the window is still open: one that ends
+    today takes every event up to now, so this month agrees with the Usage tab even when
+    the UTC date is already tomorrow.
     """
     rows = []
     # One pass over every visible session. indexer.VISIBLE means the rows the user
@@ -239,10 +253,7 @@ def build_report(conn, lo: date, hi: date, label: str,
     # Filtering by date in Python, not in SQL: the window is a range of LOCAL
     # calendar dates and the column is UTC text, so the comparison can only be made
     # after converting each row — and SQLite does not know the machine's zone.
-    # display_cost: indexer.DISPLAY_COST — list price, or a source-billed session's
-    # recorded cost (OpenCode), which has no list price for a model pricing.json lacks.
-    for r in conn.execute(f"SELECT *, {indexer.DISPLAY_COST} AS display_cost FROM sessions "
-                          f"WHERE {indexer.VISIBLE} ORDER BY start_time"):
+    for r in conn.execute(f"SELECT * FROM sessions WHERE {indexer.VISIBLE} ORDER BY start_time"):
         local = _local(r["start_time"], tz)
         if local and lo <= local.date() <= hi:
             rows.append((local, r))
@@ -259,7 +270,7 @@ def build_report(conn, lo: date, hi: date, label: str,
     projects: dict[str, dict] = {}
     weeks: dict[str, int] = defaultdict(int)
     active_days: set[str] = set()
-    cost = 0.0
+    legacy = 0
     unenriched_ids, stale_ids = [], []
 
     # One pass builds every aggregate at once: the histograms, the per-project
@@ -276,10 +287,9 @@ def build_report(conn, lo: date, hi: date, label: str,
         by_source[r["cli_source"]] += 1
         by_type[r["session_type"] or "unclassified"] += 1
         by_outcome[r["outcome"] or "unknown"] += 1
-        # Notional under a flat subscription: the public list-price equivalent of
-        # the session's tokens, not money actually billed. `cost_is_notional` in
-        # the output says which reading applies.
-        cost += r["display_cost"] or 0.0
+        # A figure from the old per-line method: it has no usage events, so it is in
+        # none of the money figures below — counted so a report can say so.
+        legacy += r["cost_basis"] == "legacy"
         day = local.strftime("%Y-%m-%d")
         active_days.add(day)
         # ISO week numbering: isocalendar() returns (year, week, weekday), and the
@@ -341,9 +351,31 @@ def build_report(conn, lo: date, hi: date, label: str,
     }
     if on_disk is not None:
         coverage["on_disk_all_time"] = on_disk
+    # Money over the same calendar days: from local midnight of `lo` to local midnight
+    # after `hi`, as UTC instants, against each usage event's own timestamp. A window that
+    # reaches today stays open to now.
+    # Each bound is resolved in the zone's offset ON ITS OWN DATE (summer time included):
+    # with no explicit zone, datetime.astimezone() applies the machine's rules to that
+    # date, exactly as _local() does for the sessions — never today's offset.
+    today = today or datetime.now().astimezone().date()
+
+    def instant(d: date) -> str:
+        local = (datetime.combine(d, time(), tzinfo=tz) if tz is not None
+                 else datetime.combine(d, time()).astimezone())
+        return local.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+
+    def month_of(ts: str) -> str:
+        # The local calendar month of an event — the month its subscription's fee is
+        # counted for, in the same zone as the window that selected it.
+        dt = _parse_ts(ts)
+        return dt.astimezone(tz).strftime("%Y-%m") if dt else str(ts)[:7]
+    start, end = instant(lo), (None if hi >= today else instant(hi + timedelta(days=1)))
+    money = usage_report.window(conn, start, end, month_of=month_of)
     return {
         "window": {"from": lo.isoformat(), "to": hi.isoformat(), "label": label},
         "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        # The UTC instants the money figures cover ("to" null: up to now).
+        "usage_window_utc": {"from": start + "Z", "to": end and end + "Z"},
         "coverage": coverage,
         "stats": {
             "sessions": len(rows),
@@ -356,11 +388,37 @@ def build_report(conn, lo: date, hi: date, label: str,
             "by_source": dict(sorted(by_source.items())),
             "by_type": dict(sorted(by_type.items(), key=lambda kv: -kv[1])),
             "by_outcome": dict(sorted(by_outcome.items(), key=lambda kv: -kv[1])),
-            "cost_usd": round(cost, 2),
-            # True under a flat subscription: the figure is a list-price
-            # equivalent, an intensity signal, not money billed. The consumer must
-            # label it accordingly.
-            "cost_is_notional": sbconfig.COST_IS_NOTIONAL,
+            # The value at API list price of the window's usage — under a
+            # subscription NOT money spent; the consumer must call it "value at API
+            # list price". None when nothing in the window has a list price.
+            "list_usd": money["list_usd"],
+            # The sessions with usage in the window — the population every money figure
+            # here covers (`sessions` above counts the sessions STARTED in the window).
+            "sessions_with_usage": money["sessions"],
+            # Money actually metered (per-use CLIs: list price or the cost the CLI
+            # recorded; free CLIs: 0). None when nothing was metered — never 0.
+            "billed_usd": money["billed_usd"],
+            # The flat subscriptions in use; each carries months (calendar months used in
+            # the window) and fee_total (monthly_usd × months). subscription_usd is the
+            # sum of the known fee_totals of the NON-assumed ones only — null when none of
+            # them was in use. An `assumed` one is the shipped default plan, not the
+            # user's: listed, counted in assumed_subscriptions, never in subscription_usd,
+            # never reported as money spent. Incomplete when a fee of the user's own plans
+            # is not configured.
+            "subscription_usd": money["subscription_usd"],
+            "subscription_usd_complete": money["subscription_usd_complete"],
+            "assumed_subscriptions": money["assumed_subscriptions"],
+            "subscriptions": money["subscriptions"],
+            # Sessions whose list value / billed figure is only a lower bound.
+            "incomplete_sessions": money["incomplete_sessions"],
+            "billed_incomplete_sessions": money["billed_incomplete_sessions"],
+            # Sessions active in the window whose usage is in none of the figures yet
+            # (no usage events until the nightly cost pass): any makes every figure a
+            # lower bound; those on a metered CLI make billed_usd one too.
+            "uncounted_sessions": money["uncounted_sessions"],
+            "uncounted_billed_sessions": money["uncounted_billed_sessions"],
+            # Sessions on the old per-line figure: in none of the money above.
+            "legacy_sessions": legacy,
         },
         # Busiest project first; weeks in chronological order (the 'YYYY-Www'
         # spelling sorts correctly as text).

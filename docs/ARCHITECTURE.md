@@ -130,26 +130,47 @@ assignments (including JSON form), `user:password@` URL credentials, and
 private-key blocks. Bare hashes in prose survive so the FTS index stays
 searchable by commit SHA.
 
-**Cost is notional under a subscription.** Token totals are real; the dollar
-figure is the public-API list-price equivalent. Under a flat plan (`[billing]
-mode = "subscription"`) it's shown with `≈` as an intensity signal, not money
-billed. The unit priced is one *usage event* — one billed API response — stored
-in `usage_events` (`usage.py`): Claude Code responses are keyed by message id,
-so a response its transcript writes as several lines counts once, and subagent
-transcripts roll into the parent session. Codex, Copilot and OpenCode are, for
-now, one whole-session aggregate event per model. `costs.price_event()` matches
-the exact model id in `pricing.json` (no substring or family fallback) and takes
-the dated price row in force on the event's day, per-request prompt-size tiers
-and modifiers (fast, batch, US inference, web search) included; an aggregate
-event takes the first tier. Each session row then carries `cost_usd` (list
-price), `cost_billed_usd` and `cost_basis` (`subscription`, `source` — the
-CLI's own recorded cost, as OpenCode's — `list-price`, `free`, or `legacy` for a
-pre-v3 figure not yet re-costed; `list-price` and `free` are set by per-source
-billing, which arrives in a later release, so nothing writes them yet), and
-`cost_complete` = 0 when anything could not be priced; an unknown model is NULL, never $0 — except that a `legacy` row whose
-re-cost prices nothing keeps its old figure rather than lose it. Screens show
-`indexer.DISPLAY_COST`: the recorded cost for a `source` row (its list price if
-nothing was recorded), else `cost_usd`.
+**Two figures: list value and billed money.** Token totals are facts; a dollar
+figure is only meaningful with what it is. The unit priced is one *usage event* —
+one billed API response — stored in `usage_events` (`usage.py`): Claude Code
+responses are keyed by message id, so a response its transcript writes as several
+lines counts once, and subagent transcripts roll into the parent session. Codex is
+read per response, as the differences between its running token totals, each on the
+model in force at the time. OpenCode is read per assistant message, each carrying the
+cost OpenCode recorded. Copilot records only whole-session totals, so it is one
+aggregate event per model. `costs.price_event()` matches the exact model id in
+`pricing.json` (no substring or family fallback) and takes the dated price row in
+force on the event's day, per-request prompt-size tiers and modifiers (fast, batch,
+US inference, web search) included; an aggregate event takes the first tier.
+
+Each session row then carries two figures and their labels:
+- `cost_usd` — the **list value**: the events at public API list price. NULL when
+  nothing could be priced; an unknown model is never $0 and never a neighbour's rate.
+- `cost_billed_usd` — the **billed figure**: money actually metered. Under a
+  subscription it is NULL (no session is billed; the plan's monthly fee is the money).
+- `cost_basis` — which applies, from the CLI's `[billing.<cli>]` table over the flat
+  `[billing]` default (`sbconfig.billing_for()`): `subscription`, `list-price` (api,
+  tokens at list price), `source` (api, the CLI's own recorded cost — OpenCode's),
+  `free`, or `legacy` (a pre-v3 figure whose transcript is gone, kept rather than lost).
+- `cost_complete` / `billed_complete` — whether each figure is whole; 0 makes it a
+  lower bound. They are separate, so a gateway model with no list price but a recorded
+  cost is list-incomplete yet billed-exact.
+
+Every screen shows the figure the basis makes meaningful, with words saying which:
+the SPA's `fmtCost()` and its Python twin `usage_report.cost_label()` (Copy Context)
+print "$X at API list price", "$X metered", "$X billed", "free" or "$X (old method)",
+a partial figure as "≥ $X", and an unknown amount as a word ("unpriced", "not
+recorded") — never one merged number; the MCP server hands both figures, the basis
+and both flags to the client as they are. The usage route, `sb stats` and the
+work-journal reports read the events through `usage_report` (`build()` for the Usage
+tab's UTC month, `window()` for any span — UTC days for `sb stats`, the UTC instants
+a report's local dates start and end at), so a month is the same figure everywhere:
+its list value, its metered spend, and the flat subscriptions in use with their fees
+— a plan taken from `config.toml.example` rather than the user's config is marked
+`assumed`, shown as a default and never counted in `subscription_usd`. A session
+with usage but no stored events yet (between an upgrade and the nightly pass) is
+in none of the figures: each period counts it as `uncounted_sessions`, by its
+last activity, and its figures are shown as lower bounds.
 
 **Works on any laptop.** `is_available()` means transcripts on disk, never
 the binary (`has_binary()` is a separate, optional hint for resume/bridge);
@@ -181,6 +202,8 @@ scripts/render-job.py + launchd/ + systemd/         background-job templates
 reasoning.py + scripts/extract-reasoning.py        decision trails
 costs.py + scripts/compute-costs.py                tokens -> USD
 usage.py                                           usage events: store + roll up
+usage_report.py                                    usage figures over the events: Usage tab,
+                                                   sb stats, reports; cost labels
 usage_extractors.py                                transcript -> usage events
 semsearch.py + scripts/embed-sessions.py           numpy cosine vector search
 redact.py                                          secret masking

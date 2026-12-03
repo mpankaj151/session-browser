@@ -3,8 +3,10 @@
 #
 #   ./bin/doctor.sh        (usually run as `sb doctor`)
 #
-# Takes no arguments and changes nothing: every section only reads. It is the first thing
-# to run when something looks wrong, and the thing to paste into a bug report.
+# Takes no arguments and changes no session data: every section only reads, except that
+# the [database] section opens the registry as every tool run does, which upgrades an
+# older registry's schema in place (indexer.connect). It is the first thing to run when
+# something looks wrong, and the thing to paste into a bug report.
 #
 # HOW TO READ THE OUTPUT — three marks, and the middle one matters most:
 #   green ✓   fine.
@@ -13,7 +15,8 @@
 #             --lite install, Claude Code not installed here). Not a problem to fix.
 #   red   ✗   actually broken: fix this.
 #
-# SECTIONS, in order: the venv and its libraries; the registry database; "resume sync"
+# SECTIONS, in order: the venv and its libraries; the registry database; costs (price
+# table age, unpriced models, legacy figures); "resume sync"
 # (duplicate Claude transcripts); which CLIs have transcripts on disk; the enrichment
 # summariser; the Claude hook and the OpenCode plugin; the background jobs and the web UI.
 #
@@ -80,6 +83,95 @@ except Exception as ex:
     print(f"  \033[31m✗\033[0m db error: {ex}")
 PYEOF
 
+echo "[costs]"
+# Three checks on the cost figures (docs/ARCHITECTURE.md has the cost model):
+#   pricing.json age  — list prices are copied by hand from the vendors' pages, and its
+#                       "version" is the date they were checked; past 60 days, re-check.
+#   unpriced models   — a model used in the last 30 days that pricing.json does not list
+#                       by its exact id, on events whose CLI recorded no cost either, has
+#                       no cost at all (never a guessed one). A model with a recorded cost
+#                       (OpenCode through a gateway) is not a pricing gap and is not listed.
+#   legacy rows       — costs written before per-event pricing; compute-costs can re-cost
+#                       the ones whose transcript is gone from their raw-vault copy.
+#   one example plan  — (v4 registries) a flat [billing] that is exactly the example's
+#                       plan and fee, used by more than one subscription CLI in the last
+#                       30 days: an info line, since a copied block may be a guess.
+# Read-only: the registry is opened with mode=ro, and a registry that does not exist yet,
+# or predates the usage_events table (schema v2), simply skips the registry checks.
+"$PY" - "$REPO" <<'PYEOF'
+import json, sqlite3, sys; sys.path.insert(0, sys.argv[1])
+from datetime import date, datetime, timedelta, timezone
+import sbconfig
+AMBER, GREEN, RED = "\033[33m∼\033[0m", "\033[32m✓\033[0m", "\033[31m✗\033[0m"
+try:
+    with open(sbconfig.PRICING_PATH) as fh:
+        version = str(json.load(fh).get("version", ""))
+except Exception as ex:
+    version = None
+    print(f"  {RED} pricing.json unreadable ({ex}) — the cost pass is skipped until it is fixed")
+if version is not None:
+    try:
+        age = (date.today() - date.fromisoformat(version[:10])).days
+    except ValueError:
+        print(f"  {AMBER} pricing.json version {version!r} is not a YYYY-MM-DD date — cannot tell its age")
+    else:
+        if age > 60:
+            print(f"  {AMBER} pricing.json is {age} days old (version {version}) — check vendor price pages")
+        else:
+            print(f"  {GREEN} pricing.json version {version} ({age} days old)")
+def registry_checks(conn):
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "usage_events" not in tables:
+        return                        # a v2 registry: nothing priced per event yet
+    since = (datetime.now(timezone.utc) - timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%S")
+    unpriced = conn.execute(
+        "SELECT COALESCE(NULLIF(model, ''), '(no model)'), COUNT(*) FROM usage_events "
+        "WHERE list_usd IS NULL AND source_usd IS NULL AND ts >= ? AND input_tokens + output_tokens "
+        "+ cache_read_tokens + cache_write_5m_tokens + cache_write_1h_tokens > 0 "
+        "GROUP BY 1 ORDER BY 2 DESC, 1", (since,)).fetchall()
+    if unpriced:
+        print(f"  {AMBER} {len(unpriced)} model(s) used in the last 30 days have no list price in "
+              "pricing.json and no cost recorded by their CLI:")
+        for model, n in unpriced:
+            print(f"      {model} ({n} events)")
+    else:
+        print(f"  {GREEN} every model used in the last 30 days has a list price or a recorded cost")
+    legacy = conn.execute("SELECT COUNT(*) FROM sessions WHERE cost_basis = 'legacy'").fetchone()[0]
+    if legacy:
+        print(f"  {AMBER} {legacy} session(s) keep a legacy cost figure (written before per-event "
+              "pricing) — re-cost from the raw vault: .venv/bin/python scripts/compute-costs.py --legacy-from-vault")
+    if conn.execute("PRAGMA user_version").fetchone()[0] < 4:
+        return                        # older than v4: the check below is skipped
+    # A config.toml copied whole from the example names its flat plan for every CLI with
+    # no table of its own. When several subscription CLIs were used under that one plan,
+    # say so: they may really be on different plans (doctor cannot know).
+    if sbconfig.flat_billing_is_example():
+        plan, fee = sbconfig.EXAMPLE_FLAT_PLAN
+        shared = []
+        for (src,) in conn.execute("SELECT DISTINCT cli_source FROM usage_events "
+                                   "WHERE ts >= ? ORDER BY 1", (since,)):
+            try:
+                b = sbconfig.billing_for(src)
+            except ValueError:
+                continue
+            if (b["mode"] == "subscription" and b["monthly_usd"] == fee
+                    and sbconfig.plan_key(b["plan"]) == sbconfig.plan_key(plan)):
+                shared.append(src)
+        if len(shared) > 1:
+            print(f"  {AMBER} [billing] names one plan ({plan}, ${fee}/mo) for {', '.join(shared)} "
+                  "— add [billing.<cli>] tables if they are on different plans")
+# No registry yet (a fresh install): nothing to check, and nothing is created here.
+if sbconfig.DB_PATH.is_file():
+    try:
+        conn = sqlite3.connect(sbconfig.DB_PATH.resolve().as_uri() + "?mode=ro", uri=True)
+        try:
+            registry_checks(conn)
+        finally:
+            conn.close()
+    except sqlite3.Error as ex:
+        print(f"  {AMBER} cost checks skipped: {ex}")
+PYEOF
+
 echo "[resume sync]"
 # Checks the side effects of `cr` (bin/resume-here.sh). A symlinked transcript is healthy:
 # every directory reads the one canonical file. A session with REAL copies in more than
@@ -120,7 +212,7 @@ echo "[sources]"
 #                     need that, so its absence is a note, not a failure.
 # A laptop that no longer has Claude Code installed still browses its whole Claude history.
 "$PY" - "$REPO" <<'PYEOF'
-import sys; sys.path.insert(0, sys.argv[1])
+import contextlib, io, sys; sys.path.insert(0, sys.argv[1])
 from sources.registry import build_source_registry
 for name,a in build_source_registry().items():
     avail=a.is_available()          # transcripts on disk (indexing never needs the binary)
@@ -128,6 +220,22 @@ for name,a in build_source_registry().items():
     binary="" if hb is None else (" · binary on PATH" if hb() else " · binary NOT on PATH (resume/bridge from this shell will fail)")
     mark="\033[32m✓\033[0m" if avail else "\033[33m∼\033[0m"
     print(f"  {mark} {name}: {'transcripts found' if avail else 'no transcripts yet (nothing to index)'}{binary}")
+    # OpenCode 2.x can keep sessions in a v2 store this adapter does not read yet; the
+    # adapter's own check (read-only) counts them. No database, an unreadable one or no
+    # v2 tables: no line.
+    gaps = getattr(a, "_v2_store_gaps", None)
+    if callable(gaps) and hasattr(a, "_open_ro"):
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):   # unreadable: no line at all
+                conn = a._open_ro()
+            if conn is not None:
+                try:
+                    for w in gaps(conn):
+                        print(f"  \033[33m∼\033[0m {name}: {w}")
+                finally:
+                    conn.close()
+        except Exception:
+            pass
 PYEOF
 
 echo "[enrichment]"
