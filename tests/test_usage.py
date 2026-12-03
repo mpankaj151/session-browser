@@ -5272,6 +5272,273 @@ def test_copy_context_usage_line_uses_the_card_text():
 
 
 
+import shutil  # noqa: E402
+
+_SPA = _REPO / "session-ui" / "static" / "index.html"
+
+
+def _js_function_source(name: str) -> str:
+    """Source text of one top-level `function name(...){ ... }` in the SPA (as in
+    tests/test_smoke.py)."""
+    html = _SPA.read_text()
+    start = html.index(f"function {name}(")
+    if html[max(0, start - 6):start] == "async ":
+        start -= 6
+    depth = 0
+    for i in range(start, len(html)):
+        if html[i] == "{":
+            depth += 1
+        elif html[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return html[start:i + 1]
+    raise AssertionError(f"unterminated function {name}")
+
+
+_SPA_FUNCS = ("esc", "money", "usd", "feeText", "humanTokens", "tokTip", "fmtCost", "costHtml",
+              "subLabel", "billingText", "usageHeadline", "coverageLines", "billingErrorLines",
+              "sourceRow", "barRows", "statTile", "heatmap", "renderStats")
+
+
+def _node(body: str, data=None):
+    """Run `body` under node with the SPA's display functions defined and `DATA` bound to
+    `data` (JSON); returns what the script prints as JSON on its last line. None when node
+    is not installed."""
+    if not shutil.which("node"):
+        return None
+    src = "\n".join(_js_function_source(n) for n in _SPA_FUNCS)
+    driver = ("const SRC_HEX = {};\n" + src + "\nconst DATA = " + json.dumps(data) + ";\n" + body)
+    f = Path(tempfile.mkdtemp()) / "t.js"
+    f.write_text(driver)
+    p = subprocess.run(["node", str(f)], capture_output=True, text=True, timeout=30)
+    assert p.returncode == 0, (p.returncode, p.stderr[-800:])
+    return json.loads(p.stdout.strip().splitlines()[-1])
+
+
+def test_fmtcost_copy_table():
+    """fmtCost (JS) gives decision B's exact strings, the same as cost_label (Python)."""
+    got = _node("console.log(JSON.stringify(DATA.map(c => fmtCost(c))));",
+                [c for c, _, _ in _FMTCOST_CASES])
+    if got is None:
+        print("  --  node not installed: fmtCost check skipped")
+        return
+    for (cost, text, title), js in zip(_FMTCOST_CASES, got):
+        assert js == {"text": text, "title": title}, (cost, js)
+        assert (js["text"], js["title"]) == usage_report.cost_label(cost), cost
+    assert _node("console.log(JSON.stringify([fmtCost(null), fmtCost(undefined)]));") == [
+        {"text": "", "title": ""}, {"text": "", "title": ""}]
+    print("  ok  fmtCost: decision B's copy table, identical to the Python cost_label")
+
+
+def test_card_cost_html_escapes_and_never_shows_approx():
+    got = _node("console.log(JSON.stringify(DATA.map(c => costHtml(c))));",
+                [c for c, _, _ in _FMTCOST_CASES])
+    if got is None:
+        print("  --  node not installed: card check skipped")
+        return
+    for (cost, text, title), html in zip(_FMTCOST_CASES, got):
+        assert "≈" not in html, html
+        if text:
+            assert f">{text}</span>" in html.replace("&#39;", "'"), (text, html)
+    glm = got[15]
+    assert ">$0.02 billed</span>" in glm and "≥" not in glm and "unpriced" not in glm, glm
+    assert 'title="Cost recorded by the CLI itself · no list price for this model"' in glm, glm
+    assert "6.4K tok" in glm, glm
+    # Money nobody paid is never painted as a bill: a $12.34 list value stays grey.
+    assert 'class="text-slate-500 text-xs font-mono"' in got[4], got[4]
+    print("  ok  card: fmtCost text in the corner, tooltip escaped, no ≈, GLM $0.02 billed")
+
+
+def test_usage_tab_render_helpers_exact_copy():
+    sub = {"plan": "Claude Max 5x", "monthly_usd": 100, "sources": ["claude"], "assumed": False,
+           "list_usd": 171.404848}
+    cases = {
+        "owner": {"list_usd": 176.4, "billed_usd": None, "subscription_usd": 100,
+                  "subscription_usd_complete": True, "subscriptions": [sub]},
+        "assumed": {"list_usd": 3.0, "billed_usd": None, "subscription_usd": 100,
+                    "subscription_usd_complete": True,
+                    "subscriptions": [{**sub, "assumed": True, "list_usd": 3.0}]},
+        "mixed": {"list_usd": 3.0, "billed_usd": 0.1330, "subscription_usd": 120,
+                  "subscription_usd_complete": True, "subscriptions": [
+                      {"plan": "ChatGPT Plus", "monthly_usd": 20, "sources": ["codex"],
+                       "assumed": False, "list_usd": 50.0},
+                      {**sub, "sources": ["claude", "copilot"], "assumed": True, "list_usd": 2.0}]},
+        "same name, two fees": {"list_usd": 3.0, "billed_usd": None, "subscription_usd": 130,
+                                "subscription_usd_complete": True, "subscriptions": [
+                                    {**sub, "sources": ["claude"], "list_usd": 1.0},
+                                    {**sub, "monthly_usd": 30, "sources": ["codex"],
+                                     "list_usd": None}]},
+        "no fee, no name": {"list_usd": None, "billed_usd": 0.0, "subscription_usd": 0,
+                            "subscription_usd_complete": False, "subscriptions": [
+                                {"plan": "", "monthly_usd": None, "sources": ["codex"],
+                                 "assumed": False, "list_usd": None}]},
+        "empty": {"list_usd": None, "billed_usd": None, "subscription_usd": 0,
+                  "subscription_usd_complete": True, "subscriptions": []},
+    }
+    got = _node("""console.log(JSON.stringify({
+  heads: Object.fromEntries(Object.entries(DATA.cases).map(([k, m]) => [k, usageHeadline(m)])),
+  billing: DATA.billing.map(billingText),
+  cov: coverageLines(DATA.cov),
+  cov0: coverageLines({...DATA.cov, billed_incomplete: 0, unpriced_models: [], zero_source_cost: []}),
+  errs: billingErrorLines([{source: 'codex', error: "[billing.codex] mode = 'prepaid' is not one of subscription | api | free"}]),
+  usd: [usd(null), usd(0), usd(0.0185), usd(171.4), usd(undefined)],
+  row: sourceRow(DATA.copilot)}));""", {
+        "cases": cases,
+        "billing": [{"mode": "api", "plan": "Portkey", "monthly_usd": None},
+                    {"mode": "api", "plan": "", "monthly_usd": None},
+                    {"mode": "free", "plan": "", "monthly_usd": None},
+                    {"mode": "subscription", "plan": "ChatGPT Business", "monthly_usd": 30,
+                     "assumed": False},
+                    {"mode": "subscription", "plan": "Claude Max 5x", "monthly_usd": 100,
+                     "assumed": True},
+                    {"mode": "subscription", "plan": "", "monthly_usd": None, "assumed": False},
+                    {"mode": None, "plan": "", "monthly_usd": None, "error": "x"}],
+        "cov": {"sessions": 110, "priced": 98, "incomplete": 45, "legacy": 0,
+                "billed_incomplete": 2, "price_version": "2026-11-29", "pricing_age_days": 4,
+                "unpriced_models": [{"model": "ollama/qwen35", "events": 176},
+                                    {"model": "ollama/gemma4", "events": 4}],
+                "zero_source_cost": [{"model": "ollama/qwen35", "events": 176}]},
+        "copilot": {"source": "copilot", "sessions": 5, "work_tokens": 20_294_355,
+                    "cache_read_tokens": 293_855_791, "list_usd": 156.756855, "billed_usd": None,
+                    "premium_requests": 106.14,
+                    "billing": {"mode": "subscription", "plan": "Claude Max 5x",
+                                "monthly_usd": 100, "assumed": False}}})
+    if got is None:
+        print("  --  node not installed: Usage tab check skipped")
+        return
+    h = got["heads"]
+    assert h["owner"] == ["Subscriptions: $100 this month (Claude Max 5x $100/mo). The same work "
+                          "at API list price: $171 (1.7× the fee)."], h["owner"]
+    assert h["assumed"] == ["Subscriptions: $100 this month (Claude Max 5x $100/mo (default — set "
+                            "your plan in config.toml)). The same work at API list price: $3.00."], h
+    assert h["mixed"] == [
+        "Subscriptions: $120 this month (ChatGPT Plus $20/mo, Claude Max 5x $100/mo (default — set "
+        "your plan in config.toml)). The same work at API list price: $52.00 (2.5× the fee).",
+        "Metered spend this month: $0.13."], h["mixed"]
+    assert h["same name, two fees"] == [
+        "Subscriptions: $130 this month (Claude Max 5x $100/mo (claude), Claude Max 5x $30/mo "
+        "(codex)). The same work at API list price: $1.00 (0.0× the fee)."], h
+    # Only a plan with both a known fee and a list value enters the multiple.
+    assert h["mixed"][0].endswith("(2.5× the fee)."), h
+    assert h["no fee, no name"] == [
+        "Subscriptions: $0.00 (total incomplete) this month ((unnamed plan) — fee not set). The "
+        "same work at API list price: —.", "Metered spend this month: $0.00."], h
+    assert h["empty"] == ["No usage recorded this month."], h
+    assert got["billing"] == ["per use · Portkey", "per use", "free", "ChatGPT Business $30/mo",
+                              "Claude Max 5x $100/mo (default — set your plan in config.toml)",
+                              "(unnamed plan) — fee not set", "billing not readable"], got["billing"]
+    assert got["cov"] == [
+        "98 of 110 sessions priced · 45 incomplete · 2 with an incomplete billed figure · 0 on "
+        "the old method · prices as of 2026-11-29",
+        "No list price: ollama/qwen35 (176), ollama/gemma4 (4)",
+        "Recorded at $0 by OpenCode: ollama/qwen35 (176)"], got["cov"]
+    assert got["cov0"] == ["98 of 110 sessions priced · 45 incomplete · 0 on the old method · "
+                           "prices as of 2026-11-29"], got["cov0"]
+    assert got["errs"] == ["Billing settings for codex could not be read: [billing.codex] mode = "
+                           "&#39;prepaid&#39; is not one of subscription | api | free"], got["errs"]
+    assert got["usd"] == ["—", "$0.00", "$0.02", "$171", "—"], got["usd"]
+    assert ("Claude Max 5x $100/mo · 5 sessions · 20.3M work + 293.9M cache read tok · list $157 "
+            "· billed — · 106.14 premium requests") in got["row"], got["row"]
+    print("  ok  Usage tab: headline, plans, per-use / free billing, coverage, errors, — for null")
+
+
+def test_usage_tab_escapes_untrusted_names():
+    evil = "<img src=x onerror=alert(1)>"
+    d = {"per_day": [], "by_model": [{"model": evil, "sessions": 1, "work_tokens": 5,
+                                      "cache_read_tokens": 0, "list_usd": None, "priced": False}],
+         "by_project": [{"project": evil, "sessions": 1, "work_tokens": 5, "cache_read_tokens": 0,
+                         "list_usd": None, "billed_usd": None}],
+         "by_source": [{"source": evil, "sessions": 1, "work_tokens": 5, "cache_read_tokens": 0,
+                        "list_usd": None, "billed_usd": None, "premium_requests": None,
+                        "billing": {"mode": "api", "plan": evil, "monthly_usd": None}}],
+         "month": {"list_usd": None, "billed_usd": None, "subscription_usd": 0,
+                   "subscription_usd_complete": True, "subscriptions": [
+                       {"plan": evil, "monthly_usd": 5, "sources": [evil], "assumed": False,
+                        "list_usd": None},
+                       {"plan": evil, "monthly_usd": 6, "sources": ["x"], "assumed": False,
+                        "list_usd": None}]},
+         "coverage": {"sessions": 1, "priced": 0, "incomplete": 1, "legacy": 0,
+                      "billed_incomplete": 0, "price_version": evil, "pricing_age_days": None,
+                      "unpriced_models": [{"model": evil, "events": 1}],
+                      "zero_source_cost": [{"model": evil, "events": 1}]},
+         "billing_errors": [{"source": evil, "error": evil}], "error": None}
+    html = _node("""
+const view = {innerHTML: ''};
+globalThis.$ = () => view;
+globalThis.fetchJson = async () => DATA;
+renderStats().then(() => console.log(JSON.stringify(view.innerHTML)));""", d)
+    if html is None:
+        print("  --  node not installed: escaping check skipped")
+        return
+    assert "<img" not in html and "&lt;img src=x onerror=alert(1)&gt;" in html, html[:400]
+    assert html.count("&lt;img") >= 9, html.count("&lt;img")
+    bad = _node("""
+const view = {innerHTML: ''};
+globalThis.$ = () => view;
+globalThis.fetchJson = async () => ({error: DATA});
+renderStats().then(() => console.log(JSON.stringify(view.innerHTML)));""", evil)
+    assert "<img" not in bad and "Could not build the usage figures: &lt;img" in bad, bad
+    print("  ok  Usage tab: plan, model, project, source, version and error names are escaped")
+
+
+def _setup_work_laptop_billing() -> str:
+    """The work-laptop [billing] example from docs/SETUP.md, as written there."""
+    setup = (_REPO / "docs" / "SETUP.md").read_text()
+    after = setup[setup.index("A work laptop"):]
+    return after[after.index("```toml\n") + 8:after.index("\n```", after.index("```toml"))] + "\n"
+
+
+def test_office_laptop_usage_tab_render():
+    """OpenCode through a gateway (GPT, Claude and GLM models, each with its recorded cost),
+    Codex on its own subscription, no Claude Code at all, and config.toml exactly as
+    docs/SETUP.md's work-laptop example: the headline names the Codex subscription only,
+    metered spend is the sum of OpenCode's recorded costs, the GLM card reads "$0.02
+    billed" with no "≥", and no "Claude Max" appears anywhere on the page."""
+    work = _setup_work_laptop_billing()
+    assert "[billing.codex]" in work and "[billing.opencode]" in work, work
+    cfg = _cfg(work)
+    oc = {"o-gpt": ("portkey/gpt-5.4", 0.0412, 0.05), "o-cl": ("portkey/claude-sonnet-4-6", 0.0733, 0.08),
+          "o-glm": ("portkey/glm-5.1", 0.0185, None)}
+    db = _usage_db(
+        [*((sid, "opencode", "2026-11-12T18:00:00.000Z", "eval") for sid in oc),
+         ("x1", "codex", "2026-11-12T18:00:00.000Z", "api")],
+        [*(_ue(f"{sid}-e", sid, "opencode", "2026-11-12T10:00:00Z", model=m, source_usd=c,
+               list_usd=lp, input_tokens=120, output_tokens=900, cache_read_tokens=5000)
+           for sid, (m, c, lp) in oc.items()),
+         _ue("x1-e", "x1", "codex", "2026-11-12T10:00:00Z", model="gpt-5.5", list_usd=2.0,
+             input_tokens=1000, output_tokens=50, cache_read_tokens=8000)],
+        rollup={"opencode": sbconfig.billing_for("opencode", cfg),
+                "codex": sbconfig.billing_for("codex", cfg)})
+    usage = _usage_get(db, billing=work)
+    sessions = _usage_get(db, billing=work, path="/api/sessions")
+    assert usage["month"]["billed_usd"] == round(sum(c for _, c, _ in oc.values()), 6), usage["month"]
+    out = _node("""
+const view = {innerHTML: ''};
+globalThis.$ = () => view;
+globalThis.fetchJson = async () => DATA.usage;
+renderStats().then(() => console.log(JSON.stringify({
+  page: view.innerHTML, head: usageHeadline(DATA.usage.month),
+  cards: Object.fromEntries(DATA.sessions.map(s => [s.session_id, [fmtCost(s.cost).text, costHtml(s.cost)]]))})));""",
+                {"usage": usage, "sessions": sessions})
+    if out is None:
+        print("  --  node not installed: office-laptop render skipped")
+        return
+    assert out["head"] == [
+        "Subscriptions: $30.00 this month (ChatGPT Business $30/mo). The same work at API list "
+        "price: $2.00 (0.1× the fee).", "Metered spend this month: $0.13."], out["head"]
+    assert {k: v[0] for k, v in out["cards"].items()} == {
+        "o-gpt": "$0.04 billed", "o-cl": "$0.07 billed", "o-glm": "$0.02 billed",
+        "x1": "$2.00 at API list price"}, out["cards"]
+    assert "≥" not in out["cards"]["o-glm"][1] and "unpriced" not in out["cards"]["o-glm"][1]
+    every = out["page"] + "".join(v[1] for v in out["cards"].values())
+    assert "Claude Max" not in every and "≈" not in every, every[:600]
+    assert "per use · &lt;gateway&gt;" in out["page"], out["page"][:600]
+    # The header line no longer carries a plan at all.
+    assert "billing" not in _js_function_source("loadMetaInner"), "header still reads billing"
+    print("  ok  office laptop render: Codex subscription only, metered = OpenCode's recorded "
+          "costs, GLM $0.02 billed, no Claude Max")
+
+
 if __name__ == "__main__":
     print("Session Browser cost-accounting tests")
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]

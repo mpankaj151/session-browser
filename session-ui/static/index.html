@@ -93,8 +93,9 @@
     <div id="empty" class="hidden text-center text-slate-500 py-16">No sessions match.</div>
   </div>
 
-  <!-- Usage dashboard: token and cost totals, the activity heatmap and the per-model / -->
-  <!-- per-project / per-CLI bars. Empty until the Usage tab is opened; renderStats() -->
+  <!-- Usage dashboard: this month's subscriptions and metered spend, token tiles, the -->
+  <!-- coverage line, the activity heatmap and the per-model / per-project / per-CLI -->
+  <!-- breakdowns. Empty until the Usage tab is opened; renderStats() -->
   <!-- writes the whole thing in one go from /api/stats/timeseries. -->
   <!-- Usage dashboard -->
   <div id="statsView" class="hidden"></div>
@@ -330,7 +331,7 @@ function mdToHtml(md){
 // is the unit models read and write text in — roughly four characters of
 // English — and every request is billed per token, so these counts are the raw
 // measure of how much work a session did. Raw numbers below 1000 are shown
-// as-is; the exact figure is always available in the tooltip built by fmtCost().
+// as-is; the exact figure is always available in the tooltip built by costHtml().
 function humanTokens(n){
   n = n||0;
   if(n>=1e9) return (n/1e9).toFixed(1)+'B';
@@ -338,39 +339,67 @@ function humanTokens(n){
   if(n>=1e3) return (n/1e3).toFixed(1)+'K';
   return ''+n;
 }
-// Build the small grey "12.3K tok  $0.42" line in a card's top-right corner
-// from the row's cost object, and return it as an HTML fragment.
-//
-// The object has four token counts and an optional usd figure. The four are
-// added together for display: input (what was sent to the model), output (what
-// it wrote), and the two cache counters — vendors let a CLI re-send the
-// unchanged start of a long conversation from their own cache, which is far
-// cheaper than sending it again. The tooltip breaks the four out.
-//
-// The dollar amount is colour-coded by size (red over $1, amber over 10 cents)
-// and shown to four decimals when it is under a cent, so a tiny session does
-// not read as "$0.00". `notional` is the important flag: under a flat-rate
-// subscription nothing is billed per session, so the figure is the public
-// list-price equivalent and is prefixed with ≈ and a tooltip that says so.
-// Returns '' when the row has no cost data at all.
+// The cost words of one session, as {text, title}: which figure is shown and what it is
+// called follow the row's cost basis, because the same dollar amount means different
+// things under different billing —
+//   subscription  the value at API list price ("$X at API list price"): nothing was
+//                 billed for the session, the plan's monthly fee was;
+//   list-price    money metered at list price ("$X metered", an api source);
+//   source        the cost the CLI itself recorded ("$X billed" — OpenCode, even on a
+//                 model with no list price);
+//   free          "free"; legacy — a figure from the old per-line method ("old method").
+// A figure known to be partial is a lower bound ("≥ $X …"), never presented as exact, and
+// an amount nobody knows is a word ("unpriced", "not recorded"), never $0. `complete` is
+// the list value's completeness and `billed_complete` the billed figure's, so a gateway
+// session on a model with no list price but a recorded cost reads "$X billed", exact.
+// The strings are mirrored, one for one, by usage_report.cost_label() in Python (Copy
+// Context prints it); a test runs both over one table of cases.
 function fmtCost(c){
-  if(c==null || typeof c !== 'object') return '';
-  const v = c.usd;
-  const total = (c.input||0)+(c.output||0)+(c.cache_read||0)+(c.cache_write||0);
-  const notional = c.notional;
-  let out = '';
-  // token volume (always, if we have any)
-  if(total>0){
-    out += `<span class="text-xs font-mono text-slate-400" title="in ${c.input||0} · out ${c.output||0} · cache-read ${c.cache_read||0} · cache-write ${c.cache_write||0}">${humanTokens(total)} tok</span>`;
+  const none = {text:'', title:''};
+  if(c==null || typeof c !== 'object') return none;
+  const L = c.list_usd, B = c.billed_usd, basis = c.basis;
+  const tokens = (c.input||0)+(c.output||0)+(c.cache_read||0)+(c.cache_write||0);
+  if(tokens<=0 && L==null && B==null) return none;
+  const usdOf = v => '$'+money(v);
+  if(basis==='source'){
+    if(B==null) return {text:'not recorded', title:'The CLI recorded no cost for this session'};
+    if(c.billed_complete===true) return {text:`${usdOf(B)} billed`, title:'Cost recorded by the CLI itself'
+      + (L!=null ? ` · ${usdOf(L)} at API list price` : ' · no list price for this model')};
+    return {text:`≥ ${usdOf(B)} billed`, title:'Some messages in this session have no recorded cost'};
   }
-  // cost (public API list-price equivalent)
-  if(v!=null){
-    const cls = v>=1 ? 'text-red-500' : v>=0.1 ? 'text-amber-500' : 'text-slate-500';
-    const prefix = notional ? '≈' : '';
-    const tip = notional
-      ? 'Public API list-price equivalent — NOT billed (flat-rate subscription)'
-      : 'Estimated actual API cost (public list price)';
-    out += ` <span class="${cls} text-xs font-mono" title="${tip}">${prefix}$${v.toFixed(v<0.01?4:2)}</span>`;
+  if(basis==='free') return {text:'free', title: L!=null ? `${usdOf(L)} at API list price` : 'No list price for this model'};
+  if(basis==null && L==null) return {text:'not priced yet', title:'The nightly cost pass has not priced this session yet'};
+  if((basis==='legacy' || basis==null) && L!=null)
+    return {text:`${usdOf(L)} (old method)`, title:'Computed before per-response accounting and not recomputable; it may be too high or too low'};
+  if(!['legacy','subscription','list-price'].includes(basis)) return none;
+  const shown = (basis==='list-price' && B!=null) ? B : L;
+  if(shown==null) return {text:'unpriced', title:'No list price for this model in pricing.json'};
+  const complete = c.complete===true;
+  if(basis==='list-price') return complete
+    ? {text:`${usdOf(shown)} metered`, title:'Tokens × public list price'}
+    : {text:`≥ ${usdOf(shown)} metered`, title:'Some usage in this session has no list price'};
+  return complete
+    ? {text:`${usdOf(shown)} at API list price`, title:'Not billed — covered by your subscription'}
+    : {text:`≥ ${usdOf(shown)} at API list price`, title:'Some usage in this session has no list price or could not be read'};
+}
+// The grey "12.3K tok  $0.42 billed" corner of a card, as an HTML fragment: the token
+// volume (input + output + cache writes + cache reads; the tooltip breaks them out —
+// cache reads are the cheap re-reading of a long conversation's history), then
+// fmtCost()'s words with its explanation as the tooltip. Only money actually metered or
+// billed is colour-coded by size (red from $1, amber from 10 cents); a list value under a
+// subscription stays grey, because nobody paid it. '' when the row has nothing to show.
+function costHtml(c){
+  if(c==null || typeof c !== 'object') return '';
+  const total = (c.input||0)+(c.output||0)+(c.cache_read||0)+(c.cache_write||0);
+  let out = '';
+  if(total>0){
+    out += `<span class="text-xs font-mono text-slate-400" title="in ${esc(c.input||0)} · out ${esc(c.output||0)} · cache-write ${esc(c.cache_write||0)} · cache-read ${esc(c.cache_read||0)}">${humanTokens(total)} tok</span>`;
+  }
+  const f = fmtCost(c);
+  if(f.text){
+    const paid = (c.basis==='source' || c.basis==='list-price') ? c.billed_usd : null;
+    const cls = paid==null ? 'text-slate-500' : paid>=1 ? 'text-red-500' : paid>=0.1 ? 'text-amber-500' : 'text-slate-500';
+    out += ` <span class="${cls} text-xs font-mono" title="${esc(f.title)}">${esc(f.text)}</span>`;
   }
   return out;
 }
@@ -463,7 +492,7 @@ function renderCard(s, idx){
         <span class="w-2 h-2 rounded-full ${dot} shrink-0"></span>
         <h3 class="font-semibold truncate">${esc(s.title || s.first_message?.slice(0,60) || '(untitled session)')}</h3>
       </div>
-      <div class="flex items-center gap-2 shrink-0">${fmtCost(s.cost)} ${badge(s.cli_source, srcCls)}</div>
+      <div class="flex items-center gap-2 shrink-0">${costHtml(s.cost)} ${badge(s.cli_source, srcCls)}</div>
     </div>
     <div class="flex flex-wrap items-center gap-1.5 mt-2 text-xs text-slate-500">
       ${archivedBadge}
@@ -843,8 +872,6 @@ async function loadMeta(){
 //  * /api/stats scoped to the current tab, so the pills count the rows the
 //    list beneath them will actually show. The archived total is separate and
 //    always global — that is what the tab button displays.
-//  * the billing note, appended only under a flat-rate plan, so the costs shown
-//    elsewhere are never mistaken for money actually charged.
 //  * the pills, rebuilt from scratch with 'All' first; each one sets the source
 //    and reloads both halves of the page.
 //  * the folder and topic selects, from their own endpoints. Both are rebuilt
@@ -855,9 +882,6 @@ async function loadMetaInner(){
   const stats = await fetchJson('/api/stats?state='+STATE.state);
   let line = `${stats.total} ${STATE.state==='archived'?'archived ':''}sessions · ${stats.enriched} enriched · ${stats.folders} folders`;
   $('#tabArchived').textContent = `🗄 Archived${stats.archived ? ' '+stats.archived : ''}`;
-  if(stats.billing && stats.billing.mode === 'subscription'){
-    line += ` · ${stats.billing.plan} (costs ≈ API-equiv, not billed)`;
-  }
   $('#stats').textContent = line;
   const pills=$('#pills'); pills.innerHTML='';
   // 'All' first with the grand total, then one pill per CLI that actually has
@@ -878,9 +902,17 @@ async function loadMetaInner(){
 }
 
 // ---- Usage dashboard --------------------------------------------------------
-// Everything below draws the Usage tab from one request to
-// /api/stats/timeseries: headline totals, the year-long activity heatmap, and
-// bar breakdowns by model, by project and by CLI.
+// Everything below draws the Usage tab from one request to /api/stats/timeseries,
+// which is built on usage events (one per billed API response): the headline (the
+// month's subscriptions and metered spend), the token tiles, the coverage line, the
+// year-long activity heatmap, and breakdowns by model, by project and by CLI.
+//
+// Two dollar figures, never one. The VALUE AT API LIST PRICE is what the tokens would
+// cost at the vendors' public prices — under a subscription it is an intensity measure,
+// not money spent. The BILLED figure is money actually metered: per-use (api) sources
+// at list price or at the cost the CLI recorded, free sources at $0. A subscription's
+// money is its monthly fee. A figure the API sends as null — nothing contributed one —
+// is drawn as "—", never as $0; a real zero is "$0.00".
 // The same four CLI colours as SOURCE_COLORS, but as raw hex values instead of
 // Tailwind classes, because the legend swatches set them as an inline
 // background on a plain span. Unknown sources fall back to neutral slate.
@@ -888,6 +920,10 @@ const SRC_HEX = { claude:'#f97316', copilot:'#0ea5e9', codex:'#10b981', opencode
 // Dollars for display: cents matter on small numbers, but "1,234.56" is noise
 // next to a bar chart, so anything from 100 up is rounded to whole dollars.
 function money(v){ return (v>=100? v.toFixed(0) : v.toFixed(2)); }
+// A money figure that may be null: "$12.34", or "—" when there is no figure at all.
+function usd(v){ return v==null ? '—' : '$'+money(v); }
+// A monthly fee: "100", "9.99" — whole dollars without cents.
+function feeText(v){ return Number.isInteger(v) ? String(v) : v.toFixed(2); }
 // Tooltip text for an abbreviated token count — the exact number with thousands
 // separators, since humanTokens() has already thrown the precision away.
 function tokTip(n){ return (n||0).toLocaleString()+' tokens'; }
@@ -919,7 +955,7 @@ function heatmap(perDay){
   // GitHub-style: 53 weeks x 7 days, colored by session count.
   const byDay = {}; let max = 1;
   perDay.forEach(d => { byDay[d.day] = d.sessions; max = Math.max(max, d.sessions); });
-  // The API buckets by the UTC date (substr(last_activity,1,10)); iterate UTC
+  // The API buckets by the UTC date of each usage event (substr(ts,1,10)); iterate UTC
   // midnights so the key matches — local-clock arithmetic shifted every cell by
   // a day for part of each day (today's square went blank after ~17:00 PDT).
   const DAY = 86400000; const now = new Date(); const cells = [];
@@ -942,67 +978,142 @@ function heatmap(perDay){
 }
 
 // A list of horizontal bars, used for both the by-model and the by-project
-// breakdowns. `rows` are the server's aggregates, `keyName` says which field
-// holds the label ('model' or 'project'), and `max` is the largest cost in the
-// set — bars are scaled against it, with a 2% floor so a near-zero row is still
-// a visible sliver rather than nothing at all. The bar length tracks cost while
-// the number on the right is the token count, so an expensive-but-short session
-// stands out from a long cheap one.
-function barRows(rows, keyName, max){
+// breakdowns. `rows` are the server's aggregates and `keyName` says which field holds
+// the label ('model' or 'project'). Bars track WORK tokens (input, output and cache
+// writes — always known, unlike a price) against the largest row, with a 2% floor so a
+// small row is still a visible sliver; the tooltip adds the cache reads. On the right:
+// the value at API list price, and with `billed` set the billed figure too ("—" when
+// there is none, e.g. a model with no list price, or work under a subscription).
+function barRows(rows, keyName, billed){
+  const max = Math.max(0, ...rows.map(r => r.work_tokens||0));
   return rows.map(r => {
-    const pct = max? Math.max(2, (r.cost/max)*100) : 2;
+    const pct = max? Math.max(2, ((r.work_tokens||0)/max)*100) : 2;
     return `<div class="flex items-center gap-2 text-xs py-1">
       <div class="w-32 truncate text-slate-500 dark:text-slate-400" title="${esc(r[keyName])}">${esc(r[keyName])}</div>
       <div class="flex-1 bg-slate-100 dark:bg-slate-800 rounded overflow-hidden h-4">
         <div class="h-4 bg-indigo-500/70" style="width:${pct}%"></div>
       </div>
-      <div class="w-16 text-right font-mono" title="${tokTip(r.tokens)}">${humanTokens(r.tokens)}</div>
-      <div class="w-16 text-right font-mono text-amber-500">${NOTIONAL?'≈':''}$${money(r.cost)}</div>
+      <div class="w-16 text-right font-mono" title="${esc(tokTip(r.work_tokens))} of work + ${esc(tokTip(r.cache_read_tokens))} read from cache">${humanTokens(r.work_tokens)}</div>
+      <div class="w-16 text-right font-mono text-slate-500 dark:text-slate-400" title="Value at API list price">${usd(r.list_usd)}</div>
+      ${billed ? `<div class="w-16 text-right font-mono text-amber-500" title="Billed">${usd(r.billed_usd)}</div>` : ''}
     </div>`;
   }).join('');
 }
 
-// Are the dollar figures notional? Under a flat-rate subscription the tokens
-// are real but nothing is billed per session, so every amount is the public
-// list-price equivalent and is printed with a ≈ in front. Set from the API
-// answer before anything is drawn, and read by the small builders above, which
-// run too deep in the string-building to be handed it as an argument.
-// It starts true so that an unanswered request can only ever understate a
-// claim about your money.
-let NOTIONAL = true;
-// Draw the whole Usage tab in one pass. GET /api/stats/timeseries returns every
-// aggregate at once — per-day counts, per-model, per-project and per-source
-// rollups, all-time totals and this calendar month's cost — so the dashboard is
-// a single request and a single innerHTML assignment into #statsView.
+// One subscription as the headline lists it, HTML-escaped: "Claude Max 5x $100/mo", or
+// "<plan> — fee not set" when no monthly_usd is configured. `dup` (another subscription
+// in the list has the same plan name at a different fee) adds its CLIs in parentheses so
+// the two can be told apart. A plan resolved from config.toml.example rather than the
+// user's own config (`assumed`) says so — the shipped default is not a fact about this
+// machine. An empty plan name is "(unnamed plan)", never blank.
+function subLabel(s, dup){
+  const plan = String(s.plan ?? '').trim() ? String(s.plan) : '(unnamed plan)';
+  let t = plan + (s.monthly_usd==null ? ' — fee not set' : ` $${feeText(s.monthly_usd)}/mo`);
+  if(dup) t += ` (${(s.sources||[]).join(', ')})`;
+  if(s.assumed) t += ' (default — set your plan in config.toml)';
+  return esc(t);
+}
+// A CLI's billing as the By CLI list shows it, HTML-escaped. Plan and fee appear only
+// under a subscription; a per-use (api) CLI shows "per use", plus its plan as a label
+// when one is set ("per use · Portkey"); a free one "free".
+function billingText(b){
+  if(!b || b.mode==null) return 'billing not readable';
+  if(b.mode==='subscription') return subLabel(b, false);
+  if(b.mode==='api') return esc('per use' + (String(b.plan ?? '').trim() ? ' · '+b.plan : ''));
+  if(b.mode==='free') return 'free';
+  return esc(b.mode);
+}
+// The headline lines for this month (`m` is the response's `month`), HTML-escaped, one
+// per billing situation present:
+//   Subscriptions: $S this month (<plans>). The same work at API list price: $L (N× the fee).
+//   Metered spend this month: $B.
+// $S is the sum of the known fees ("(total incomplete)" when one is not set); $L the list
+// value of the subscriptions' own work. N compares value with fee over the plans the
+// user configured that have both a known fee and a list value — assumed (default) plans
+// are left out — and is omitted when there is no such plan.
+function usageHeadline(m){
+  const lines = [];
+  const subs = (m && m.subscriptions) || [];
+  if(subs.length){
+    const keys = subs.map(s => String(s.plan ?? '').trim().toLowerCase());
+    const plans = subs.map((s,i) => subLabel(s, keys.filter(k => k===keys[i]).length>1)).join(', ');
+    const priced = subs.filter(s => s.list_usd!=null);
+    const L = priced.length ? priced.reduce((a,s) => a+s.list_usd, 0) : null;
+    const mine = subs.filter(s => !s.assumed && s.monthly_usd!=null && s.list_usd!=null);
+    const fees = mine.reduce((a,s) => a+s.monthly_usd, 0);
+    const multiple = fees>0
+      ? ` (${(mine.reduce((a,s) => a+s.list_usd, 0)/fees).toFixed(1)}× the fee)` : '';
+    lines.push(`Subscriptions: ${usd(m.subscription_usd)}${m.subscription_usd_complete===false ? ' (total incomplete)' : ''} this month (${plans}). `
+      + `The same work at API list price: ${usd(L)}${multiple}.`);
+  }
+  if(m && m.billed_usd!=null) lines.push(`Metered spend this month: ${usd(m.billed_usd)}.`);
+  if(!lines.length) lines.push(m && m.list_usd!=null
+    ? `Value at API list price this month: ${usd(m.list_usd)}.` : 'No usage recorded this month.');
+  return lines;
+}
+// The coverage lines under the tiles, HTML-escaped: how much of the usage could be
+// priced, so every figure above can be read for what it is.
+//   P of N sessions priced · I incomplete [· B with an incomplete billed figure] ·
+//   G on the old method · prices as of <version>
+//   No list price: <model> (<events>), …
+//   Recorded at $0 by OpenCode: <model> (<events>), …
+function coverageLines(c){
+  if(!c) return [];
+  let line = `${c.priced} of ${c.sessions} sessions priced · ${c.incomplete} incomplete`;
+  if(c.billed_incomplete>0) line += ` · ${c.billed_incomplete} with an incomplete billed figure`;
+  line += ` · ${c.legacy} on the old method · prices as of ${c.price_version || '—'}`;
+  const out = [esc(line)];
+  const list = ms => ms.map(x => `${x.model} (${x.events})`).join(', ');
+  if((c.unpriced_models||[]).length) out.push(esc('No list price: ' + list(c.unpriced_models)));
+  if((c.zero_source_cost||[]).length) out.push(esc('Recorded at $0 by OpenCode: ' + list(c.zero_source_cost)));
+  return out;
+}
+// One line per CLI whose [billing] table could not be read (its events then count in
+// the list value only), HTML-escaped.
+function billingErrorLines(errs){
+  return (errs||[]).map(e => esc(`Billing settings for ${e.source} could not be read: ${e.error}`));
+}
+// One CLI in the By CLI list: its colour, name, billing, then sessions, work and
+// cache-read tokens, list value and billed figure, and Copilot's premium requests.
+function sourceRow(s){
+  const pr = s.premium_requests!=null ? ` · ${esc(+s.premium_requests.toFixed(2))} premium requests` : '';
+  return `
+        <div class="flex items-center gap-2 text-sm">
+          <span class="w-3 h-3 rounded" style="background:${SRC_HEX[s.source]||'#64748b'}"></span>
+          <span class="font-medium">${esc(s.source)}</span>
+          <span class="text-slate-500 dark:text-slate-400">${billingText(s.billing)} · ${esc(s.sessions)} sessions · ${humanTokens(s.work_tokens)} work + ${humanTokens(s.cache_read_tokens)} cache read tok · list ${usd(s.list_usd)} · billed ${usd(s.billed_usd)}${pr}</span>
+        </div>`;
+}
+
+// Draw the whole Usage tab in one pass from GET /api/stats/timeseries, which returns
+// every figure at once, so the dashboard is a single request and a single innerHTML
+// assignment into #statsView. See the block comment at the top of this section for
+// what each dollar figure means.
 //
-// A "Loading usage…" placeholder goes in first, because the aggregation can
-// take a moment on a large registry. A failure replaces it with a plain line
-// rather than throwing, so the tab is never left showing a stale dashboard.
-//
-// The wording of the headline note changes with NOTIONAL: on a flat plan it
-// says outright that the number is an intensity signal and not money paid.
+// A "Loading usage…" placeholder goes in first, because the aggregation can take a
+// moment on a large registry. A failed request, or an answer whose figures could not
+// be built (`error`), replaces it with a plain line rather than throwing, so the tab is
+// never left showing a stale dashboard.
 async function renderStats(){
   const v = $('#statsView');
   v.innerHTML = '<div class="text-center text-slate-500 py-16">Loading usage…</div>';
   let d;
   try { d = await fetchJson('/api/stats/timeseries'); }
   catch(e){ v.innerHTML = '<div class="text-center text-slate-500 py-16">Could not load usage.</div>'; return; }
-  NOTIONAL = d.notional;
-  const plan = d.billing && d.billing.plan ? d.billing.plan : '';
-  const maxModelCost = Math.max(0, ...d.by_model.map(x=>x.cost));
-  const maxProjCost  = Math.max(0, ...d.by_project.map(x=>x.cost));
-  const noteLine = NOTIONAL
-    ? `You’re on <b>${esc(plan)}</b> (flat-rate). The same work billed at public API list prices would be <b class="text-amber-500">≈$${money(d.month_cost)}</b> this month — an intensity signal, not money you paid.`
-    : `Estimated API spend this month: <b class="text-amber-500">$${money(d.month_cost)}</b>.`;
+  if(d.error){ v.innerHTML = `<div class="text-center text-slate-500 py-16">Could not build the usage figures: ${esc(d.error)}</div>`; return; }
+  const sum = k => d.by_source.reduce((a,s) => a+(s[k]||0), 0);
+  const p = cls => line => `<p class="${cls}">${line}</p>`;
   v.innerHTML = `
     <div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-5">
-      ${statTile('Sessions', d.totals.sessions.toLocaleString())}
-      ${statTile('Total tokens', humanTokens(d.totals.tokens))}
-      ${statTile((NOTIONAL?'≈':'')+'$'+money(d.totals.cost), 'API-equiv, all time', true)}
-      ${statTile((NOTIONAL?'≈':'')+'$'+money(d.month_cost), 'this month', true)}
+      ${statTile(d.coverage.sessions.toLocaleString(), 'sessions')}
+      ${statTile(humanTokens(sum('work_tokens')), 'work tokens (input, output, cache writes)')}
+      ${statTile(humanTokens(sum('cache_read_tokens')), 'tokens read from cache')}
+      ${statTile(usd(d.month.list_usd), 'this month at API list price')}
     </div>
-    <div class="rounded-xl border border-slate-200 dark:border-slate-800 p-4 mb-5 bg-white dark:bg-slate-900">
-      <p class="text-sm text-slate-600 dark:text-slate-300">${noteLine}</p>
+    <div class="rounded-xl border border-slate-200 dark:border-slate-800 p-4 mb-5 bg-white dark:bg-slate-900 space-y-1">
+      ${usageHeadline(d.month).map(p('text-sm text-slate-700 dark:text-slate-200')).join('')}
+      ${billingErrorLines(d.billing_errors).map(p('text-sm text-rose-600 dark:text-rose-400')).join('')}
+      ${coverageLines(d.coverage).map(p('text-xs text-slate-500 dark:text-slate-400')).join('')}
     </div>
     <div class="rounded-xl border border-slate-200 dark:border-slate-800 p-4 mb-5 bg-white dark:bg-slate-900 overflow-x-auto">
       <h3 class="text-sm font-semibold mb-3">Activity — last 12 months</h3>
@@ -1010,26 +1121,20 @@ async function renderStats(){
     </div>
     <div class="grid md:grid-cols-2 gap-5">
       <div class="rounded-xl border border-slate-200 dark:border-slate-800 p-4 bg-white dark:bg-slate-900">
-        <h3 class="text-sm font-semibold mb-3">By model</h3>${barRows(d.by_model,'model',maxModelCost)}
+        <h3 class="text-sm font-semibold mb-3">By model <span class="font-normal text-xs text-slate-500">work tokens · list value</span></h3>${barRows(d.by_model,'model',false)}
       </div>
       <div class="rounded-xl border border-slate-200 dark:border-slate-800 p-4 bg-white dark:bg-slate-900">
-        <h3 class="text-sm font-semibold mb-3">By project</h3>${barRows(d.by_project,'project',maxProjCost)}
+        <h3 class="text-sm font-semibold mb-3">By project <span class="font-normal text-xs text-slate-500">work tokens · list value · billed</span></h3>${barRows(d.by_project,'project',true)}
       </div>
     </div>
     <div class="rounded-xl border border-slate-200 dark:border-slate-800 p-4 mt-5 bg-white dark:bg-slate-900">
       <h3 class="text-sm font-semibold mb-3">By CLI</h3>
-      <div class="flex flex-wrap gap-4">${d.by_source.map(s=>`
-        <div class="flex items-center gap-2 text-sm">
-          <span class="w-3 h-3 rounded" style="background:${SRC_HEX[s.source]||'#64748b'}"></span>
-          <span class="font-medium">${esc(s.source)}</span>
-          <span class="text-slate-500">${s.sessions} · ${humanTokens(s.tokens)} tok · ${NOTIONAL?'≈':''}$${money(s.cost)}</span>
-        </div>`).join('')}</div>
+      <div class="flex flex-col gap-2">${d.by_source.map(sourceRow).join('')}</div>
     </div>`;
 }
 // One of the four summary boxes at the top of the Usage tab: a large value and
-// a small caption underneath. `accent` paints the big number amber, which the
-// two money tiles use — their caption is what identifies them, since the
-// figure itself is already the headline.
+// a small caption underneath. `accent` paints the big number amber; no tile uses it
+// today — the money tile's caption is what says which figure it is.
 function statTile(big, small, accent){
   return `<div class="rounded-xl border border-slate-200 dark:border-slate-800 p-4 bg-white dark:bg-slate-900">
     <div class="text-2xl font-bold ${accent?'text-amber-500':''}">${esc(big)}</div>
