@@ -38,8 +38,9 @@ def _load_script(name: str):
 
 
 def _temp_db() -> sqlite3.Connection:
-    """A migrated, empty registry in a temp file — never the user's real DB."""
-    tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+    """A migrated, empty registry in a temp file — never the user's real DB. In its own
+    directory: live pricing keeps lock files beside the registry (price-locks/)."""
+    tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False, dir=tempfile.mkdtemp())
     conn = indexer.connect(tmp.name)
     _load_script("migrate-db").migrate(conn)
     return conn
@@ -1098,6 +1099,13 @@ def test_api_archived_state_and_visible_stats():
             indexer.upsert(_header("agent-noise", turn_count=0, first_message=""), conn=conn)
             indexer.archive("agent-noise", indexer.NOT_A_SESSION, conn=conn)
             conn.execute("UPDATE sessions SET cost_usd=100.0 WHERE session_id='agent-noise'")
+            # The Usage tab sums usage events: one per session, priced like its row.
+            conn.executemany(
+                "INSERT INTO usage_events (event_id, session_id, cli_source, ts, model, "
+                "output_tokens, list_usd) VALUES (?, ?, 'claude', '2026-05-01T10:00:00Z', "
+                "'claude-opus-5-5', 1, ?)",
+                [("e-live", "live", 1.0), ("e-has", "aged-has-copy", 2.0),
+                 ("e-no", "aged-no-copy", 2.0), ("e-noise", "agent-noise", 100.0)])
             conn.commit()
             indexer.connect = lambda *a, **k: orig_connect(db_path)
             c = sb.app.test_client()
@@ -1118,8 +1126,10 @@ def test_api_archived_state_and_visible_stats():
             arch_stats = c.get("/api/stats?state=archived").get_json()
             assert arch_stats["total"] == 2 and arch_stats["by_source"] == {"claude": 2}, arch_stats
             assert arch_stats["archived"] == 2, arch_stats
-            totals = c.get("/api/stats/timeseries").get_json()["totals"]
-            assert totals["sessions"] == 3 and abs(totals["cost"] - 5.0) < 1e-9, totals
+            usage = c.get("/api/stats/timeseries").get_json()
+            assert usage["coverage"]["sessions"] == 3, usage["coverage"]
+            src = usage["by_source"]
+            assert [(r["sessions"], r["list_usd"]) for r in src] == [(3, 5.0)], src
     finally:
         indexer.connect, reasoning.ARCHIVE, sb.SOURCES = orig_connect, old_archive, old_sources
         conn.close()
@@ -1797,8 +1807,6 @@ def test_opencode_cost_extractor_returns_authoritative_cost():
             assert json.loads(row["models_used"]) == ["opencode/minimax-m2.5-free"]
             assert row["cost_usd"] is None and row["cost_basis"] == "source"
             assert abs(row["cost_billed_usd"] - 0.0185) < 1e-9
-            shown = conn.execute(f"SELECT {indexer.DISPLAY_COST} FROM sessions").fetchone()[0]
-            assert abs(shown - 0.0185) < 1e-9, shown
         finally:
             conn.close()
     print("  ok  compute-costs: opencode's recorded cost is the billed (and displayed) figure")
@@ -2783,6 +2791,9 @@ def test_stats_filters_and_sums_are_exact():
         indexer.upsert(_header("new", last_activity=new, folder_name="proj"), conn=conn)
         conn.execute("UPDATE sessions SET input_tokens=1000, output_tokens=2000, cache_read_tokens=3000, "
                      "cache_write_tokens=NULL, cost_usd=1.75, model_used='m' WHERE session_id='new'")
+        conn.execute("INSERT INTO usage_events (event_id, session_id, cli_source, ts, model, "
+                     "input_tokens, output_tokens, cache_read_tokens, list_usd) "
+                     "VALUES ('e1', 'new', 'claude', ?, 'm', 1000, 2000, 3000, 1.75)", (new,))
         conn.commit()
         c = sb.app.test_client()
         ids = [s["session_id"] for s in c.get("/api/sessions?days=7").get_json()]
@@ -2790,8 +2801,9 @@ def test_stats_filters_and_sums_are_exact():
         stats = c.get("/api/stats").get_json()
         assert stats["folders"] == len(c.get("/api/sessions/folders").get_json()) == 1, stats
         ts = c.get("/api/stats/timeseries").get_json()
-        assert ts["by_model"][0]["tokens"] == 6000, ts["by_model"]
-        assert ts["totals"]["tokens"] == 6000, ts["totals"]
+        assert (ts["by_model"][0]["work_tokens"], ts["by_model"][0]["cache_read_tokens"]) == (
+            3000, 3000), ts["by_model"]
+        assert ts["per_day"][0]["sessions"] == 1 and ts["per_day"][0]["day"] == new[:10], ts["per_day"]
     finally:
         restore()
     print("  ok  stats: day cutoff exact, folder count matches the dropdown, NULL token columns don't zero sums")
@@ -3071,24 +3083,30 @@ def test_opencode_reimport_empty_directory_falls_back_to_home():
 
 # --- stats-report windows: cutoff day is not leaked --------------------------
 def test_stats_report_windows_do_not_leak_the_cutoff_day():
-    """`sb stats` 7-day / 30-day windows must agree with the UI's days filter:
-    a row at 00:00 on the cutoff day is OUTSIDE a window that starts later
-    that day. datetime('now', '-N days') spells the cutoff with a space, which
-    sorts below the stored 'T' and pulled the whole day in."""
+    """`sb stats` 7-day windows are whole UTC days of usage events — today plus the six
+    before it. An event at 23:59:59 on the day before the window is OUTSIDE it. (The
+    old session-level window spelled its cutoff with a space, which sorts below the
+    stored 'T' and pulled the whole cutoff day in.)"""
+    from datetime import datetime, timedelta, timezone
     mod = _load_script("stats-report")
     conn = _temp_db()
     try:
-        row = conn.execute(
-            "SELECT strftime('%Y-%m-%dT00:00:00.000Z','now','-7 days') AS edge, "
-            "strftime('%Y-%m-%dT%H:%M:%S.000Z','now','-6 days') AS inside").fetchone()
-        indexer.upsert(_header(sid="edge", last_activity=row["edge"]), conn=conn)
-        indexer.upsert(_header(sid="inside", last_activity=row["inside"]), conn=conn)
-        line = mod._window(conn, "7 days", "AND " + mod.since_sql(7))
-        assert "   1 sessions" in line, line
-        assert mod.since_sql(7).count("'T'") == 0 and "T%H" in mod.since_sql(7), mod.since_sql(7)
+        today = datetime.now(timezone.utc).date()
+        start = mod.window_start(7, today)
+        assert start == (today - timedelta(days=6)).isoformat(), start
+        edge = f"{(today - timedelta(days=7)).isoformat()}T23:59:59Z"
+        inside = f"{start}T00:00:00Z"
+        for sid, ts in (("edge", edge), ("inside", inside)):
+            indexer.upsert(_header(sid=sid, last_activity=ts.replace("Z", ".000Z")), conn=conn)
+            conn.execute("INSERT INTO usage_events (event_id, session_id, cli_source, ts, model, "
+                         "output_tokens, list_usd) VALUES (?, ?, 'claude', ?, 'm', 5, 1.0)",
+                         (f"e-{sid}", sid, ts))
+        conn.commit()
+        line = mod.window_line(conn, "7 days", start)
+        assert line.split()[2] == "1", line
     finally:
         conn.close()
-    print("  ok  stats-report windows use the transcript timestamp spelling")
+    print("  ok  stats-report windows: whole UTC event days, the cutoff day stays out")
 
 
 # --- pricing.json tracks the published Claude list prices --------------------
@@ -4127,6 +4145,45 @@ def test_restore_blocker_prefers_no_raw_copy_over_unsupported():
     print("  ok  restore_blocker names the fact that is actually missing")
 
 
+def test_bridge_primer_lands_beside_the_registry_in_use_never_the_home():
+    """The bridges folder follows the registry the app actually has open — resolved at
+    call time from the connection, not a path frozen when sbconfig was imported. With
+    HOME left as the process found it, a bridge post under the harness writes beside
+    the pinned temp registry and creates nothing under ~/.session-browser."""
+    import os
+    from sources.claude import ClaudeSource
+    home = os.environ.get("HOME")
+    real = Path.home() / ".session-browser"
+
+    def listing():
+        return sorted((str(p), p.stat().st_mtime_ns) for p in real.rglob("*")
+                      if "bridges" in p.parts) if real.exists() else None
+    before = listing()
+    sb, conn, root, restore = _app_harness()
+    try:
+        os.environ["HOME"] = home or ""                 # undo the harness's HOME override
+        db_path = conn.execute("PRAGMA database_list").fetchone()[2]
+        indexer.upsert(_header("s1", cwd=str(root), project_path=str(root / "claude" / "-p")),
+                       conn=conn)
+        conn.commit()
+        sb.SOURCES = {"claude": ClaudeSource(root / "claude")}
+        bins = root / "bins"
+        bins.mkdir()
+        for b in ("claude", "codex"):
+            (bins / b).write_text("#!/bin/sh\nexit 0\n")
+            (bins / b).chmod(0o755)
+        os.environ["PATH"] = str(bins)
+        r = sb.app.test_client().post("/api/sessions/s1/bridge?target=codex",
+                                      headers={"X-Requested-With": "x"})
+        assert r.status_code == 200, r.data
+        path = Path(r.get_json()["path"])
+        assert path.parent == Path(db_path).parent / "bridges" and path.exists(), path
+    finally:
+        restore()
+    assert listing() == before, "a bridge was written under ~/.session-browser"
+    print("  ok  bridge primers land beside the registry in use, never under the home folder")
+
+
 def test_bridge_and_resume_say_when_the_recorded_cwd_is_gone():
     """`cd <cwd> && <cli> …` died at the cd for a directory from another
     machine, after the user had already pasted the command. With no such
@@ -4229,20 +4286,27 @@ def test_shell_helpers_read_the_ui_port_from_config():
 
 
 def test_stats_report_token_sums_tolerate_null_columns():
-    """_TOK summed the four token columns without per-column COALESCE, so one
-    NULL zeroed a row's whole token count (the dashboard COALESCEs each)."""
+    """The session-level _TOK summed four token columns without per-column COALESCE, so
+    one NULL zeroed a row's whole count. Usage now comes from events (token columns NOT
+    NULL DEFAULT 0): a session whose cache columns were never set still counts its work,
+    and work and cache reads are printed apart."""
     mod = _load_script("stats-report")
     conn = _temp_db()
     try:
         indexer.upsert(_header(sid="a"), conn=conn)
         indexer.upsert(_header(sid="b"), conn=conn)
-        conn.execute("UPDATE sessions SET input_tokens=100, output_tokens=50, cache_read_tokens=NULL, cache_write_tokens=NULL WHERE session_id='a'")
-        conn.execute("UPDATE sessions SET input_tokens=10, output_tokens=10, cache_read_tokens=10, cache_write_tokens=10 WHERE session_id='b'")
-        line = mod._window(conn, "all", "")
-        assert "190 tok" in line, line
+        conn.execute("INSERT INTO usage_events (event_id, session_id, cli_source, ts, model, "
+                     "input_tokens, output_tokens) VALUES ('a1', 'a', 'claude', "
+                     "'2026-05-01T10:00:00Z', 'm', 100, 50)")
+        conn.execute("INSERT INTO usage_events (event_id, session_id, cli_source, ts, model, "
+                     "input_tokens, output_tokens, cache_read_tokens, cache_write_5m_tokens) "
+                     "VALUES ('b1', 'b', 'claude', '2026-05-01T10:00:00Z', 'm', 10, 10, 10, 10)")
+        conn.commit()
+        line = mod.window_line(conn, "all", None)
+        assert "180 work" in line and "10 cache read" in line, line
     finally:
         conn.close()
-    print("  ok  stats-report token sums COALESCE per column")
+    print("  ok  stats-report: work and cache-read tokens from events, printed apart")
 
 
 def test_mcp_descriptors_flag_archived_rows_and_tolerate_odd_bytes():

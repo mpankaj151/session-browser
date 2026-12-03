@@ -51,7 +51,9 @@ DB_PATH = sbconfig.DB_PATH
 #   1: everything up to reasoning_path
 #   2: archived_reason / archived_at
 #   3: usage_events ledger + cost provenance columns (cost_basis, cost_billed_usd, ...)
-SCHEMA_VERSION = 3
+#   4: billed_complete — completeness of cost_billed_usd, split from cost_complete (which
+#      now speaks for the list-price value alone)
+SCHEMA_VERSION = 4
 
 
 def connect(db_path: Path | str = DB_PATH) -> sqlite3.Connection:
@@ -190,15 +192,6 @@ NOT_A_SESSION = "not-a-session"
 LIVE = "archived = 0"
 ARCHIVED_VISIBLE = f"(archived = 1 AND archived_reason = '{TRANSCRIPT_MISSING}')"
 VISIBLE = f"({LIVE} OR {ARCHIVED_VISIBLE})"
-
-# The one session dollar figure today's screens show, as an SQL expression to select or
-# SUM in place of the bare cost_usd column. cost_usd is the value at public list price,
-# which is NULL for a model pricing.json does not list — yet for a session billed by the
-# source's own record (OpenCode, cost_basis 'source') the money is known and lives in
-# cost_billed_usd — or, when the source recorded no cost at all, the list price is the
-# best figure there is. Every other row, including one not yet labelled, shows cost_usd.
-DISPLAY_COST = ("CASE WHEN cost_basis = 'source' THEN COALESCE(cost_billed_usd, cost_usd) "
-                "ELSE cost_usd END")
 
 
 def _params(h: SessionHeader) -> dict:

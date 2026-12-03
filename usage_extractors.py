@@ -11,6 +11,9 @@ Every extractor is read-only and tolerant: a file that cannot be opened contribu
 nothing, and a line that is not valid JSON (typically a half-written last line of a
 session still in progress) is skipped.
 
+An extractor for a source listed in usage._COALESCE_SOURCES must read only the file at
+`path`, because live pricing skips re-reading when that file's stamp is unchanged.
+
 Claude and OpenCode are read per response (OpenCode per assistant message, with the
 cost it recorded), and so is Codex (from the differences between its running totals).
 Copilot records only whole-session totals per model, so each becomes one aggregate

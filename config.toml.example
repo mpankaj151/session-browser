@@ -113,14 +113,34 @@ archive_dir = "~/claude-reasoning-archive"
 
 # --- Billing -----------------------------------------------------------------
 # Most users are on a flat-rate subscription, NOT per-token API billing. In
-# "subscription" mode the per-session dollar figure is treated as a NOTIONAL
-# API-equivalent (what it *would* cost on the API) — useful as a usage/intensity
-# signal, but you are not billed per token. Set mode="api" if you actually pay
-# per token.
-[billing]
-mode        = "subscription"   # subscription | api
+# "subscription" mode a session's dollar figure is its value at API list price
+# (what it *would* cost on the API) — a usage/intensity measure, not money you
+# paid; the money is the plan's monthly fee. Set mode="api" if you actually pay
+# per token, mode="free" if nothing is paid (local or free models). The plan and
+# fee below are an example: until your config.toml names your own, the Usage tab
+# shows them marked as a default.
+# [billing] is the default for every CLI; a [billing.<cli>] table (claude, codex,
+# copilot, opencode) overrides it for that one CLI, key by key. cost_provider
+# (api mode only) says where the billed figure comes from: "computed" = tokens
+# at list price from pricing.json (the default), "source" = the cost the CLI
+# recorded itself. An unknown mode or cost_provider skips that CLI's cost pass
+# with one error line; mode and cost_provider ignore case. Give each plan its own
+# monthly_usd: a plan you name without one (in [billing] or a [billing.<cli>]) has
+# an unknown fee, never another plan's; plan names ignore case and spaces.
+[billing]                       # default for any source without its own table
+mode        = "subscription"    # subscription | api | free
 plan        = "Claude Max 5x"
-monthly_usd = 100              # flat monthly price of the plan (for context)
+monthly_usd = 100
+
+[billing.opencode]
+mode          = "api"           # billed per use; plan and monthly_usd only matter under
+                                # mode = "subscription"
+cost_provider = "source"        # OpenCode records its own per-message cost
+
+# [billing.codex]
+# mode = "subscription"
+# plan = "ChatGPT Plus"
+# monthly_usd = 20
 
 # --- Embeddings / semantic search --------------------------------------------
 # Default backend is numpy brute-force cosine over BLOB embeddings (no native

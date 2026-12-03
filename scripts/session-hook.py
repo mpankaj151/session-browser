@@ -28,7 +28,10 @@ Two tiers so perceived latency stays in the tens of milliseconds:
   Inline (waited): read transcript_path from stdin JSON -> parse_header ->
                    indexer.upsert -> write .hook-state.json -> exit.
   Deferred (detached, not waited): spawn extract-reasoning.py to archive the raw
-                   transcript and render the readable decision trail. On
+                   transcript and render the readable decision trail, and
+                   `session-hook.py --price <transcript>` to price the session
+                   (usage events, list-price cost, billed figure; --force on
+                   SessionEnd so the final figure is always computed). On
                    SessionEnd ONLY, additionally spawn
                    `enrich-sessions.py --session <id>` so the session gets its
                    journal-grade summary the moment it ends. (Stop fires after
@@ -39,7 +42,7 @@ Two tiers so perceived latency stays in the tens of milliseconds:
 "Detached" here means `start_new_session=True` and no `wait()`: the child is put in its own
 process group, so it survives this hook exiting AND Claude Code shutting down, and the
 user's terminal never waits on a multi-second archive or an LLM call. A detached child has
-no terminal to print to, so both spawns get an append-mode log file under <log dir>/.
+no terminal to print to, so each spawn gets an append-mode log file under <log dir>/.
 
 The race-guard mark is `hookstate.mark()`, which writes "<session id> was handled at <now>"
 into .hook-state.json. The watcher daemon sees the same transcript change moments later and
@@ -90,6 +93,24 @@ ENRICH = _REPO / "scripts" / "enrich-sessions.py"
 # Code fires this hook -> the hook spawns enrichment again. Any value counts as "on".
 _SUPPRESS_ENV = "SESSION_BROWSER_SUPPRESS_HOOK"
 
+# `session-hook.py --price <transcript> [--force]` is the deferred pricing worker: the
+# hook spawns this same file with the flag, detached, rather than pricing in its own
+# process. --force (SessionEnd only) bypasses usage.PRICE_MIN_INTERVAL_S.
+_PRICE_FLAG = "--price"
+_FORCE_FLAG = "--force"
+
+
+def _price(path: Path, force: bool = False) -> None:
+    """Price one Claude transcript's session: extract its usage events, price them and
+    roll the session up (usage.record_session_safely). Runs only in the detached child
+    started by main(); never raises, and a failure is one `[usage] ...` stderr line in
+    <log dir>/usage-hook.log. A transcript with no registry row (one the index excludes)
+    records nothing. Without `force` a session priced under a minute ago is skipped."""
+    import usage
+    from sources.registry import _make_claude
+    usage.record_session_safely(path, _make_claude(), force=force)
+
+
 def _read_payload() -> dict:
     """Read the hook's JSON payload from standard input.
 
@@ -127,12 +148,20 @@ def main() -> None:
     """Handle one hook invocation: index the session now, defer everything slow.
 
     Side effects: upserts one row in registry.db, writes the race-guard mark, and spawns up
-    to two detached child processes (reasoning extraction always; enrichment on SessionEnd
-    only). Returns early — never raises — on every "nothing to do" path, because the only
-    hard requirement on this process is that it finish quickly and exit 0.
+    to three detached child processes (reasoning extraction always; pricing on Stop and
+    SessionEnd; enrichment on SessionEnd only). Returns early — never raises — on every
+    "nothing to do" path, because the only hard requirement on this process is that it
+    finish quickly and exit 0. Run as `session-hook.py --price <transcript>` it is instead
+    that detached pricing child, and does nothing else.
     """
     if os.environ.get(_SUPPRESS_ENV):
         return  # our own headless enrichment call — nothing to index
+
+    # The detached pricing child this hook spawns (see the deferred tier below).
+    if len(sys.argv) > 1 and sys.argv[1] == _PRICE_FLAG:
+        if len(sys.argv) > 2:
+            _price(Path(sys.argv[2]).expanduser(), force=_FORCE_FLAG in sys.argv[3:])
+        return
 
     payload = _read_payload()
     path = _transcript_path(payload)
@@ -186,6 +215,28 @@ def main() -> None:
         # A failed spawn (no fork slots, unwritable log dir) is not worth a nonzero exit:
         # the nightly refresh-all re-runs the same extraction for every session.
         print(f"[session-hook] spawn error: {e}", file=sys.stderr)
+
+    # --- deferred tier: price the session (Stop and SessionEnd) ---
+    # The cost pass reads the WHOLE transcript and its subagents' — seconds on a long
+    # session — so it runs as its own detached child (this same file in --price mode),
+    # exactly like the archive above, never before this process returns. Stop as well as
+    # SessionEnd so the cost shown during a session follows it turn by turn; a re-run on
+    # unchanged usage rewrites the same figures. A Stop within a minute of the last pass
+    # is skipped by the child (usage.PRICE_MIN_INTERVAL_S); SessionEnd forces the pass,
+    # because the session's final figure must always be computed.
+    event = payload.get("hook_event_name")
+    if event in ("Stop", "SessionEnd"):
+        try:
+            plog = open(sbconfig.LOG_DIR / "usage-hook.log", "a")
+            subprocess.Popen(
+                [sys.executable, str(Path(__file__).resolve()), _PRICE_FLAG, str(path)]
+                + ([_FORCE_FLAG] if event == "SessionEnd" else []),
+                stdin=subprocess.DEVNULL, stdout=plog, stderr=plog,
+                start_new_session=True,
+            )
+        except Exception as e:  # noqa: BLE001
+            # The nightly compute-costs pass prices every session anyway.
+            print(f"[session-hook] price spawn error: {e}", file=sys.stderr)
 
     # --- SessionEnd only: journal-grade enrichment for the ended session ---
     # Detached like the reasoning tier; the enricher itself skips fresh sessions
