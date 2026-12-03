@@ -4668,7 +4668,7 @@ def _month_db() -> str:
 
 def test_usage_month_figures_by_billing_mode():
     d = _usage_get(_month_db())
-    assert d["month"] == {"list_usd": 50.0, "billed_usd": 2.5, "subscription_usd": 100,
+    assert _m5(d["month"]) == {"list_usd": 50.0, "billed_usd": 2.5, "subscription_usd": 100,
                           "subscription_usd_complete": True,
                           "subscriptions": [{"plan": "Claude Max 5x", "monthly_usd": 100,
                                              "sources": ["claude"], "assumed": False,
@@ -4681,12 +4681,12 @@ def test_usage_month_figures_by_billing_mode():
                                         "assumed": False}, src
     assert d["billing_errors"] == [], d
     # A month with nothing in it: no subscription is counted, and there is no figure.
-    assert _usage_get(_month_db(), now="2027-01-02T00:00:00+00:00")["month"] == {
+    assert _m5(_usage_get(_month_db(), now="2027-01-02T00:00:00+00:00")["month"]) == {
         "list_usd": None, "billed_usd": None, "subscription_usd": 0,
         "subscription_usd_complete": True, "subscriptions": []}
     # Claude on api/computed: its list figure is the billed one.
     api = _OLD_FLAT + '[billing.claude]\nmode = "api"\n'
-    assert _usage_get(_month_db(), billing=api)["month"] == {
+    assert _m5(_usage_get(_month_db(), billing=api)["month"]) == {
         "list_usd": 50.0, "billed_usd": 52.5, "subscription_usd": 0,
         "subscription_usd_complete": True, "subscriptions": []}
     free = _OLD_FLAT + '[billing.claude]\nmode = "free"\n'
@@ -4737,12 +4737,14 @@ def test_usage_coverage_lists_unpriced_models_and_incomplete_sessions():
     c.close()
     cov = _usage_get(db, now="2026-12-09T08:00:00+00:00")["coverage"]
     assert cov == {"sessions": 6, "priced": 4, "incomplete": 4, "legacy": 1,
-                   "billed_incomplete": 2,
+                   # o2's partial recorded cost; the legacy row has no billed figure to be
+                   # partial (fix round 1, finding 8)
+                   "billed_incomplete": 1,
                    # most events first, then by name
                    "unpriced_models": [{"model": "gpt-9-max", "events": 2},
                                        {"model": "portkey/glm-5.1", "events": 2},
                                        {"model": "ollama/qwen3", "events": 1}],
-                   "zero_source_cost": [{"model": "ollama/qwen3", "events": 1}],
+                   "zero_source_cost": [{"source": "opencode", "model": "ollama/qwen3", "events": 1}],
                    "price_version": costs.load_pricing()["version"],
                    "pricing_age_days": (date(2026, 12, 9) - date.fromisoformat(
                        costs.load_pricing()["version"])).days}, cov
@@ -4766,7 +4768,7 @@ def test_usage_bad_billing_config_reports_errors_and_still_answers():
     assert src["codex"]["billed_usd"] is None and src["codex"]["list_usd"] == 3.0, src
     assert src["codex"]["billing"]["mode"] is None, src
     # Codex's billing cannot be read, so it may be a subscription no one can see.
-    assert v2["month"] == {"list_usd": 4.0, "billed_usd": None, "subscription_usd": 100,
+    assert _m5(v2["month"]) == {"list_usd": 4.0, "billed_usd": None, "subscription_usd": 100,
                           "subscription_usd_complete": False,
                           "subscriptions": [{"plan": "Claude Max 5x", "monthly_usd": 100,
                                              "sources": ["claude"], "assumed": False,
@@ -4788,7 +4790,7 @@ def test_non_finite_monthly_usd_never_reaches_json():
             assert shown["monthly_usd"] is None, (lit, path, shown)
         v2 = _usage_get(db, billing=billing)
         assert (v2["month"]["subscription_usd"], v2["month"]["subscription_usd_complete"],
-                v2["month"]["subscriptions"]) == (
+                _s5(v2["month"]["subscriptions"])) == (
             0, False, [{"plan": "X", "monthly_usd": None, "sources": ["claude"],
                         "assumed": False, "list_usd": 1.0}]), (lit, v2["month"])
     print("  ok  sbconfig: a TOML inf / nan monthly_usd is None; no Infinity/NaN in the JSON")
@@ -4832,7 +4834,7 @@ def test_one_subscription_is_counted_once_and_never_borrows_a_fee():
     ]
     for label, extra, usd, complete, subs in rows:
         m = _usage_get(db, billing=_OLD_FLAT + extra)["month"]
-        assert (m["subscription_usd"], m["subscription_usd_complete"], m["subscriptions"]) == (
+        assert (m["subscription_usd"], m["subscription_usd_complete"], _s5(m["subscriptions"])) == (
             usd, complete, subs), (label, m)
     cfg = _cfg(_OLD_FLAT + '[billing.codex]\nplan = "ChatGPT Plus"\n')
     assert sbconfig.billing_for("codex", cfg)["monthly_usd"] is None
@@ -4909,7 +4911,7 @@ def test_relabel_round_trip_keeps_an_exact_recorded_cost_complete():
 
 def _month_of(db, extra):
     m = _usage_get(db, billing=extra)["month"]
-    return m["subscription_usd"], m["subscription_usd_complete"], m["subscriptions"]
+    return m["subscription_usd"], m["subscription_usd_complete"], _s5(m["subscriptions"])
 
 
 def test_a_fee_belongs_to_the_plan_it_was_written_with():
@@ -5008,7 +5010,7 @@ def test_a_per_use_source_carries_no_plan_or_fee_unless_its_table_sets_one():
     oc = next(r for r in d["by_source"] if r["source"] == "opencode")
     assert oc["billing"] == {**_PER_USE_OC, "assumed": False}, oc
     assert _usage_get(oc_db, path="/api/stats")["billing_by_source"]["opencode"] == _PER_USE_OC
-    assert d["month"]["subscriptions"] == [
+    assert _s5(d["month"]["subscriptions"]) == [
         {"plan": "Claude Max 5x", "monthly_usd": 100, "sources": ["claude"], "assumed": False,
          "list_usd": 1.0}], d["month"]
     print("  ok  billing: a per-use source has no plan or fee unless its own table sets one")
@@ -5073,6 +5075,24 @@ _FMTCOST_CASES = [
      "Some messages in this session have no recorded cost"),
     ({"basis": None, "list_usd": None, "billed_usd": None, "output": 4}, "not priced yet",
      "The nightly cost pass has not priced this session yet"),
+    # Fix round 1: a recorded zero, sub-cent amounts, and the cases run by hand in review.
+    ({"basis": "source", "list_usd": None, "billed_usd": 0.0, "complete": False,
+      "billed_complete": True, "output": 4}, "$0.00 billed",
+     "Cost recorded by the CLI itself · no list price for this model"),
+    ({"basis": "source", "list_usd": None, "billed_usd": 0.004, "complete": False,
+      "billed_complete": True, "output": 4}, "<$0.01 billed",
+     "Cost recorded by the CLI itself · no list price for this model"),
+    ({"basis": "subscription", "list_usd": 0.004, "complete": True, "output": 4},
+     "<$0.01 at API list price", "Not billed — covered by your subscription"),
+    ({"basis": "subscription", "list_usd": 0.004, "complete": False, "output": 4},
+     "≥ <$0.01 at API list price",
+     "Some usage in this session has no list price or could not be read"),
+    ({"basis": "legacy", "list_usd": None, "billed_usd": None, "complete": False, "input": 10},
+     "unpriced", "Computed before per-response accounting; no figure was kept"),
+    ({"basis": "prepaid", "list_usd": 1.0, "billed_usd": 1.0, "output": 4}, "", ""),
+    ({"basis": "list-price", "list_usd": 2.5, "billed_usd": None, "complete": True,
+      "billed_complete": False, "input": 9}, "not recorded",
+     "No metered figure was recorded for this session"),
 ]
 
 
@@ -5179,18 +5199,18 @@ def test_subscriptions_carry_assumed_and_their_own_list_value():
     db = _three_cli_db()
     all3 = ["claude", "codex", "copilot"]
     d = _usage_get(db, billing=None)              # no config.toml: the example's default
-    assert d["month"]["subscriptions"] == [
+    assert _s5(d["month"]["subscriptions"]) == [
         {"plan": "Claude Max 5x", "monthly_usd": 100, "sources": all3, "assumed": True,
          "list_usd": 3.0}], d["month"]
     assert all(r["billing"]["assumed"] is True for r in d["by_source"]), d["by_source"]
     d = _usage_get(db)                            # the owner's shape: the plan written out
-    assert d["month"]["subscriptions"] == [
+    assert _s5(d["month"]["subscriptions"]) == [
         {"plan": "Claude Max 5x", "monthly_usd": 100, "sources": all3, "assumed": False,
          "list_usd": 3.0}], d["month"]
     assert all(r["billing"]["assumed"] is False for r in d["by_source"]), d["by_source"]
     # Codex on a plan of its own, Claude and Copilot on the example's default.
     own = '[billing.codex]\nplan = "ChatGPT Plus"\nmonthly_usd = 20\n'
-    assert _usage_get(db, billing=own)["month"]["subscriptions"] == [
+    assert _s5(_usage_get(db, billing=own)["month"]["subscriptions"]) == [
         {"plan": "ChatGPT Plus", "monthly_usd": 20, "sources": ["codex"], "assumed": False,
          "list_usd": 1.0},
         {"plan": "Claude Max 5x", "monthly_usd": 100, "sources": ["claude", "copilot"],
@@ -5198,7 +5218,7 @@ def test_subscriptions_carry_assumed_and_their_own_list_value():
     # One subscription shared by a source the user configured and one they did not: it is
     # the user's (assumed only when EVERY source on it is).
     mixed = '[billing.codex]\nplan = "Claude Max 5x"\nmonthly_usd = 100\n'
-    assert _usage_get(db, billing=mixed)["month"]["subscriptions"] == [
+    assert _s5(_usage_get(db, billing=mixed)["month"]["subscriptions"]) == [
         {"plan": "Claude Max 5x", "monthly_usd": 100, "sources": all3, "assumed": False,
          "list_usd": 3.0}]
     print("  ok  month.subscriptions: assumed (all sources on the example's default) and "
@@ -5218,7 +5238,7 @@ def test_usage_window_matches_the_month_and_counts_a_fee_per_month():
         # twice; its list value is the two months' work.
         two = _with_billing(_OLD_FLAT, lambda: usage_report.window(conn, "2026-10-01", "2026-12-01"))
         assert (two["subscription_usd"], two["list_usd"], two["billed_usd"]) == (200, 90.0, 2.5), two
-        assert two["subscriptions"] == [{"plan": "Claude Max 5x", "monthly_usd": 100,
+        assert _s5(two["subscriptions"]) == [{"plan": "Claude Max 5x", "monthly_usd": 100,
                                          "sources": ["claude"], "assumed": False,
                                          "list_usd": 90.0}], two
         # All time is the open window; a window with nothing in it has no figure.
@@ -5283,7 +5303,8 @@ def _js_function_source(name: str) -> str:
 
 
 _SPA_FUNCS = ("esc", "money", "usd", "feeText", "humanTokens", "tokTip", "fmtCost", "costHtml",
-              "subLabel", "billingText", "usageHeadline", "coverageLines", "billingErrorLines",
+              "lowerBound", "multipleText", "subPlain", "subLabel", "billingPlain", "billingText",
+              "sourceName", "usageHeadline", "coverageLines", "billingErrorLines",
               "sourceRow", "barRows", "statTile", "heatmap", "renderStats")
 
 
@@ -5326,7 +5347,7 @@ def test_card_cost_html_escapes_and_never_shows_approx():
     for (cost, text, title), html in zip(_FMTCOST_CASES, got):
         assert "≈" not in html, html
         if text:
-            assert f">{text}</span>" in html.replace("&#39;", "'"), (text, html)
+            assert f">{text}</span>" in html.replace("&#39;", "'").replace("&lt;", "<"), (text, html)
     glm = got[15]
     assert ">$0.02 billed</span>" in glm and "≥" not in glm and "unpriced" not in glm, glm
     assert 'title="Cost recorded by the CLI itself · no list price for this model"' in glm, glm
@@ -5384,7 +5405,7 @@ def test_usage_tab_render_helpers_exact_copy():
                 "billed_incomplete": 2, "price_version": "2026-11-29", "pricing_age_days": 4,
                 "unpriced_models": [{"model": "ollama/qwen35", "events": 176},
                                     {"model": "ollama/gemma4", "events": 4}],
-                "zero_source_cost": [{"model": "ollama/qwen35", "events": 176}]},
+                "zero_source_cost": [{"source": "opencode", "model": "ollama/qwen35", "events": 176}]},
         "copilot": {"source": "copilot", "sessions": 5, "work_tokens": 20_294_355,
                     "cache_read_tokens": 293_855_791, "list_usd": 156.756855, "billed_usd": None,
                     "premium_requests": 106.14,
@@ -5393,23 +5414,8 @@ def test_usage_tab_render_helpers_exact_copy():
     if got is None:
         print("  --  node not installed: Usage tab check skipped")
         return
+    # The headline copy itself is pinned by test_headline_puts_the_multiple_inside_each_subscription.
     h = got["heads"]
-    assert h["owner"] == ["Subscriptions: $100 this month (Claude Max 5x $100/mo). The same work "
-                          "at API list price: $171 (1.7× the fee)."], h["owner"]
-    assert h["assumed"] == ["Subscriptions: $100 this month (Claude Max 5x $100/mo (default — set "
-                            "your plan in config.toml)). The same work at API list price: $3.00."], h
-    assert h["mixed"] == [
-        "Subscriptions: $120 this month (ChatGPT Plus $20/mo, Claude Max 5x $100/mo (default — set "
-        "your plan in config.toml)). The same work at API list price: $52.00 (2.5× the fee).",
-        "Metered spend this month: $0.13."], h["mixed"]
-    assert h["same name, two fees"] == [
-        "Subscriptions: $130 this month (Claude Max 5x $100/mo (claude), Claude Max 5x $30/mo "
-        "(codex)). The same work at API list price: $1.00 (0.0× the fee)."], h
-    # Only a plan with both a known fee and a list value enters the multiple.
-    assert h["mixed"][0].endswith("(2.5× the fee)."), h
-    assert h["no fee, no name"] == [
-        "Subscriptions: $0.00 (total incomplete) this month ((unnamed plan) — fee not set). The "
-        "same work at API list price: —.", "Metered spend this month: $0.00."], h
     assert h["empty"] == ["No usage recorded this month."], h
     assert got["billing"] == ["per use · Portkey", "per use", "free", "ChatGPT Business $30/mo",
                               "Claude Max 5x $100/mo (default — set your plan in config.toml)",
@@ -5510,9 +5516,9 @@ renderStats().then(() => console.log(JSON.stringify({
     if out is None:
         print("  --  node not installed: office-laptop render skipped")
         return
-    assert out["head"] == [
-        "Subscriptions: $30.00 this month (ChatGPT Business $30/mo). The same work at API list "
-        "price: $2.00 (0.1× the fee).", "Metered spend this month: $0.13."], out["head"]
+    assert [_strip_tags(x) for x in out["head"]] == [
+        "Subscriptions: $30 this month (ChatGPT Business $30/mo · $2.00 of work at list price "
+        "(0.1×)). The same work at API list price: $2.00.", "Metered spend this month: $0.13."], out["head"]
     assert {k: v[0] for k, v in out["cards"].items()} == {
         "o-gpt": "$0.04 billed", "o-cl": "$0.07 billed", "o-glm": "$0.02 billed",
         "x1": "$2.00 at API list price"}, out["cards"]
@@ -5599,7 +5605,7 @@ def test_report_data_separates_billed_from_list():
         assert gone not in st, st
     assert (st["list_usd"], st["billed_usd"], st["subscription_usd"],
             st["subscription_usd_complete"]) == (50.0, 2.5, 100, True), st
-    assert st["subscriptions"] == [{"plan": "Claude Max 5x", "monthly_usd": 100,
+    assert _s5(st["subscriptions"]) == [{"plan": "Claude Max 5x", "monthly_usd": 100,
                                     "sources": ["claude"], "assumed": False, "list_usd": 50.0}], st
     assert (st["incomplete_sessions"], st["billed_incomplete_sessions"], st["legacy_sessions"]) == (
         1, 0, 0), st
@@ -5617,17 +5623,19 @@ def test_report_data_separates_billed_from_list():
 
 
 def _stats_columns(out: str, label: str) -> tuple[str, str]:
-    """(list, billed) — the last two columns of the stats-report line starting `label`."""
+    """(list, billed) — the last two columns of the stats-report line starting `label`
+    (columns are separated by two or more spaces; "≥ $50.00" is one column)."""
+    import re
     line = next(ln for ln in out.splitlines() if ln.strip().startswith(label))
-    return tuple(line.split()[-2:])
+    return tuple(re.split(r"\s{2,}", line.strip())[-2:])
 
 
 def test_stats_report_prints_list_and_billed_columns():
     db, _ = _this_month_db()
     out = _run_script("stats-report", db, _OLD_FLAT).stdout
     assert "≈" not in out and "notional" not in out, out
-    assert _stats_columns(out, "this month") == ("$50.00", "$2.50"), out
-    assert _stats_columns(out, "all") == ("$57.00", "$2.50"), out
+    assert _stats_columns(out, "this month") == ("≥ $50.00", "$2.50"), out
+    assert _stats_columns(out, "all") == ("≥ $57.00", "$2.50"), out
     assert "list" in out and "billed" in out, out
     by_cli = out[out.index("By CLI"):]
     assert _stats_columns(by_cli, "claude") == ("$57.00", "—"), by_cli
@@ -5655,7 +5663,9 @@ def test_three_month_totals_agree():
     out = _run_script("stats-report", db, _OLD_FLAT).stdout
     assert (ui["list_usd"], ui["billed_usd"], ui["subscription_usd"]) == (
         st["list_usd"], st["billed_usd"], st["subscription_usd"]) == (50.0, 2.5, 100), (ui, st)
-    assert _stats_columns(out, "this month") == ("$50.00", "$2.50"), out
+    assert _stats_columns(out, "this month") == ("≥ $50.00", "$2.50"), out
+    assert (ui["incomplete_sessions"], ui["billed_incomplete_sessions"]) == (
+        st["incomplete_sessions"], st["billed_incomplete_sessions"]) == (1, 0), (ui, st)
     assert ui["subscriptions"] == st["subscriptions"], (ui, st)
     print("  ok  month totals: Usage tab = sb stats = report-data")
 
@@ -5763,6 +5773,333 @@ def test_usage_tab_uses_only_classes_the_vendored_stylesheet_has():
     missing = [c for c in sorted(used) if "." + re.sub(r"([:/.\[\]])", r"\\\1", c) not in css]
     assert not missing, missing
     print("  ok  Usage tab and cards: every class exists in the vendored tailwind.css")
+
+
+
+# --- Task 10, fix round 1 ---
+def _strip_tags(html: str) -> str:
+    import html as _html
+    import re
+    return _html.unescape(re.sub(r"<[^>]+>", "", html))
+
+
+# The keys of `month` and of a subscription as Task 10 first pinned them; the later keys
+# (incomplete counts, months, fee_total) are pinned by the fix-round-1 tests.
+_OLD_SUB_KEYS = ("plan", "monthly_usd", "sources", "assumed", "list_usd")
+
+
+def _s5(subs):
+    return [{k: x[k] for k in _OLD_SUB_KEYS} for x in subs]
+
+
+def _m5(m):
+    return {**{k: m[k] for k in ("list_usd", "billed_usd", "subscription_usd",
+                                 "subscription_usd_complete")}, "subscriptions": _s5(m["subscriptions"])}
+
+
+def test_money_under_a_cent_reads_less_than_a_cent():
+    assert [usage_report.usd(v) for v in (None, 0, 0.0, 0.004, 0.0049, 0.005, 0.0185, 171.4)] == [
+        "—", "$0.00", "$0.00", "<$0.01", "<$0.01", "$0.01", "$0.02", "$171"]
+    got = _node("console.log(JSON.stringify([null, 0, 0.004, 0.0049, 0.005, 0.0185, 171.4].map(usd)));")
+    if got is not None:
+        assert got == ["—", "$0.00", "<$0.01", "<$0.01", "$0.01", "$0.02", "$171"], got
+    stats = _load_script("stats-report")
+    assert [stats._usd(v) for v in (None, 0.0, 0.004, 1234.5)] == ["—", "$0.00", "<$0.01", "$1,234.50"]
+    assert stats._usd(0.004, lower=True) == "≥ <$0.01" and stats._usd(None, lower=True) == "—"
+    tl = _timeline_moneyTiles({"billed_usd": 0.004, "list_usd": 0.0, "subscriptions": []})
+    if tl is not None:
+        assert ["<$0.01", "spent (metered)"] in tl and ["$0.00", "value at API list price"] in tl, tl
+    print("  ok  money: 0 < v < 0.005 reads <$0.01 everywhere; 0 is $0.00; null is —")
+
+
+def _timeline_moneyTiles(st):
+    """moneyTiles(st) from the work-journal timeline template, run under node."""
+    if not shutil.which("node"):
+        return None
+    html = (_REPO / "skills" / "work-journal" / "templates" / "timeline.html").read_text()
+
+    def fn(name):
+        start = html.index(f"function {name}(")
+        depth = 0
+        for i in range(start, len(html)):
+            depth += {"{": 1, "}": -1}.get(html[i], 0)
+            if html[i] == "}" and depth == 0:
+                return html[start:i + 1]
+    driver = fn("usdText") + "\n" + fn("moneyTiles") + (
+        f"\nconsole.log(JSON.stringify(moneyTiles({json.dumps(st)})));")
+    f = Path(tempfile.mkdtemp()) / "t.js"
+    f.write_text(driver)
+    p = subprocess.run(["node", str(f)], capture_output=True, text=True, timeout=30)
+    assert p.returncode == 0, p.stderr[-800:]
+    return json.loads(p.stdout.strip().splitlines()[-1])
+
+
+_SUB = {"plan": "Claude Max 5x", "monthly_usd": 100, "sources": ["claude"], "assumed": False,
+        "list_usd": 171.404848, "incomplete_sessions": 0, "months": 1, "fee_total": 100}
+
+
+def _month(subs, **kw):
+    base = {"list_usd": None, "billed_usd": None, "subscription_usd": 0,
+            "subscription_usd_complete": True, "subscriptions": subs, "incomplete_sessions": 0,
+            "billed_incomplete_sessions": 0}
+    return {**base, **kw}
+
+
+def test_headline_puts_the_multiple_inside_each_subscription():
+    cases = {
+        "owner": _month([_SUB], list_usd=176.4, subscription_usd=100),
+        "two": _month([{**_SUB, "plan": "ChatGPT Plus", "monthly_usd": 20, "fee_total": 20,
+                        "sources": ["codex"], "list_usd": 500.0},
+                       {**_SUB, "monthly_usd": 100, "list_usd": 10.0}], subscription_usd=120),
+        "tiny": _month([{**_SUB, "list_usd": 1.0}], subscription_usd=100),
+        "assumed": _month([{**_SUB, "assumed": True, "list_usd": 3.0}], subscription_usd=100),
+        "mixed": _month([{**_SUB, "plan": "ChatGPT Business", "monthly_usd": 30, "fee_total": 30,
+                          "sources": ["codex"], "list_usd": 2.0},
+                         {**_SUB, "assumed": True, "list_usd": 2.0}], subscription_usd=130,
+                        billed_usd=0.133),
+        "same name": _month([{**_SUB, "list_usd": 1.0},
+                             {**_SUB, "monthly_usd": 30, "fee_total": 30, "sources": ["codex"],
+                              "list_usd": None}], subscription_usd=130),
+        "no fee": _month([{**_SUB, "plan": "", "monthly_usd": None, "fee_total": None,
+                           "list_usd": None}], subscription_usd=0, subscription_usd_complete=False,
+                         billed_usd=0.0),
+    }
+    got = _node("console.log(JSON.stringify(Object.fromEntries(Object.entries(DATA).map("
+                "([k, m]) => [k, usageHeadline(m)]))));", cases)
+    if got is None:
+        print("  --  node not installed: headline check skipped")
+        return
+    h = {k: [_strip_tags(x) for x in v] for k, v in got.items()}
+    assert h["owner"] == ["Subscriptions: $100 this month (Claude Max 5x $100/mo · $171 of work at "
+                          "list price (1.7×)). The same work at API list price: $171."], h["owner"]
+    assert h["two"] == ["Subscriptions: $120 this month (ChatGPT Plus $20/mo · $500 of work at list "
+                        "price (25.0×), Claude Max 5x $100/mo · $10.00 of work at list price (0.1×)). "
+                        "The same work at API list price: $510."], h["two"]
+    assert h["tiny"][0].startswith("Subscriptions: $100 this month (Claude Max 5x $100/mo · $1.00 "
+                                   "of work at list price (<0.1×))."), h["tiny"]
+    assert h["assumed"] == [
+        "Subscriptions: a default plan not confirmed this month (Claude Max 5x $100/mo (default — "
+        "set your plan in config.toml) · $3.00 of work at list price). The same work at API list "
+        "price: $3.00."], h["assumed"]
+    assert h["mixed"] == [
+        "Subscriptions: $30 + a default plan not confirmed this month (ChatGPT Business $30/mo · "
+        "$2.00 of work at list price (0.1×), Claude Max 5x $100/mo (default — set your plan in "
+        "config.toml) · $2.00 of work at list price). The same work at API list price: $4.00.",
+        "Metered spend this month: $0.13."], h["mixed"]
+    assert h["same name"] == [
+        "Subscriptions: $130 this month (Claude Max 5x $100/mo (claude) · $1.00 of work at list "
+        "price (<0.1×), Claude Max 5x $30/mo (codex)). The same work at API list price: $1.00."], h
+    assert h["no fee"] == [
+        "Subscriptions: $0 (total incomplete) this month ((unnamed plan) — fee not set). The same "
+        "work at API list price: —.", "Metered spend this month: $0.00."], h["no fee"]
+    print("  ok  headline: the multiple is each subscription's own; default plans not summed as spent")
+
+
+def test_month_lower_bounds_are_marked():
+    note = "1 session(s) this month have usage that could not be priced"
+    clean = _month([_SUB], list_usd=171.4, billed_usd=2.5, subscription_usd=100)
+    part = _month([{**_SUB, "incomplete_sessions": 1}], list_usd=171.4, billed_usd=2.5,
+                  subscription_usd=100, incomplete_sessions=1, billed_incomplete_sessions=1)
+    usage = {"per_day": [], "by_model": [], "by_project": [], "by_source": [], "billing_errors": [],
+             "coverage": {"sessions": 1, "priced": 1, "incomplete": 1, "legacy": 0,
+                          "billed_incomplete": 1, "price_version": "v", "unpriced_models": [],
+                          "zero_source_cost": []}, "error": None}
+    got = _node("""
+const out = {};
+for (const [k, m] of Object.entries(DATA.months)) {
+  const view = {innerHTML: ''};
+  globalThis.$ = () => view;
+  globalThis.fetchJson = async () => ({...DATA.usage, month: m});
+  await renderStats();
+  out[k] = {head: usageHeadline(m), page: view.innerHTML};
+}
+console.log(JSON.stringify(out));""", {"months": {"clean": clean, "part": part}, "usage": usage})
+    if got is None:
+        print("  --  node not installed: lower-bound check skipped")
+        return
+    c, p = got["clean"], got["part"]
+    assert [_strip_tags(x) for x in c["head"]][1] == "Metered spend this month: $2.50.", c["head"]
+    assert "≥" not in _strip_tags(c["page"]) and ">$171<" in c["page"], c["page"][:600]
+    heads = [_strip_tags(x) for x in p["head"]]
+    assert heads[0].endswith("The same work at API list price: ≥ $171."), heads
+    assert "· ≥ $171 of work at list price (≥ 1.7×)" in heads[0], heads
+    assert heads[1] == "Metered spend this month: ≥ $2.50.", heads
+    assert p["head"][1].count(f'title="{note}"') == 1, p["head"]
+    assert ">≥ $171<" in p["page"] and f'title="{note}"' in p["page"], p["page"][:900]
+    # sb stats: the same marks on the window lines, and the note.
+    db, _ = _this_month_db()
+    out = _run_script("stats-report", db, _OLD_FLAT).stdout
+    assert _stats_columns(out, "this month") == ("≥ $50.00", "$2.50"), out
+    assert "≥ list value: 1 session(s) this month have usage that could not be priced" in out, out
+    # A clean month: exact figures, no mark, no note.
+    clean = _usage_db([("c1", "claude", "2026-06-01T10:00:00.000Z", "a")],
+                      [_ue("c-e", "c1", "claude", datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                           list_usd=3.0, output_tokens=1)])
+    out = _run_script("stats-report", clean, _OLD_FLAT).stdout
+    assert _stats_columns(out, "this month") == ("$3.00", "—") and "≥" not in out, out
+    print("  ok  lower bounds: ≥ on the month's list / billed figures with a note; clean month exact")
+
+
+def test_month_carries_its_incomplete_counts_and_fee_totals():
+    db, _ = _this_month_db()
+    m = _usage_get(db, now=datetime.now(timezone.utc).isoformat())["month"]
+    assert (m["incomplete_sessions"], m["billed_incomplete_sessions"]) == (1, 0), m
+    assert m["subscriptions"] == [{"plan": "Claude Max 5x", "monthly_usd": 100, "sources": ["claude"],
+                                   "assumed": False, "list_usd": 50.0, "incomplete_sessions": 0,
+                                   "months": 1, "fee_total": 100}], m
+    # A partial billed figure is counted only for a basis that has one ('source', 'list-price').
+    part = _usage_db([("o1", "opencode", "2026-11-10T18:00:00.000Z", "a"),
+                      ("lg", "claude", "2026-11-10T18:00:00.000Z", "a")],
+                     [_ue("o1-a", "o1", "opencode", "2026-11-05T10:00:00Z", model="portkey/glm-5.1",
+                          source_usd=0.1, output_tokens=1),
+                      _ue("o1-b", "o1", "opencode", "2026-11-05T10:00:00Z", model="portkey/glm-5.1",
+                          source_usd=None, output_tokens=1),
+                      _ue("lg-e", "lg", "claude", "2026-11-05T10:00:00Z", list_usd=1.0, output_tokens=1)])
+    c = sqlite3.connect(part)
+    c.execute("UPDATE sessions SET cost_basis='legacy', cost_complete=0, billed_complete=0 "
+              "WHERE session_id='lg'")
+    c.commit()
+    c.close()
+    d = _usage_get(part)
+    assert d["month"]["billed_incomplete_sessions"] == 1, d["month"]
+    assert d["coverage"]["billed_incomplete"] == 1, d["coverage"]
+    print("  ok  month: its own incomplete counts; a subscription's months and fee_total")
+
+
+def test_a_fee_is_counted_per_month_and_reconciles():
+    db = _month_db()
+    conn = indexer.connect(db)
+    try:
+        two = _with_billing(_OLD_FLAT, lambda: usage_report.window(conn, "2026-10-01", "2026-12-01"))
+    finally:
+        conn.close()
+    (sub,) = two["subscriptions"]
+    assert (sub["months"], sub["fee_total"], two["subscription_usd"]) == (2, 200, 200), two
+    assert two["subscription_usd"] == sum(s["fee_total"] for s in two["subscriptions"]
+                                          if s["fee_total"] is not None)
+    print("  ok  multi-month window: months and fee_total per subscription add up to the total")
+
+
+def test_stats_report_does_not_add_a_default_plan_as_spent():
+    db, _ = _this_month_db()
+    out = _run_script("stats-report", db, None).stdout
+    assert "Subscriptions this month: a default plan not confirmed (Claude Max 5x $100/mo (default))" in out, out
+    out = _run_script("stats-report", db, '[billing.claude]\nplan = "Pro"\nmonthly_usd = 20\n').stdout
+    assert "Subscriptions this month: $20 (Pro $20/mo)" in out, out
+    print("  ok  sb stats: a default plan is listed, never added to the total as spent")
+
+
+def test_usage_tiles_name_their_period_and_zero_cost_names_the_source():
+    cov = {"sessions": 3, "priced": 3, "incomplete": 0, "legacy": 0, "billed_incomplete": 0,
+           "price_version": "v", "unpriced_models": [],
+           "zero_source_cost": [{"source": "opencode", "model": "ollama/q", "events": 3},
+                                {"source": "<b>x</b>", "model": "m", "events": 1}]}
+    usage = {"per_day": [], "by_model": [], "by_project": [], "billing_errors": [], "coverage": cov,
+             "error": None, "month": _month([], list_usd=1.0),
+             "by_source": [{"source": "opencode", "sessions": 1, "work_tokens": 5,
+                            "cache_read_tokens": 0, "list_usd": None, "billed_usd": 0.0,
+                            "premium_requests": None,
+                            "billing": {"mode": "api", "plan": "P" * 300, "monthly_usd": None}}]}
+    got = _node("""
+const view = {innerHTML: ''};
+globalThis.$ = () => view;
+globalThis.fetchJson = async () => DATA;
+renderStats().then(() => console.log(JSON.stringify({page: view.innerHTML, cov: coverageLines(DATA.coverage)})));""", usage)
+    if got is None:
+        print("  --  node not installed: tile check skipped")
+        return
+    text = _strip_tags(got["page"])
+    for cap in ("sessions, all time", "work tokens, all time", "tokens read from cache, all time",
+                "this month at API list price"):
+        assert cap in text, cap
+    assert got["cov"][1:] == ["Recorded at $0 by OpenCode: ollama/q (3)",
+                              "Recorded at $0 by &lt;b&gt;x&lt;/b&gt;: m (1)"], got["cov"]
+    row = got["page"][got["page"].index("per use"):]
+    assert 'class="truncate' in got["page"] and 'title="per use · ' + "P" * 300 in got["page"], row[:200]
+    print("  ok  Usage tab: tiles say all time / this month; $0 note names its CLI; long rows truncate")
+
+
+def test_report_data_counts_sessions_with_usage_over_utc_instants():
+    """A session that started on the last local day of the previous month and has usage this
+    month is in sessions_with_usage, and its money is counted; the JSON states the UTC instants."""
+    from datetime import date as _date, timezone as _tz
+    rd = _load_script("report-data")
+    db = _usage_db([("late", "claude", "2026-11-03T10:00:00.000Z", "a")],
+                   [_ue("late-e", "late", "claude", "2026-11-02T10:00:00Z", list_usd=4.0, output_tokens=1),
+                    _ue("late-o", "late", "claude", "2026-10-31T23:00:00Z", list_usd=9.0, output_tokens=1)])
+    c = sqlite3.connect(db)
+    c.execute("UPDATE sessions SET start_time='2026-10-31T22:00:00.000Z'")
+    c.commit()
+    c.close()
+    conn = indexer.connect(db)
+    try:
+        rep = _with_billing(_OLD_FLAT, lambda: rd.build_report(
+            conn, _date(2026, 11, 1), _date(2026, 11, 30), "November", tz=_tz.utc,
+            today=_date(2026, 12, 3)))
+        # The same dates in UTC+2: local 1 November starts at 22:00 UTC on 31 October.
+        plus2 = _with_billing(_OLD_FLAT, lambda: rd.build_report(
+            conn, _date(2026, 11, 1), _date(2026, 11, 30), "November",
+            tz=_tz(timedelta(hours=2)), today=_date(2026, 12, 3)))
+    finally:
+        conn.close()
+    st = rep["stats"]
+    assert (st["sessions"], st["sessions_with_usage"], st["list_usd"]) == (0, 1, 4.0), st
+    assert rep["usage_window_utc"] == {"from": "2026-11-01T00:00:00Z", "to": "2026-12-01T00:00:00Z"}, rep
+    st = plus2["stats"]
+    assert (st["sessions"], st["sessions_with_usage"], st["list_usd"]) == (1, 1, 13.0), st
+    assert plus2["usage_window_utc"] == {"from": "2026-10-31T22:00:00Z", "to": "2026-11-30T22:00:00Z"}
+    skill = (_REPO / "skills" / "work-journal" / "SKILL.md").read_text()
+    assert "sessions_with_usage" in skill and "usage_window_utc" in skill, skill
+    print("  ok  report-data: sessions_with_usage and money over the window's UTC instants")
+
+
+def test_timeline_marks_bounds_and_never_counts_a_default_fee_as_spent():
+    st = {"billed_usd": 2.5, "billed_incomplete_sessions": 1, "list_usd": 50.0,
+          "incomplete_sessions": 2, "subscription_usd": 130, "subscription_usd_complete": True,
+          "sessions_with_usage": 3,
+          "subscriptions": [{"plan": "ChatGPT Business", "monthly_usd": 30, "assumed": False,
+                             "months": 1, "fee_total": 30, "sources": ["codex"]},
+                            {"plan": "Claude Max 5x", "monthly_usd": 100, "assumed": True,
+                             "months": 1, "fee_total": 100, "sources": ["claude"]}]}
+    tiles = _timeline_moneyTiles(st)
+    if tiles is None:
+        print("  --  node not installed: timeline check skipped")
+        return
+    assert ["≥ $2.50", "spent (metered)"] in tiles, tiles
+    assert ["≥ $50.00", "value at API list price"] in tiles, tiles
+    assert ["$30.00", "subscription fees"] in tiles, tiles
+    assert ["$100.00", "Claude Max 5x (default plan — not confirmed)"] in tiles, tiles
+    assert not any(t[0] == "$130.00" for t in tiles), tiles
+    skill = (_REPO / "skills" / "work-journal" / "SKILL.md").read_text()
+    assert "assumed" in skill and "never state" in skill.lower(), skill
+    print("  ok  timeline: ≥ on partial figures; a default plan's fee listed apart, never as spent")
+
+
+def test_bridges_are_written_beside_the_active_registry():
+    home = Path(tempfile.mkdtemp())
+    reg = Path(tempfile.mkdtemp()) / "demo" / "registry.db"
+    reg.parent.mkdir()
+    env = {k: v for k, v in os.environ.items() if k not in ("SB_CONFIG",)}
+    env.update({"HOME": str(home), "SB_DB": str(reg)})
+    p = subprocess.run([sys.executable, "-c", "import sbconfig; print(sbconfig.BRIDGES_DIR)"],
+                       cwd=_REPO, env=env, capture_output=True, text=True, timeout=60)
+    assert p.returncode == 0 and p.stdout.strip() == str(reg.parent / "bridges"), p.stdout + p.stderr
+    db = _usage_db([("s1", "claude", "2026-11-10T18:00:00.000Z", "a")], [])
+    spec = _ilu.spec_from_file_location("sb_app_br", _REPO / "session-ui" / "app.py")
+    app = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(app)
+    saved = sbconfig.BRIDGES_DIR
+    sbconfig.BRIDGES_DIR = Path(tempfile.mkdtemp()) / "bridges"
+    conn = indexer.connect(db)
+    try:
+        out = app._build_bridge(conn, "s1", "codex")
+    finally:
+        conn.close()
+        target, sbconfig.BRIDGES_DIR = sbconfig.BRIDGES_DIR, saved
+    assert Path(out["path"]).parent == target and Path(out["path"]).exists(), out["path"]
+    demo = (_REPO / "scripts" / "demo.py").read_text()
+    assert "~/.session-browser/bridges" not in demo, "demo docstring still sends bridges home"
+    print("  ok  bridges: written beside the active registry (the demo's stay in its sandbox)")
 
 
 if __name__ == "__main__":

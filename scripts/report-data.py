@@ -32,8 +32,11 @@ transcripts on disk versus rows indexed. A consumer that ignores it can silently
 write a review of half the quarter's work.
 
 Money (in `stats`) comes from usage_report.window() — the same events, billing and
-rules as the UI's Usage tab, over the window's days in UTC — so this month here is the
-Usage tab's month to the cent. Two figures, never one: `list_usd` is the value at API
+rules as the UI's Usage tab — over the UTC instants the window's local dates denote
+(stated in the output as `usage_window_utc`); on a machine whose zone is UTC this month
+here is the Usage tab's month to the cent. `stats.sessions` counts sessions STARTED in
+the window; `stats.sessions_with_usage` counts the sessions with usage in it — the
+population every money figure covers. Two figures, never one: `list_usd` is the value at API
 list price (under a subscription NOT money spent); `billed_usd` is money actually
 metered (null when nothing was). A subscription's money is its fee: `subscription_usd`.
 """
@@ -44,7 +47,7 @@ import json
 import re
 import sys
 from collections import defaultdict
-from datetime import date, datetime, timedelta, timezone, tzinfo
+from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -347,14 +350,22 @@ def build_report(conn, lo: date, hi: date, label: str,
     }
     if on_disk is not None:
         coverage["on_disk_all_time"] = on_disk
-    # Money over the same calendar days, by the UTC day of each usage event (the Usage
-    # tab's rule). A window that reaches today stays open to now.
+    # Money over the same calendar days: from local midnight of `lo` to local midnight
+    # after `hi`, as UTC instants, against each usage event's own timestamp. A window that
+    # reaches today stays open to now.
     today = today or datetime.now().astimezone().date()
-    money = usage_report.window(conn, lo.isoformat(),
-                                None if hi >= today else (hi + timedelta(days=1)).isoformat())
+    zone = tz or datetime.now().astimezone().tzinfo
+
+    def instant(d: date) -> str:
+        return (datetime.combine(d, time(), tzinfo=zone).astimezone(timezone.utc)
+                .strftime("%Y-%m-%dT%H:%M:%S"))
+    start, end = instant(lo), (None if hi >= today else instant(hi + timedelta(days=1)))
+    money = usage_report.window(conn, start, end)
     return {
         "window": {"from": lo.isoformat(), "to": hi.isoformat(), "label": label},
         "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        # The UTC instants the money figures cover ("to" null: up to now).
+        "usage_window_utc": {"from": start + "Z", "to": end and end + "Z"},
         "coverage": coverage,
         "stats": {
             "sessions": len(rows),
@@ -371,11 +382,17 @@ def build_report(conn, lo: date, hi: date, label: str,
             # subscription NOT money spent; the consumer must call it "value at API
             # list price". None when nothing in the window has a list price.
             "list_usd": money["list_usd"],
+            # The sessions with usage in the window — the population every money figure
+            # here covers (`sessions` above counts the sessions STARTED in the window).
+            "sessions_with_usage": money["sessions"],
             # Money actually metered (per-use CLIs: list price or the cost the CLI
             # recorded; free CLIs: 0). None when nothing was metered — never 0.
             "billed_usd": money["billed_usd"],
-            # The flat subscriptions in use, each fee counted once per calendar month
-            # it was used in; incomplete when a fee is not configured.
+            # The flat subscriptions in use; each carries months (calendar months used in
+            # the window) and fee_total (monthly_usd × months), and subscription_usd is
+            # the sum of the known fee_totals. An `assumed` one is the shipped default
+            # plan, not the user's: never report its fee as money spent. Incomplete when
+            # a fee is not configured.
             "subscription_usd": money["subscription_usd"],
             "subscription_usd_complete": money["subscription_usd_complete"],
             "subscriptions": money["subscriptions"],

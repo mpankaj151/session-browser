@@ -26,7 +26,9 @@ from usage import HAS_TOKENS
 
 # One row per (event day, event model, session) — the single pass over usage_events every
 # figure here is folded from (see build). Grouped first and only then joined to
-# `sessions`, so the join probes a few hundred groups rather than every event. day is substr(ts, 1, 10): '' or NULL for an undated event. work_tokens is the
+# `sessions`, so the join probes a few hundred groups rather than every event. day is
+# substr(ts, 1, 10): '' or NULL for an undated event. {where} narrows the events (window()
+# bounds them by timestamp; build() takes them all). work_tokens is the
 # work a model did — fresh input, output, and cache writes of both lifetimes; cache reads
 # are a separate number, because they dwarf the rest and cost a tenth as much. `unpriced`
 # counts events with tokens and no list price; `zero_source` events with tokens whose
@@ -34,7 +36,8 @@ from usage import HAS_TOKENS
 _V2_GROUPS = (
     "SELECT g.*, s.cli_source AS source, "
     "COALESCE(NULLIF(s.folder_name, ''), '—') AS project, "
-    "s.cost_complete AS cost_complete, s.billed_complete AS billed_complete FROM ("
+    "s.cost_complete AS cost_complete, s.billed_complete AS billed_complete, "
+    "s.cost_basis AS cost_basis FROM ("
     "  SELECT session_id, substr(ts, 1, 10) AS day, "
     "  COALESCE(NULLIF(model, ''), 'unknown') AS model, "
     "  SUM(input_tokens + output_tokens + cache_write_5m_tokens + cache_write_1h_tokens) "
@@ -43,8 +46,13 @@ _V2_GROUPS = (
     "  SUM(source_usd) AS source_usd, SUM(premium_requests) AS premium_requests, "
     f"  SUM(list_usd IS NULL AND {HAS_TOKENS}) AS unpriced, "
     f"  SUM(source_usd = 0 AND {HAS_TOKENS}) AS zero_source "
-    "  FROM usage_events GROUP BY day, model, session_id) g "
+    "  FROM usage_events {where} GROUP BY day, model, session_id) g "
     f"JOIN sessions s ON s.session_id = g.session_id WHERE {indexer.VISIBLE}")
+
+
+# The bases that have a billed figure, and so can have a partial one. A legacy row's
+# billed_complete is 0 by migration, and a subscription's is NULL: neither is a partial bill.
+_BILLED_BASES = ("source", "list-price")
 
 
 def _money(usd):
@@ -131,19 +139,25 @@ def _period(rows, billing: dict, shown: dict, start: str | None, end: str | None
     """The money and subscription figures of the _V2_GROUPS rows dated in [start, end)
     (UTC 'YYYY-MM-DD' bounds; None leaves that side open). An undated row is in no period.
 
-    sessions, work_tokens, cache_read_tokens, list_usd, billed_usd: as in build().
-    subscriptions / subscription_usd / subscription_usd_complete: as `month` in build().
-    A subscription's fee is counted once per calendar month in which it has an event in
-    the period, so a period of one month counts it once and a quarter up to three times.
-    incomplete_sessions / billed_incomplete_sessions: the sessions with an event in the
-    period whose list value / billed figure is partial (cost_complete / billed_complete 0).
+    sessions, work_tokens, cache_read_tokens, list_usd, billed_usd: as in build() —
+    `sessions` is the sessions with usage in the period, the population every money
+    figure here covers.
+    incomplete_sessions / billed_incomplete_sessions: of those, the sessions whose list
+    value / billed figure is partial (cost_complete 0; billed_complete 0 on a basis that
+    has a billed figure, 'source' or 'list-price') — a figure with any is a lower bound.
+    subscriptions: as `month` in build(), each also with incomplete_sessions (its own
+    sessions with a partial list value), months (the calendar months of the period in
+    which it had usage) and fee_total (monthly_usd × months; None when the fee is not
+    set). subscription_usd is the sum of the known fee_totals — so a quarter reconciles —
+    and subscription_usd_complete is false when a fee is not set or a source's billing
+    cannot be read.
     """
     inside = [r for r in rows if r["day"] and (start is None or r["day"] >= start)
               and (end is None or r["day"] < end)]
     tot = _fold(inside, lambda r: 0, billing).get(0) or {
         "sessions": 0, "work_tokens": 0, "cache_read_tokens": 0, "list_usd": None,
         "billed_usd": None}
-    subs: dict = {}         # (plan_key(plan), monthly_usd) -> names, months, list_usd
+    subs: dict = {}         # (plan_key(plan), monthly_usd) -> names, months, list, partial
     unreadable = False      # a source active in the period whose billing cannot be read
     for r in inside:
         b = billing.get(r["source"])
@@ -151,45 +165,73 @@ def _period(rows, billing: dict, shown: dict, start: str | None, end: str | None
             unreadable = True
         elif b["mode"] == "subscription":
             acc = subs.setdefault((sbconfig.plan_key(b["plan"]), b["monthly_usd"]),
-                                  {"names": {}, "months": set(), "list_usd": None})
+                                  {"names": {}, "months": set(), "list_usd": None,
+                                   "partial": set()})
             acc["names"][r["source"]] = b["plan"]
             acc["months"].add(r["day"][:7])
             if r["list_usd"] is not None:
                 acc["list_usd"] = (acc["list_usd"] or 0) + r["list_usd"]
+            if r["cost_complete"] == 0:
+                acc["partial"].add(r["session_id"])
     # Shown with the plan as the alphabetically first of its sources wrote it.
     subscriptions = sorted(
         ({"plan": acc["names"][min(acc["names"])], "monthly_usd": fee,
           "sources": sorted(acc["names"]),
           "assumed": all(shown[s].get("assumed") for s in acc["names"]),
-          "list_usd": _money(acc["list_usd"]), "_months": len(acc["months"])}
+          "list_usd": _money(acc["list_usd"]), "incomplete_sessions": len(acc["partial"]),
+          "months": len(acc["months"]),
+          "fee_total": None if fee is None else _money(fee * len(acc["months"]))}
          for (_, fee), acc in subs.items()),
         key=lambda x: (str(sbconfig.plan_key(x["plan"])), x["monthly_usd"] is None,
                        x["monthly_usd"] or 0))
-    fees = _money(sum(s["monthly_usd"] * s["_months"] for s in subscriptions
-                      if s["monthly_usd"] is not None))
-    for s in subscriptions:
-        del s["_months"]
     return {"sessions": tot["sessions"], "work_tokens": tot["work_tokens"],
             "cache_read_tokens": tot["cache_read_tokens"], "list_usd": tot["list_usd"],
-            "billed_usd": tot["billed_usd"], "subscription_usd": fees,
+            "billed_usd": tot["billed_usd"],
+            "subscription_usd": _money(sum(s["fee_total"] for s in subscriptions
+                                           if s["fee_total"] is not None)),
             "subscription_usd_complete": not unreadable and all(
                 s["monthly_usd"] is not None for s in subscriptions),
             "subscriptions": subscriptions,
             "incomplete_sessions": len({r["session_id"] for r in inside
                                         if r["cost_complete"] == 0}),
             "billed_incomplete_sessions": len({r["session_id"] for r in inside
-                                               if r["billed_complete"] == 0})}
+                                               if r["billed_complete"] == 0
+                                               and r["cost_basis"] in _BILLED_BASES})}
 
 
 def window(conn, start: str | None = None, end: str | None = None) -> dict:
-    """The figures of build()'s `month`, over any range of UTC event days: [start, end),
-    'YYYY-MM-DD' strings, None for an open side (window(conn) is all time). Returns
-    _period()'s keys plus "billing_errors" (as in build()). Same events, same billing and
-    the same rules as the Usage tab, so a report over this month agrees with it to the
-    cent. Read-only."""
+    """The figures of build()'s `month`, over any span of usage events: those whose
+    timestamp is in [start, end), each bound a UTC 'YYYY-MM-DD' (a whole day) or
+    'YYYY-MM-DDTHH:MM:SS' (an instant, as report-data's local-date windows convert to),
+    None for an open side — window(conn) is all time. An undated event is in no window.
+    Returns _period()'s keys plus "billing_errors" (as in build()). Same events, billing
+    and rules as the Usage tab, so this month here is the tab's month to the cent.
+    Read-only."""
     billing, shown, errors = _billings(conn)
-    rows = conn.execute(_V2_GROUPS).fetchall()
-    return {**_period(rows, billing, shown, start, end), "billing_errors": errors}
+    where, params = [], []
+    for op, bound in ((">=", start), ("<", end)):
+        if bound is not None:
+            # Text comparison against the stored ISO-8601 UTC stamp: a bare day or an
+            # instant without zone sorts at or below every stamp of that moment.
+            where.append(f"ts {op} ?")
+            params.append(bound)
+    sql = _V2_GROUPS.format(where=("WHERE " + " AND ".join(where)) if where else "")
+    rows = conn.execute(sql, params).fetchall()
+    return {**_period(rows, billing, shown, None, None), "billing_errors": errors}
+
+
+def usd(v) -> str:
+    """A money figure as every screen prints it: "—" when there is none, "<$0.01" for an
+    amount under half a cent (so it never reads as a recorded zero), else "$" + money()."""
+    if v is None:
+        return "—"
+    return "<$0.01" if 0 < v < 0.005 else "$" + money(v)
+
+
+def fee_text(v) -> str:
+    """A monthly fee or a sum of fees: whole dollars without cents ("100"), else two
+    decimals ("9.99") — the same in a plan's "$30/mo" and in a total."""
+    return str(int(v)) if float(v).is_integer() else f"{v:.2f}"
 
 
 def money(usd) -> str:
@@ -218,7 +260,8 @@ def cost_label(cost: dict | None) -> tuple[str, str]:
       list-price (api, computed)   "$X metered" — "≥ $X metered" when partial
       source (the CLI's own cost)  "$X billed" — "≥ $X billed" when a message has no
                                    recorded cost; "not recorded" when none has
-    $X is money(); a figure is never guessed — an unknown amount is a word, never $0.
+    $X is usd(): "<$0.01" under half a cent, "$0.00" only for a real zero; a figure is
+    never guessed — an unknown amount is a word, never $0.
     """
     if not isinstance(cost, dict):
         return "", ""
@@ -227,8 +270,6 @@ def cost_label(cost: dict | None) -> tuple[str, str]:
     if tokens <= 0 and lst is None and billed is None:
         return "", ""
 
-    def usd(v):
-        return "$" + money(v)
     if basis == "source":
         if billed is None:
             return "not recorded", "The CLI recorded no cost for this session"
@@ -244,9 +285,13 @@ def cost_label(cost: dict | None) -> tuple[str, str]:
         return "not priced yet", "The nightly cost pass has not priced this session yet"
     if basis in ("legacy", None) and lst is not None:
         return f"{usd(lst)} (old method)", _LEGACY_TITLE
-    if basis not in ("legacy", "subscription", "list-price"):
+    if basis == "legacy":           # a legacy row with no figure kept
+        return "unpriced", "Computed before per-response accounting; no figure was kept"
+    if basis not in ("subscription", "list-price"):
         return "", ""
-    shown = billed if basis == "list-price" and billed is not None else lst
+    if basis == "list-price" and billed is None and lst is not None:
+        return "not recorded", "No metered figure was recorded for this session"
+    shown = billed if basis == "list-price" else lst
     if shown is None:
         return "unpriced", "No list price for this model in pricing.json"
     complete = cost.get("complete") is True
@@ -295,9 +340,12 @@ def build(conn, *, now=None) -> dict:
       unknown — its events count in list_usd only — and is listed in `billing_errors`
       as {"source", "error"}; the route never fails on it.
     month — the current UTC calendar month, from the 1st 00:00 to the next 1st:
-      list_usd / billed_usd as above over the month's events.
+      list_usd / billed_usd as above over the month's events; incomplete_sessions /
+      billed_incomplete_sessions — the sessions with usage this month whose list value /
+      billed figure is partial, so the figure is a lower bound when they are > 0.
       subscriptions — the distinct flat subscriptions in use this month, as
-      [{"plan", "monthly_usd", "sources", "assumed", "list_usd"}], by plan name.
+      [{"plan", "monthly_usd", "sources", "assumed", "list_usd", "incomplete_sessions",
+      "months", "fee_total"}], by plan name (months is 1 here; see _period).
       `assumed` is true when every source on it takes its plan and fee from
       config.toml.example rather than the user's own config (sbconfig.billing_is_assumed)
       — a default to be shown as such, never as the user's plan. `list_usd` is the value
@@ -312,8 +360,9 @@ def build(conn, *, now=None) -> dict:
       one Claude plan with Codex and Copilot unconfigured, or with a table restating it,
       is one $100 subscription, not two or three. (sbconfig never lends a fee: a table
       naming another plan without its own monthly_usd resolves to monthly_usd None.)
-      subscription_usd — the sum of the KNOWN fees of those subscriptions, rounded like
-      every money figure here; 0 when none was used or none has a known fee.
+      subscription_usd — the sum of the KNOWN fee_totals of those subscriptions (assumed
+      ones included — the UI leaves those out of what it calls spent), rounded like every
+      money figure here; 0 when none was used or none has a known fee.
       subscription_usd_complete — false when any subscription in use has no known fee
       (monthly_usd None: "fee not set"), or when a source with events this month has a
       billing that cannot be read (it may be a subscription no one can see); true
@@ -331,8 +380,10 @@ def build(conn, *, now=None) -> dict:
     coverage: sessions (visible), priced (visible sessions rolled up from events: a basis
     other than 'legacy'), incomplete (cost_complete = 0: the list value is partial —
     legacy rows included), legacy (basis 'legacy'), billed_incomplete (billed_complete =
-    0), unpriced_models (models with events that have tokens and no list price),
-    zero_source_cost (models on a source whose cost_provider is "source" with events
+    0 on a basis with a billed figure: 'source', 'list-price'), unpriced_models (models
+    with events that have tokens and no list price, as {"model", "events"}),
+    zero_source_cost ({"source", "model", "events"} per model on a source whose
+    cost_provider is "source" with events
     that have tokens and a recorded cost of exactly 0 — a local model, or a gateway
     model OpenCode has no price for; never to be read as free), both most events
     first; price_version (pricing.json's) and pricing_age_days (days from that
@@ -344,7 +395,7 @@ def build(conn, *, now=None) -> dict:
     if now is None:
         now = datetime.now(timezone.utc)
     billing, shown, errors = _billings(conn)
-    rows = conn.execute(_V2_GROUPS).fetchall()
+    rows = conn.execute(_V2_GROUPS.format(where="")).fetchall()
     days = _fold([r for r in rows if r["day"]], lambda r: r["day"], billing)
     per_day = [{"day": k, **{c: acc[c] for c in _ROW_KEYS}} for k, acc in sorted(days.items())]
     models = _fold(rows, lambda r: r["model"], billing)
@@ -363,12 +414,14 @@ def build(conn, *, now=None) -> dict:
     end = f"{now.year + now.month // 12:04d}-{now.month % 12 + 1:02d}-01"
     p = _period(rows, billing, shown, start, end)
     month = {k: p[k] for k in ("list_usd", "billed_usd", "subscription_usd",
-                               "subscription_usd_complete", "subscriptions")}
+                               "subscription_usd_complete", "subscriptions",
+                               "incomplete_sessions", "billed_incomplete_sessions")}
 
     cov = conn.execute(
         "SELECT COUNT(*), COALESCE(SUM(cost_basis IS NOT NULL AND cost_basis != 'legacy'), 0), "
         "COALESCE(SUM(cost_complete = 0), 0), COALESCE(SUM(cost_basis = 'legacy'), 0), "
-        f"COALESCE(SUM(billed_complete = 0), 0) FROM sessions WHERE {indexer.VISIBLE}"
+        f"COALESCE(SUM(billed_complete = 0 AND cost_basis IN {_BILLED_BASES!r}), 0) "
+        f"FROM sessions WHERE {indexer.VISIBLE}"
     ).fetchone()
     unpriced: dict = {}
     zero: dict = {}
@@ -377,7 +430,8 @@ def build(conn, *, now=None) -> dict:
             unpriced[r["model"]] = unpriced.get(r["model"], 0) + r["unpriced"]
         b = billing.get(r["source"])
         if r["zero_source"] and b is not None and b["cost_provider"] == "source":
-            zero[r["model"]] = zero.get(r["model"], 0) + r["zero_source"]
+            key = (r["source"], r["model"])
+            zero[key] = zero.get(key, 0) + r["zero_source"]
     version = costs.load_pricing().get("version", "")
     try:
         age = max(0, (now.date() - date.fromisoformat(str(version)[:10])).days)
@@ -386,7 +440,9 @@ def build(conn, *, now=None) -> dict:
     coverage = {
         "sessions": cov[0], "priced": cov[1], "incomplete": cov[2], "legacy": cov[3],
         "billed_incomplete": cov[4], "unpriced_models": _counted(unpriced),
-        "zero_source_cost": _counted(zero), "price_version": version,
+        "zero_source_cost": [{"source": src, "model": m, "events": n} for (src, m), n in
+                             sorted(zero.items(), key=lambda x: (-x[1], x[0]))],
+        "price_version": version,
         "pricing_age_days": age,
     }
     return {"per_day": per_day, "by_model": by_model, "by_project": by_project,

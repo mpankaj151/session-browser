@@ -360,7 +360,7 @@ function fmtCost(c){
   const L = c.list_usd, B = c.billed_usd, basis = c.basis;
   const tokens = (c.input||0)+(c.output||0)+(c.cache_read||0)+(c.cache_write||0);
   if(tokens<=0 && L==null && B==null) return none;
-  const usdOf = v => '$'+money(v);
+  const usdOf = usd;
   if(basis==='source'){
     if(B==null) return {text:'not recorded', title:'The CLI recorded no cost for this session'};
     if(c.billed_complete===true) return {text:`${usdOf(B)} billed`, title:'Cost recorded by the CLI itself'
@@ -371,8 +371,10 @@ function fmtCost(c){
   if(basis==null && L==null) return {text:'not priced yet', title:'The nightly cost pass has not priced this session yet'};
   if((basis==='legacy' || basis==null) && L!=null)
     return {text:`${usdOf(L)} (old method)`, title:'Computed before per-response accounting and not recomputable; it may be too high or too low'};
-  if(!['legacy','subscription','list-price'].includes(basis)) return none;
-  const shown = (basis==='list-price' && B!=null) ? B : L;
+  if(basis==='legacy') return {text:'unpriced', title:'Computed before per-response accounting; no figure was kept'};
+  if(!['subscription','list-price'].includes(basis)) return none;
+  if(basis==='list-price' && B==null && L!=null) return {text:'not recorded', title:'No metered figure was recorded for this session'};
+  const shown = basis==='list-price' ? B : L;
   if(shown==null) return {text:'unpriced', title:'No list price for this model in pricing.json'};
   const complete = c.complete===true;
   if(basis==='list-price') return complete
@@ -920,9 +922,12 @@ const SRC_HEX = { claude:'#f97316', copilot:'#0ea5e9', codex:'#10b981', opencode
 // Dollars for display: cents matter on small numbers, but "1,234.56" is noise
 // next to a bar chart, so anything from 100 up is rounded to whole dollars.
 function money(v){ return (v>=100? v.toFixed(0) : v.toFixed(2)); }
-// A money figure that may be null: "$12.34", or "—" when there is no figure at all.
-function usd(v){ return v==null ? '—' : '$'+money(v); }
-// A monthly fee: "100", "9.99" — whole dollars without cents.
+// A money figure as every screen prints it: "—" when there is no figure at all, "<$0.01"
+// for an amount under half a cent (so it never reads like a recorded zero), "$0.00" only
+// for a real zero, else "$" + money(). usage_report.usd() is its Python twin.
+function usd(v){ return v==null ? '—' : (v>0 && v<0.005) ? '<$0.01' : '$'+money(v); }
+// A monthly fee or a sum of fees: "100", "9.99" — whole dollars without cents, the same
+// in a plan's "$30/mo" and in the "Subscriptions: $30" total.
 function feeText(v){ return Number.isInteger(v) ? String(v) : v.toFixed(2); }
 // Tooltip text for an abbreviated token count — the exact number with thousands
 // separators, since humanTokens() has already thrown the precision away.
@@ -1000,63 +1005,94 @@ function barRows(rows, keyName, billed){
   }).join('');
 }
 
-// One subscription as the headline lists it, HTML-escaped: "Claude Max 5x $100/mo", or
-// "<plan> — fee not set" when no monthly_usd is configured. `dup` (another subscription
-// in the list has the same plan name at a different fee) adds its CLIs in parentheses so
-// the two can be told apart. A plan resolved from config.toml.example rather than the
-// user's own config (`assumed`) says so — the shipped default is not a fact about this
-// machine. An empty plan name is "(unnamed plan)", never blank.
-function subLabel(s, dup){
+// A figure that is only a lower bound: "≥ $X", with the reason as its tooltip. `n` is how
+// many sessions behind it have usage that could not be priced; 0 leaves the text as is.
+function lowerBound(text, n){
+  return n>0 ? `<span title="${esc(n)} session(s) this month have usage that could not be priced">≥ ${text}</span>` : text;
+}
+// How many times its fee a subscription's work would have cost at list price: "1.7×",
+// "<0.1×" for a sliver above zero.
+function multipleText(list, fee){
+  const n = list/fee;
+  return (n>0 && n<0.05) ? '<0.1×' : n.toFixed(1)+'×';
+}
+// One subscription as plain text (callers escape it): "Claude Max 5x $100/mo · $171 of
+// work at list price (1.7×)", or "<plan> — fee not set". `dup` (another subscription in
+// the list has the same plan name at a different fee) adds its CLIs in parentheses so the
+// two can be told apart. A plan resolved from config.toml.example rather than the user's
+// own config (`assumed`) says so, and gets no multiple — the shipped default is not a fact
+// about this machine. The multiple is this subscription's own list value over its own
+// fee, and only for a plan with a known fee and a list value; a list value that is a lower
+// bound makes the multiple one too ("≥"). An empty plan name is "(unnamed plan)".
+function subPlain(s, dup){
   const plan = String(s.plan ?? '').trim() ? String(s.plan) : '(unnamed plan)';
   let t = plan + (s.monthly_usd==null ? ' — fee not set' : ` $${feeText(s.monthly_usd)}/mo`);
   if(dup) t += ` (${(s.sources||[]).join(', ')})`;
   if(s.assumed) t += ' (default — set your plan in config.toml)';
-  return esc(t);
+  if(s.list_usd!=null){
+    const lb = s.incomplete_sessions>0 ? '≥ ' : '';
+    t += ` · ${lb}${usd(s.list_usd)} of work at list price`;
+    const fee = s.fee_total ?? s.monthly_usd;
+    if(!s.assumed && fee!=null && fee>0) t += ` (${lb}${multipleText(s.list_usd, fee)})`;
+  }
+  return t;
 }
-// A CLI's billing as the By CLI list shows it, HTML-escaped. Plan and fee appear only
-// under a subscription; a per-use (api) CLI shows "per use", plus its plan as a label
-// when one is set ("per use · Portkey"); a free one "free".
-function billingText(b){
+function subLabel(s, dup){ return esc(subPlain(s, dup)); }
+// A CLI's billing as the By CLI list shows it. Plan and fee appear only under a
+// subscription; a per-use (api) CLI shows "per use", plus its plan as a label when one is
+// set ("per use · Portkey"); a free one "free". billingText() is the escaped form.
+function billingPlain(b){
   if(!b || b.mode==null) return 'billing not readable';
-  if(b.mode==='subscription') return subLabel(b, false);
-  if(b.mode==='api') return esc('per use' + (String(b.plan ?? '').trim() ? ' · '+b.plan : ''));
-  if(b.mode==='free') return 'free';
-  return esc(b.mode);
+  if(b.mode==='subscription') return subPlain({plan: b.plan, monthly_usd: b.monthly_usd, assumed: b.assumed}, false);
+  if(b.mode==='api') return 'per use' + (String(b.plan ?? '').trim() ? ' · '+b.plan : '');
+  return String(b.mode);
 }
-// The headline lines for this month (`m` is the response's `month`), HTML-escaped, one
-// per billing situation present:
-//   Subscriptions: $S this month (<plans>). The same work at API list price: $L (N× the fee).
+function billingText(b){ return esc(billingPlain(b)); }
+// The headline lines for this month (`m` is the response's `month`), as HTML, one per
+// billing situation present:
+//   Subscriptions: $S this month (<each plan>). The same work at API list price: $L.
 //   Metered spend this month: $B.
-// $S is the sum of the known fees ("(total incomplete)" when one is not set); $L the list
-// value of the subscriptions' own work. N compares value with fee over the plans the
-// user configured that have both a known fee and a list value — assumed (default) plans
-// are left out — and is omitted when there is no such plan.
+// $S is what the user's own plans cost: the known fees of the subscriptions NOT assumed
+// ("(total incomplete)" when one has no fee); a plan taken from config.toml.example is
+// listed but never added in — it reads "+ a default plan not confirmed". $L is the list
+// value of the subscriptions' own work. Each multiple sits inside its own plan
+// (subPlain). A figure that is a lower bound is "≥ $X" with the reason as a tooltip.
 function usageHeadline(m){
   const lines = [];
   const subs = (m && m.subscriptions) || [];
   if(subs.length){
     const keys = subs.map(s => String(s.plan ?? '').trim().toLowerCase());
     const plans = subs.map((s,i) => subLabel(s, keys.filter(k => k===keys[i]).length>1)).join(', ');
+    const mine = subs.filter(s => !s.assumed);
+    const assumed = subs.some(s => s.assumed);
+    let total = '';
+    if(mine.length){
+      const fees = mine.filter(s => s.monthly_usd!=null).reduce((a,s) => a+(s.fee_total ?? s.monthly_usd), 0);
+      const partial = mine.some(s => s.monthly_usd==null) || m.subscription_usd_complete===false;
+      total = `$${feeText(fees)}${partial ? ' (total incomplete)' : ''}`;
+    }
+    if(assumed) total += (total ? ' + ' : '') + 'a default plan not confirmed';
     const priced = subs.filter(s => s.list_usd!=null);
     const L = priced.length ? priced.reduce((a,s) => a+s.list_usd, 0) : null;
-    const mine = subs.filter(s => !s.assumed && s.monthly_usd!=null && s.list_usd!=null);
-    const fees = mine.reduce((a,s) => a+s.monthly_usd, 0);
-    const multiple = fees>0
-      ? ` (${(mine.reduce((a,s) => a+s.list_usd, 0)/fees).toFixed(1)}× the fee)` : '';
-    lines.push(`Subscriptions: ${usd(m.subscription_usd)}${m.subscription_usd_complete===false ? ' (total incomplete)' : ''} this month (${plans}). `
-      + `The same work at API list price: ${usd(L)}${multiple}.`);
+    const partialL = subs.reduce((a,s) => a+(s.incomplete_sessions||0), 0);
+    lines.push(`Subscriptions: ${total} this month (${plans}). `
+      + `The same work at API list price: ${L==null ? usd(L) : lowerBound(usd(L), partialL)}.`);
   }
-  if(m && m.billed_usd!=null) lines.push(`Metered spend this month: ${usd(m.billed_usd)}.`);
+  if(m && m.billed_usd!=null) lines.push(`Metered spend this month: ${lowerBound(usd(m.billed_usd), m.billed_incomplete_sessions)}.`);
   if(!lines.length) lines.push(m && m.list_usd!=null
-    ? `Value at API list price this month: ${usd(m.list_usd)}.` : 'No usage recorded this month.');
+    ? `Value at API list price this month: ${lowerBound(usd(m.list_usd), m.incomplete_sessions)}.` : 'No usage recorded this month.');
   return lines;
+}
+// A CLI's name as people say it; an unknown source shows as its id.
+function sourceName(src){
+  return ({claude:'Claude Code', codex:'Codex', copilot:'Copilot', opencode:'OpenCode'})[src] || String(src ?? '');
 }
 // The coverage lines under the tiles, HTML-escaped: how much of the usage could be
 // priced, so every figure above can be read for what it is.
 //   P of N sessions priced · I incomplete [· B with an incomplete billed figure] ·
 //   G on the old method · prices as of <version>
 //   No list price: <model> (<events>), …
-//   Recorded at $0 by OpenCode: <model> (<events>), …
+//   Recorded at $0 by <CLI>: <model> (<events>), …   (one line per CLI)
 function coverageLines(c){
   if(!c) return [];
   let line = `${c.priced} of ${c.sessions} sessions priced · ${c.incomplete} incomplete`;
@@ -1065,7 +1101,9 @@ function coverageLines(c){
   const out = [esc(line)];
   const list = ms => ms.map(x => `${x.model} (${x.events})`).join(', ');
   if((c.unpriced_models||[]).length) out.push(esc('No list price: ' + list(c.unpriced_models)));
-  if((c.zero_source_cost||[]).length) out.push(esc('Recorded at $0 by OpenCode: ' + list(c.zero_source_cost)));
+  const bySrc = new Map();
+  for(const x of (c.zero_source_cost||[])){ if(!bySrc.has(x.source)) bySrc.set(x.source, []); bySrc.get(x.source).push(x); }
+  for(const [src, ms] of bySrc) out.push(esc(`Recorded at $0 by ${sourceName(src)}: ` + list(ms)));
   return out;
 }
 // One line per CLI whose [billing] table could not be read (its events then count in
@@ -1074,14 +1112,17 @@ function billingErrorLines(errs){
   return (errs||[]).map(e => esc(`Billing settings for ${e.source} could not be read: ${e.error}`));
 }
 // One CLI in the By CLI list: its colour, name, billing, then sessions, work and
-// cache-read tokens, list value and billed figure, and Copilot's premium requests.
+// cache-read tokens, list value and billed figure, and Copilot's premium requests. The
+// details stay on one line, cut with an ellipsis when a long plan name would overflow it;
+// the full text is the tooltip.
 function sourceRow(s){
-  const pr = s.premium_requests!=null ? ` · ${esc(+s.premium_requests.toFixed(2))} premium requests` : '';
+  const pr = s.premium_requests!=null ? ` · ${+s.premium_requests.toFixed(2)} premium requests` : '';
+  const text = `${billingPlain(s.billing)} · ${s.sessions} sessions · ${humanTokens(s.work_tokens)} work + ${humanTokens(s.cache_read_tokens)} cache read tok · list ${usd(s.list_usd)} · billed ${usd(s.billed_usd)}${pr}`;
   return `
-        <div class="flex items-center gap-2 text-sm">
-          <span class="w-3 h-3 rounded" style="background:${SRC_HEX[s.source]||'#64748b'}"></span>
-          <span class="font-medium">${esc(s.source)}</span>
-          <span class="text-slate-500 dark:text-slate-400">${billingText(s.billing)} · ${esc(s.sessions)} sessions · ${humanTokens(s.work_tokens)} work + ${humanTokens(s.cache_read_tokens)} cache read tok · list ${usd(s.list_usd)} · billed ${usd(s.billed_usd)}${pr}</span>
+        <div class="flex items-center gap-2 text-sm min-w-0">
+          <span class="w-3 h-3 rounded shrink-0" style="background:${SRC_HEX[s.source]||'#64748b'}"></span>
+          <span class="font-medium shrink-0">${esc(s.source)}</span>
+          <span class="truncate text-slate-500 dark:text-slate-400" title="${esc(text)}">${esc(text)}</span>
         </div>`;
 }
 
@@ -1105,10 +1146,11 @@ async function renderStats(){
   const p = cls => line => `<p class="${cls}">${line}</p>`;
   v.innerHTML = `
     <div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-5">
-      ${statTile(d.coverage.sessions.toLocaleString(), 'sessions')}
-      ${statTile(humanTokens(sum('work_tokens')), 'work tokens (input, output, cache writes)')}
-      ${statTile(humanTokens(sum('cache_read_tokens')), 'tokens read from cache')}
-      ${statTile(usd(d.month.list_usd), 'this month at API list price')}
+      ${statTile(d.coverage.sessions.toLocaleString(), 'sessions, all time')}
+      ${statTile(humanTokens(sum('work_tokens')), 'work tokens, all time (input, output, cache writes)')}
+      ${statTile(humanTokens(sum('cache_read_tokens')), 'tokens read from cache, all time')}
+      ${statTile((d.month.list_usd!=null && d.month.incomplete_sessions>0 ? '≥ ' : '') + usd(d.month.list_usd), 'this month at API list price', false,
+                 d.month.incomplete_sessions>0 ? `${d.month.incomplete_sessions} session(s) this month have usage that could not be priced` : '')}
     </div>
     <div class="rounded-xl border border-slate-200 dark:border-slate-800 p-4 mb-5 bg-white dark:bg-slate-900 space-y-2">
       ${usageHeadline(d.month).map(p('text-sm text-slate-600 dark:text-slate-300')).join('')}
@@ -1133,10 +1175,10 @@ async function renderStats(){
     </div>`;
 }
 // One of the four summary boxes at the top of the Usage tab: a large value and
-// a small caption underneath. `accent` paints the big number amber; no tile uses it
-// today — the money tile's caption is what says which figure it is.
-function statTile(big, small, accent){
-  return `<div class="rounded-xl border border-slate-200 dark:border-slate-800 p-4 bg-white dark:bg-slate-900">
+// a small caption underneath, which says which figure and which period it is. `accent`
+// paints the big number amber (no tile uses it today); `title` is an optional tooltip.
+function statTile(big, small, accent, title){
+  return `<div class="rounded-xl border border-slate-200 dark:border-slate-800 p-4 bg-white dark:bg-slate-900"${title ? ` title="${esc(title)}"` : ''}>
     <div class="text-2xl font-bold ${accent?'text-amber-500':''}">${esc(big)}</div>
     <div class="text-xs text-slate-500 mt-1">${esc(small)}</div>
   </div>`;

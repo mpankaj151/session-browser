@@ -205,6 +205,39 @@
     return e;
   }
   function note(msg) { return el('div', 'note', msg); }
+  // A money figure: "$12.34", "<$0.01" under half a cent (never a fake zero), "$0.00"
+  // only for a real zero.
+  function usdText(v) { return (v > 0 && v < 0.005) ? '<$0.01' : '$' + v.toFixed(2); }
+  // The money tiles, as [value, label] pairs. What was spent: the metered figure and the
+  // fees of the user's own plans. What the work is worth at API list price is labelled
+  // as such. "≥" marks a figure that is a lower bound (sessions with usage that could not
+  // be priced). A plan taken from the shipped default (`assumed`) is listed on its own,
+  // marked as not confirmed, and never added into the fees total. A null figure is
+  // unknown and is left out, never shown as $0.
+  function moneyTiles(st) {
+    var out = [];
+    if (typeof st.billed_usd === 'number') {
+      out.push([(st.billed_incomplete_sessions > 0 ? '≥ ' : '') + usdText(st.billed_usd), 'spent (metered)']);
+    }
+    var subs = Array.isArray(st.subscriptions) ? st.subscriptions : [];
+    var mine = subs.filter(function (x) { return !x.assumed; });
+    var known = mine.filter(function (x) { return typeof x.fee_total === 'number'; });
+    if (known.length) {
+      var total = known.reduce(function (a, x) { return a + x.fee_total; }, 0);
+      var partial = known.length < mine.length || st.subscription_usd_complete === false;
+      out.push([usdText(total) + (partial ? '+' : ''), 'subscription fees' + (partial ? ' (incomplete)' : '')]);
+    }
+    subs.forEach(function (x) {
+      var plan = String(x.plan || '').trim() ? String(x.plan) : '(unnamed plan)';
+      if (x.months > 1) plan += ' × ' + x.months + ' months';
+      if (x.assumed) plan += ' (default plan — not confirmed)';
+      out.push([typeof x.fee_total === 'number' ? usdText(x.fee_total) : 'fee not set', plan]);
+    });
+    if (typeof st.list_usd === 'number') {
+      out.push([(st.incomplete_sessions > 0 ? '≥ ' : '') + usdText(st.list_usd), 'value at API list price']);
+    }
+    return out;
+  }
 
   var DATA = {};
   try {
@@ -291,17 +324,8 @@
   if (typeof st.active_days === 'number') stats.push([String(st.active_days), 'active days']);
   var bySource = st.by_source || {};
   Object.keys(bySource).forEach(function (k) { stats.push([String(bySource[k]), k]); });
-  // Money: the billed figure and the subscription fees are what was spent; the list
-  // value is what the same work is worth at API list prices (under a subscription, not
-  // money spent). A null figure is unknown and is left out, never shown as $0.
-  if (typeof st.billed_usd === 'number') stats.push(['$' + st.billed_usd.toFixed(2), 'spent (metered)']);
-  if (Array.isArray(st.subscriptions) && st.subscriptions.length && typeof st.subscription_usd === 'number') {
-    stats.push(['$' + st.subscription_usd.toFixed(2) + (st.subscription_usd_complete === false ? '+' : ''),
-                'subscription fees' + (st.subscription_usd_complete === false ? ' (incomplete)' : '')]);
-  }
-  if (typeof st.list_usd === 'number') {
-    stats.push([(st.incomplete_sessions ? '≥ $' : '$') + st.list_usd.toFixed(2), 'value at API list price']);
-  }
+  if (typeof st.sessions_with_usage === 'number') stats.push([String(st.sessions_with_usage), 'sessions with usage']);
+  moneyTiles(st).forEach(function (pair) { stats.push(pair); });
   if (stats.length) {
     var strip = $('stats');
     strip.hidden = false;

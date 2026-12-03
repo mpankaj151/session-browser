@@ -63,23 +63,31 @@ dates yourself), then:
 ```
 
 **Money in the report (non-negotiable wording).** `stats` carries two dollar
-figures and a fee, never one "cost":
+figures and the subscription fees, never one "cost":
 
 - `list_usd` — what the window's tokens are worth at public API list prices. Under
   a subscription this is NOT money spent: always call it
   "value at API list price", never "cost" or "spent".
 - `billed_usd` — money actually metered (per-use CLIs; `null` when nothing was).
-  Only this figure, and the subscription fees, may be called "spent" or "cost".
-- `subscription_usd` / `subscriptions` — the flat plans in use and their monthly
-  fees (each fee counted once per calendar month used). A plan with
-  `"assumed": true` is the shipped default, not the user's configured plan: say so
-  rather than presenting it as theirs. `subscription_usd_complete: false` means a
+  Only this figure, and the fees of the user's own plans, may be called "spent"
+  or "cost".
+- `subscriptions` — the flat plans in use, each with `monthly_usd`, `months` (the
+  calendar months of the window it was used in) and `fee_total` (fee × months);
+  `subscription_usd` is the sum of the known `fee_total`s. A plan with
+  `"assumed": true` is the shipped default, not a plan the user configured:
+  never state its fee as money spent — name it as an unconfirmed default and leave
+  it out of any total you call spending. `subscription_usd_complete: false` means a
   fee is not configured — say the total is incomplete.
-- `incomplete_sessions` / `billed_incomplete_sessions` — sessions whose figure is
-  a lower bound ("at least"); `legacy_sessions` — sessions on the old method,
-  outside all of these figures.
+- `incomplete_sessions` / `billed_incomplete_sessions` — when > 0, the list value
+  / billed figure is a lower bound: write "at least $X". `legacy_sessions` —
+  sessions on the old method, outside all of these figures.
+- `sessions` counts sessions STARTED in the window; `sessions_with_usage` counts
+  the sessions with usage in it, which is the population the money figures cover —
+  cite `sessions_with_usage` next to any money figure. `usage_window_utc` gives the
+  exact UTC instants the money covers.
 
-A `null` figure is unknown, not $0: omit it or say it is not available.
+A `null` figure is unknown, not $0: omit it or say it is not available. An amount
+under half a cent is "<$0.01", not $0.
 
 **Step 3 — Markdown report:** read `references/report-style.md` for the
 structure of the requested mode. If the file named by `[reports].style_override`

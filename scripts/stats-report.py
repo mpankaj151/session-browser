@@ -59,14 +59,16 @@ def _bold(s):  # noqa: ANN001
     return f"\033[1m{s}\033[0m"
 
 
-def _usd(v) -> str:
-    """A money column: '$1,234.56', or '—' when there is no figure at all."""
-    return "—" if v is None else f"${v:,.2f}"
+def _usd(v, lower: bool = False) -> str:
+    """A money column: '$1,234.56'; '<$0.01' under half a cent (never a fake zero); '—'
+    when there is no figure at all. `lower` marks a lower bound: '≥ $1,234.56'."""
+    if v is None:
+        return "—"
+    text = "<$0.01" if 0 < v < 0.005 else f"${v:,.2f}"
+    return "≥ " + text if lower else text
 
 
-def _fee(v) -> str:
-    """A monthly fee: '100', '9.99' — whole dollars without cents."""
-    return str(int(v)) if float(v).is_integer() else f"{v:.2f}"
+_fee = usage_report.fee_text
 
 
 def plan_text(b: dict) -> str:
@@ -90,13 +92,14 @@ def billing_text(b: dict) -> str:
     return b["mode"]
 
 
-def _line(label: str, n: int, work: int, cache: int, lst, billed) -> str:
+def _line(label: str, n: int, work: int, cache: int, lst, billed, list_partial: int = 0,
+          billed_partial: int = 0) -> str:
     return (f"  {str(label)[:28]:<28} {n:>4}   {_h(work):>7} work  {_h(cache):>7} cache read"
-            f"  {_usd(lst):>11}  {_usd(billed):>11}")
+            f"  {_usd(lst, list_partial > 0):>13}  {_usd(billed, billed_partial > 0):>13}")
 
 
 def _header() -> str:
-    return f"  {'':<28} {'':>4}   {'':>7}       {'':>7}           {'list':>11}  {'billed':>11}"
+    return f"  {'':<28} {'':>4}   {'':>7}       {'':>7}           {'list':>13}  {'billed':>13}"
 
 
 def window_start(days: int, today) -> str:
@@ -106,11 +109,31 @@ def window_start(days: int, today) -> str:
     return (today - timedelta(days=days - 1)).isoformat()
 
 
+def _window_line(label: str, w: dict) -> str:
+    """One usage_report.window() as a line, its list / billed figure marked '≥' when a
+    session in it has usage that could not be priced."""
+    return _line(label, w["sessions"], w["work_tokens"], w["cache_read_tokens"], w["list_usd"],
+                 w["billed_usd"], w["incomplete_sessions"], w["billed_incomplete_sessions"])
+
+
 def window_line(conn, label: str, start: str | None) -> str:
     """One window from `start` (a UTC day, None for all time) up to now."""
-    w = usage_report.window(conn, start)
-    return _line(label, w["sessions"], w["work_tokens"], w["cache_read_tokens"],
-                 w["list_usd"], w["billed_usd"])
+    return _window_line(label, usage_report.window(conn, start))
+
+
+def subscriptions_line(m: dict) -> str:
+    """This month's subscriptions: the user's own plans' fees as the total — a plan taken
+    from config.toml.example is listed, marked "(default)", and never added in."""
+    mine = [s for s in m["subscriptions"] if not s["assumed"]]
+    total = ""
+    if mine:
+        fees = sum(s["fee_total"] for s in mine if s["fee_total"] is not None)
+        partial = any(s["monthly_usd"] is None for s in mine) or not m["subscription_usd_complete"]
+        total = f"${_fee(fees)}" + (" (total incomplete)" if partial else "")
+    if any(s["assumed"] for s in m["subscriptions"]):
+        total += (" + " if total else "") + "a default plan not confirmed"
+    return (f"  Subscriptions this month: {total} "
+            f"({', '.join(plan_text(s) for s in m['subscriptions'])})")
 
 
 def main() -> None:
@@ -126,19 +149,26 @@ def main() -> None:
     print(_bold("Session Browser — usage report"))
     print(f"\n{_bold('By window')} (UTC days; sessions with usage in the window)")
     print(_header())
-    print(window_line(conn, "today", today.isoformat()))
-    print(window_line(conn, "7 days", window_start(7, today)))
-    print(window_line(conn, "30 days", window_start(30, today)))
-    if args.days:
-        print(window_line(conn, f"{args.days}d", window_start(args.days, today)))
     month = usage_report.window(conn, today.replace(day=1).isoformat())
-    print(_line("this month", month["sessions"], month["work_tokens"],
-                month["cache_read_tokens"], month["list_usd"], month["billed_usd"]))
-    print(window_line(conn, "all", None))
+    windows = [("today", usage_report.window(conn, today.isoformat())),
+               ("7 days", usage_report.window(conn, window_start(7, today))),
+               ("30 days", usage_report.window(conn, window_start(30, today)))]
+    if args.days:
+        windows.append((f"{args.days}d", usage_report.window(conn, window_start(args.days, today))))
+    windows += [("this month", month), ("all", usage_report.window(conn))]
+    for label, w in windows:
+        print(_window_line(label, w))
+    # "≥" means a lower bound; say how many sessions make this month's figures one.
+    for n, what in ((month["incomplete_sessions"], "list value"),
+                    (month["billed_incomplete_sessions"], "billed figure")):
+        if n:
+            print(f"  ≥ {what}: {n} session(s) this month have usage that could not be priced")
+    if any(w["incomplete_sessions"] or w["billed_incomplete_sessions"] for _, w in windows) \
+            and not (month["incomplete_sessions"] or month["billed_incomplete_sessions"]):
+        print("  ≥ marks a lower bound: some sessions in that window have usage that could "
+              "not be priced")
     if month["subscriptions"]:
-        print(f"\n  Subscriptions this month: ${_fee(month['subscription_usd'])}"
-              + ("" if month["subscription_usd_complete"] else " (total incomplete)")
-              + f" ({', '.join(plan_text(s) for s in month['subscriptions'])})")
+        print("\n" + subscriptions_line(month))
 
     report = usage_report.build(conn)
     conn.close()
