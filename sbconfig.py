@@ -406,19 +406,6 @@ def billing_is_assumed(source: str | None = None, config: dict | None = None) ->
         return True
 
 
-def cost_is_notional() -> bool:
-    """Is the dollar figure shown a list-price equivalent rather than money actually
-    billed? Decided, for every session row and every total, by the flat `[billing]` mode
-    alone (True unless it is "api") — as before per-source billing existed: a per-row,
-    per-basis label is the cost display's job, not this flag's. A flat table that cannot
-    be read counts as notional: a figure that cannot be confirmed as billed is never
-    presented as billed. Never raises."""
-    try:
-        return _resolve(_billing_table(None), {}, None, ("", None))["mode"] != "api"
-    except ValueError:
-        return True
-
-
 # Per-model prices, committed with the repo rather than configured: they are facts about
 # the vendors, not a user preference.
 PRICING_PATH = _REPO_ROOT / "pricing.json"

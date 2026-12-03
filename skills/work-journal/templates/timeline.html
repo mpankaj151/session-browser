@@ -291,11 +291,16 @@
   if (typeof st.active_days === 'number') stats.push([String(st.active_days), 'active days']);
   var bySource = st.by_source || {};
   Object.keys(bySource).forEach(function (k) { stats.push([String(bySource[k]), k]); });
-  if (typeof st.cost_usd === 'number') {
-    stats.push([
-      (st.cost_is_notional ? '≈$' : '$') + st.cost_usd.toFixed(2) + (st.cost_is_notional ? ' notional' : ''),
-      'cost'
-    ]);
+  // Money: the billed figure and the subscription fees are what was spent; the list
+  // value is what the same work is worth at API list prices (under a subscription, not
+  // money spent). A null figure is unknown and is left out, never shown as $0.
+  if (typeof st.billed_usd === 'number') stats.push(['$' + st.billed_usd.toFixed(2), 'spent (metered)']);
+  if (Array.isArray(st.subscriptions) && st.subscriptions.length && typeof st.subscription_usd === 'number') {
+    stats.push(['$' + st.subscription_usd.toFixed(2) + (st.subscription_usd_complete === false ? '+' : ''),
+                'subscription fees' + (st.subscription_usd_complete === false ? ' (incomplete)' : '')]);
+  }
+  if (typeof st.list_usd === 'number') {
+    stats.push([(st.incomplete_sessions ? '≥ $' : '$') + st.list_usd.toFixed(2), 'value at API list price']);
   }
   if (stats.length) {
     var strip = $('stats');

@@ -1807,8 +1807,6 @@ def test_opencode_cost_extractor_returns_authoritative_cost():
             assert json.loads(row["models_used"]) == ["opencode/minimax-m2.5-free"]
             assert row["cost_usd"] is None and row["cost_basis"] == "source"
             assert abs(row["cost_billed_usd"] - 0.0185) < 1e-9
-            shown = conn.execute(f"SELECT {indexer.DISPLAY_COST} FROM sessions").fetchone()[0]
-            assert abs(shown - 0.0185) < 1e-9, shown
         finally:
             conn.close()
     print("  ok  compute-costs: opencode's recorded cost is the billed (and displayed) figure")
@@ -3085,24 +3083,30 @@ def test_opencode_reimport_empty_directory_falls_back_to_home():
 
 # --- stats-report windows: cutoff day is not leaked --------------------------
 def test_stats_report_windows_do_not_leak_the_cutoff_day():
-    """`sb stats` 7-day / 30-day windows must agree with the UI's days filter:
-    a row at 00:00 on the cutoff day is OUTSIDE a window that starts later
-    that day. datetime('now', '-N days') spells the cutoff with a space, which
-    sorts below the stored 'T' and pulled the whole day in."""
+    """`sb stats` 7-day windows are whole UTC days of usage events — today plus the six
+    before it. An event at 23:59:59 on the day before the window is OUTSIDE it. (The
+    old session-level window spelled its cutoff with a space, which sorts below the
+    stored 'T' and pulled the whole cutoff day in.)"""
+    from datetime import datetime, timedelta, timezone
     mod = _load_script("stats-report")
     conn = _temp_db()
     try:
-        row = conn.execute(
-            "SELECT strftime('%Y-%m-%dT00:00:00.000Z','now','-7 days') AS edge, "
-            "strftime('%Y-%m-%dT%H:%M:%S.000Z','now','-6 days') AS inside").fetchone()
-        indexer.upsert(_header(sid="edge", last_activity=row["edge"]), conn=conn)
-        indexer.upsert(_header(sid="inside", last_activity=row["inside"]), conn=conn)
-        line = mod._window(conn, "7 days", "AND " + mod.since_sql(7))
-        assert "   1 sessions" in line, line
-        assert mod.since_sql(7).count("'T'") == 0 and "T%H" in mod.since_sql(7), mod.since_sql(7)
+        today = datetime.now(timezone.utc).date()
+        start = mod.window_start(7, today)
+        assert start == (today - timedelta(days=6)).isoformat(), start
+        edge = f"{(today - timedelta(days=7)).isoformat()}T23:59:59Z"
+        inside = f"{start}T00:00:00Z"
+        for sid, ts in (("edge", edge), ("inside", inside)):
+            indexer.upsert(_header(sid=sid, last_activity=ts.replace("Z", ".000Z")), conn=conn)
+            conn.execute("INSERT INTO usage_events (event_id, session_id, cli_source, ts, model, "
+                         "output_tokens, list_usd) VALUES (?, ?, 'claude', ?, 'm', 5, 1.0)",
+                         (f"e-{sid}", sid, ts))
+        conn.commit()
+        line = mod.window_line(conn, "7 days", start)
+        assert line.split()[2] == "1", line
     finally:
         conn.close()
-    print("  ok  stats-report windows use the transcript timestamp spelling")
+    print("  ok  stats-report windows: whole UTC event days, the cutoff day stays out")
 
 
 # --- pricing.json tracks the published Claude list prices --------------------
@@ -4243,20 +4247,27 @@ def test_shell_helpers_read_the_ui_port_from_config():
 
 
 def test_stats_report_token_sums_tolerate_null_columns():
-    """_TOK summed the four token columns without per-column COALESCE, so one
-    NULL zeroed a row's whole token count (the dashboard COALESCEs each)."""
+    """The session-level _TOK summed four token columns without per-column COALESCE, so
+    one NULL zeroed a row's whole count. Usage now comes from events (token columns NOT
+    NULL DEFAULT 0): a session whose cache columns were never set still counts its work,
+    and work and cache reads are printed apart."""
     mod = _load_script("stats-report")
     conn = _temp_db()
     try:
         indexer.upsert(_header(sid="a"), conn=conn)
         indexer.upsert(_header(sid="b"), conn=conn)
-        conn.execute("UPDATE sessions SET input_tokens=100, output_tokens=50, cache_read_tokens=NULL, cache_write_tokens=NULL WHERE session_id='a'")
-        conn.execute("UPDATE sessions SET input_tokens=10, output_tokens=10, cache_read_tokens=10, cache_write_tokens=10 WHERE session_id='b'")
-        line = mod._window(conn, "all", "")
-        assert "190 tok" in line, line
+        conn.execute("INSERT INTO usage_events (event_id, session_id, cli_source, ts, model, "
+                     "input_tokens, output_tokens) VALUES ('a1', 'a', 'claude', "
+                     "'2026-05-01T10:00:00Z', 'm', 100, 50)")
+        conn.execute("INSERT INTO usage_events (event_id, session_id, cli_source, ts, model, "
+                     "input_tokens, output_tokens, cache_read_tokens, cache_write_5m_tokens) "
+                     "VALUES ('b1', 'b', 'claude', '2026-05-01T10:00:00Z', 'm', 10, 10, 10, 10)")
+        conn.commit()
+        line = mod.window_line(conn, "all", None)
+        assert "180 work" in line and "10 cache read" in line, line
     finally:
         conn.close()
-    print("  ok  stats-report token sums COALESCE per column")
+    print("  ok  stats-report: work and cache-read tokens from events, printed apart")
 
 
 def test_mcp_descriptors_flag_archived_rows_and_tolerate_odd_bytes():

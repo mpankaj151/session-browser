@@ -281,8 +281,11 @@ rows = c.get("/api/sessions").get_json()
 usage = c.get("/api/stats/timeseries").get_json()
 print(json.dumps({"rows": {s["session_id"]: s["cost"]["billed_usd"] for s in rows},
                   "complete": {s["session_id"]: s["cost"]["billed_complete"] for s in rows},
-                  "mcp": {s["session_id"]: mcp.get_session_summary(s["session_id"])["cost_usd"]
+                  "mcp": {s["session_id"]: mcp.get_session_summary(s["session_id"])["cost_billed_usd"]
                           for s in rows},
+                  "mcp_complete": {s["session_id"]:
+                                   mcp.get_session_summary(s["session_id"])["cost_billed_complete"]
+                                   for s in rows},
                   "total": sum(r["billed_usd"] for r in usage["by_source"]),
                   "error": usage["error"]}))
 """
@@ -328,14 +331,17 @@ def test_office_laptop_opencode_portkey_v2_registry():
     shown = json.loads(p.stdout.strip().splitlines()[-1])
     assert shown["rows"] == {sid: c for sid, (_, c) in _OFFICE.items()}, shown
     assert shown["complete"] == {sid: True for sid in _OFFICE}, shown
-    assert shown["mcp"] == shown["rows"], shown
+    assert shown["mcp"] == shown["rows"] and shown["mcp_complete"] == shown["complete"], shown
     assert shown["error"] is None and abs(shown["total"] - sum(c for _, c in _OFFICE.values())) < 1e-9, shown
+    total = round(sum(c for _, c in _OFFICE.values()), 6)          # 0.133
     stats = lap.script("stats-report.py")            # `sb stats`: the all-time line
     all_line = next(ln for ln in stats.stdout.splitlines() if ln.strip().startswith("all"))
-    assert stats.returncode == 0 and all_line.rstrip().endswith("0.13"), _out(stats)[-800:]
+    assert stats.returncode == 0 and all_line.split()[-1] == f"${total:.2f}", _out(stats)[-800:]
+    assert "Traceback" not in _out(stats), _out(stats)[-800:]
     rep = lap.script("report-data.py", "--window", "all")    # the work-journal report
     assert rep.returncode == 0, _out(rep)[-800:]
-    assert json.loads(rep.stdout)["stats"]["cost_usd"] == 0.13, rep.stdout[-800:]
+    st = json.loads(rep.stdout)["stats"]
+    assert st["billed_usd"] == total and st["billed_incomplete_sessions"] == 0, st
     print("  ok  office laptop: v2 registry + pre-plan config + Portkey OpenCode -> recorded "
           "costs in UI, MCP, stats and report")
 

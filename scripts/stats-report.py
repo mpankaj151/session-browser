@@ -1,53 +1,45 @@
 #!/usr/bin/env python3
 """Terminal usage report — a ccusage-style breakdown, no UI needed.
 
-    sb stats            # today / 7d / 30d / all + per-model + per-project
+    sb stats            # today / 7d / 30d / this month / all + per-model, CLI, project
     sb stats --days 90
 
-Reads the same registry columns the dashboard uses. Costs are public-API
-list-price equivalents; under a flat subscription they are notional (≈).
+Reads the same usage events the Usage tab does, through the same module
+(usage_report), so this month's figures here are the tab's to the cent.
 
 What is being counted, for a reader new to AI tooling (docs/GLOSSARY.md has the
 rest): **tokens** are the word-pieces a model reads and writes — roughly four
 characters of English each — and every vendor bills per token, so token totals are
-the raw measure of how much a session used. They come in four flavours, stored in
-four columns and summed by _TOK below: input (what was sent), output (what the
-model wrote, several times more expensive), and cache write / cache read (the
-unchanged start of a long conversation, kept on the vendor's side; writing costs a
-little more than a normal input token, reading about a tenth). Long sessions are
-mostly cache reads, which is why they cost far less than their size suggests.
+the raw measure of how much a session used. They come in four flavours: input
+(what was sent), output (what the model wrote, several times more expensive), and
+cache write / cache read (the unchanged start of a long conversation, kept on the
+vendor's side; writing costs a little more than a normal input token, reading about
+a tenth). "work" below is input + output + cache writes; cache reads are printed
+apart, because a long session is mostly re-read history and would drown the rest.
+
+Two dollar columns, never one:
+  list    the value at public API list price (pricing.json) — under a flat
+          subscription an intensity measure, not money spent;
+  billed  money actually metered: per-use (api) CLIs at list price or at the cost
+          the CLI recorded, free CLIs at $0. A subscription's money is its monthly
+          fee, printed on the "Subscriptions this month" line.
+"—" means no figure at all (nothing priced, nothing metered), never $0. Windows are
+UTC calendar days of the usage events, like the Usage tab.
 
 No model is called here and nothing is spent — this is a read-only report over
-columns scripts/compute-costs.py already filled in. Output is a plain terminal
-table; `sb stats` is the shell wrapper.
-
-The dollar figures are the public list price for those tokens. Under a flat
-subscription nothing is billed per session, so they are printed with a "≈" and
-mean "how heavy was this", not "what did this cost me".
+events scripts/compute-costs.py already stored. `sb stats` is the shell wrapper.
 """
 from __future__ import annotations
 
 import argparse
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import indexer  # noqa: E402
-import sbconfig  # noqa: E402
-
-# SQL expression for "all tokens this session used", spliced into the queries
-# below. The COALESCE is PER COLUMN, and that is the whole point: in SQL, NULL
-# poisons arithmetic, so `a + b` is NULL if either side is NULL. Without a COALESCE
-# on each of the four columns, one missing value (a CLI that reports no cache
-# figures, a row indexed before a column existed) zeroed the row's ENTIRE token
-# count. Regression-tested in tests/test_smoke.py.
-_TOK = ("COALESCE(input_tokens,0)+COALESCE(output_tokens,0)"
-        "+COALESCE(cache_read_tokens,0)+COALESCE(cache_write_tokens,0)")
-# Printed before every dollar amount. "≈" under a flat subscription, where the
-# figure is a list-price equivalent rather than money billed; empty when the flat
-# [billing].mode = "api" and the numbers are real (sbconfig.cost_is_notional()).
-PFX = "≈" if sbconfig.cost_is_notional() else ""
+import usage_report  # noqa: E402
 
 
 def _h(n: int) -> str:
@@ -67,123 +59,107 @@ def _bold(s):  # noqa: ANN001
     return f"\033[1m{s}\033[0m"
 
 
-def since_sql(days: int) -> str:
-    """`last_activity` cutoff for a rolling window, spelled like the column
-    ('YYYY-MM-DDTHH:MM:SS.mmmZ'). datetime('now', '-N days') would yield
-    'YYYY-MM-DD HH:MM:SS' — and 'T' sorts above ' ', so every row of the cutoff
-    day compared >= the cutoff and the window leaked up to 24 h.
-
-    Longer version, because this is a subtle class of bug. Timestamps are stored as
-    TEXT, so `>=` is a character-by-character string comparison; it gives the right
-    answer only when both sides are spelled identically. The stored spelling puts a
-    literal 'T' between the date and the time. A space (chr 32) sorts BELOW 'T'
-    (chr 84), so a cutoff spelled '2026-06-01 14:00:00' compares less than
-    '2026-06-01T00:00:00.000Z' — and every session from earlier that day was pulled
-    into a window that should have started at 2pm.
-
-    strftime with the exact format string produces the matching spelling, and
-    'now' with '-N days' does the arithmetic inside SQLite. int(days) is the guard
-    against injection, since this value is interpolated rather than bound.
-
-    Returns a SQL fragment, e.g. `last_activity >= strftime(...)`, to be ANDed into
-    a WHERE clause. Regression-tested in tests/test_smoke.py.
-    """
-    return (f"last_activity >= strftime('%Y-%m-%dT%H:%M:%S.000Z', 'now', "
-            f"'-{int(days)} days')")
+def _usd(v) -> str:
+    """A money column: '$1,234.56', or '—' when there is no figure at all."""
+    return "—" if v is None else f"${v:,.2f}"
 
 
-def _window(conn, label: str, sql_filter: str):
-    """One summary line for a time window: session count, total tokens, total cost.
-
-    The query counts rows and sums tokens and dollars over indexer.VISIBLE — the
-    sessions the user should see and that usage stats should count: those whose
-    transcript is still on disk, plus real sessions whose transcript has since aged
-    out. Their token totals are real history and must keep counting, so the window
-    must not be narrowed to rows whose archived flag is clear. Subagent sidechain
-    noise is excluded.
-
-    `sql_filter` is an already-built fragment ('' for all time, else
-    'AND <predicate>') appended to the WHERE clause. COALESCE(SUM(...),0) turns the
-    NULL that SUM returns over zero rows into 0, so an empty window prints "0"
-    rather than "None".
-
-    Returns the formatted line; the caller prints it. Read-only.
-    """
-    row = conn.execute(
-        f"SELECT COUNT(*) c, COALESCE(SUM({_TOK}),0) t, COALESCE(SUM({indexer.DISPLAY_COST}),0) cost "
-        f"FROM sessions WHERE {indexer.VISIBLE} {sql_filter}"
-    ).fetchone()
-    return f"  {label:<8} {row['c']:>4} sessions   {_h(row['t']):>7} tok   {PFX}${row['cost']:>10,.2f}"
+def _fee(v) -> str:
+    """A monthly fee: '100', '9.99' — whole dollars without cents."""
+    return str(int(v)) if float(v).is_integer() else f"{v:.2f}"
 
 
-def _table(conn, title: str, col: str, expr: str, limit: int):
-    """Print an all-time breakdown grouped by one expression (model, CLI, project).
+def plan_text(b: dict) -> str:
+    """One subscription as `<plan> $<fee>/mo`, or `<plan> — fee not set`; an empty plan
+    name is '(unnamed plan)', never blank; a plan config.toml never set (the example's
+    default, `assumed`) is marked '(default)'."""
+    plan = b.get("plan") if str(b.get("plan") or "").strip() else "(unnamed plan)"
+    fee = " — fee not set" if b.get("monthly_usd") is None else f" ${_fee(b['monthly_usd'])}/mo"
+    return plan + fee + (" (default)" if b.get("assumed") else "")
 
-    `expr` is the SQL that produces the grouping key — e.g.
-    COALESCE(model_used,'unknown'), which folds rows with no recorded model into a
-    single visible bucket instead of a row labelled None. `limit` caps the table;
-    ORDER BY cost DESC puts the heaviest first, so a `LIMIT 10` keeps what matters.
-    Same VISIBLE scope and same COALESCEd sums as _window.
 
-    `col` is the column heading and is currently unused in the output — the title
-    above the table already names the grouping.
+def billing_text(b: dict) -> str:
+    """A CLI's billing: its mode, and its plan and fee only under a subscription."""
+    if b.get("mode") is None:
+        return f"billing not readable: {b.get('error', '')}"
+    if b["mode"] == "subscription":
+        return "subscription · " + plan_text(b)
+    if b["mode"] == "api":
+        return "api · " + ("cost recorded by the CLI" if b.get("cost_provider") == "source"
+                           else "tokens at list price")
+    return b["mode"]
 
-    `limit` is interpolated, not bound, so it must stay an int from this module's
-    own call sites; never pass user input. Prints directly; returns None.
-    """
-    rows = conn.execute(
-        f"SELECT {expr} AS k, COUNT(*) c, COALESCE(SUM({_TOK}),0) t, "
-        f"COALESCE(SUM({indexer.DISPLAY_COST}),0) cost "
-        f"FROM sessions WHERE {indexer.VISIBLE} GROUP BY k ORDER BY cost DESC LIMIT {limit}"
-    ).fetchall()
-    print(f"\n{_bold(title)}")
-    for r in rows:
-        # Keys are truncated to 28 characters so a long project path cannot break
-        # the column alignment.
-        print(f"  {str(r['k'])[:28]:<28} {r['c']:>4}   {_h(r['t']):>7} tok   {PFX}${r['cost']:>10,.2f}")
+
+def _line(label: str, n: int, work: int, cache: int, lst, billed) -> str:
+    return (f"  {str(label)[:28]:<28} {n:>4}   {_h(work):>7} work  {_h(cache):>7} cache read"
+            f"  {_usd(lst):>11}  {_usd(billed):>11}")
+
+
+def _header() -> str:
+    return f"  {'':<28} {'':>4}   {'':>7}       {'':>7}           {'list':>11}  {'billed':>11}"
+
+
+def window_start(days: int, today) -> str:
+    """The first UTC day of an N-day window ending today: today itself plus the N-1 days
+    before it, as 'YYYY-MM-DD' — compared with each event's own day (substr(ts, 1, 10)),
+    so no time of day can pull the day before the window in."""
+    return (today - timedelta(days=days - 1)).isoformat()
+
+
+def window_line(conn, label: str, start: str | None) -> str:
+    """One window from `start` (a UTC day, None for all time) up to now."""
+    w = usage_report.window(conn, start)
+    return _line(label, w["sessions"], w["work_tokens"], w["cache_read_tokens"],
+                 w["list_usd"], w["billed_usd"])
 
 
 def main() -> None:
-    """Print the whole report: four windows, then three breakdowns. Read-only.
-
-    Always exits 0 — there is no failure mode beyond an unreadable database, which
-    raises. No model is called and nothing is spent.
-    """
+    """Print the whole report: windows, this month's subscriptions, three breakdowns,
+    each CLI's billing and the pricing coverage. Read-only; always exits 0 — there is no
+    failure mode beyond an unreadable database, which raises."""
     ap = argparse.ArgumentParser()
     ap.add_argument("--days", type=int, default=0, help="also show a custom window")
     args = ap.parse_args()
 
     conn = indexer.connect()
-    # The flat plan named in the header: Claude's (the [billing] default unless a
-    # [billing.claude] table overrides it), as it always was.
-    plan = sbconfig.billing_shown("claude")["plan"]
+    today = datetime.now(timezone.utc).date()
     print(_bold("Session Browser — usage report"))
-    if PFX:
-        print(f"  plan: {plan} (flat-rate) · $ = public API list-price equivalent, not billed")
-
-    print(f"\n{_bold('By window')}")
-    # "today" can use date('now') directly: it yields a bare 'YYYY-MM-DD', which is
-    # a prefix of the stored spelling, so the string comparison lands exactly on
-    # midnight. The since_sql() spelling problem only arises once a TIME is
-    # involved. Note both are UTC days, unlike the local-date grouping the reports
-    # and the daily digest use.
-    print(_window(conn, "today", "AND last_activity >= date('now')"))
-    print(_window(conn, "7 days", "AND " + since_sql(7)))
-    print(_window(conn, "30 days", "AND " + since_sql(30)))
+    print(f"\n{_bold('By window')} (UTC days; sessions with usage in the window)")
+    print(_header())
+    print(window_line(conn, "today", today.isoformat()))
+    print(window_line(conn, "7 days", window_start(7, today)))
+    print(window_line(conn, "30 days", window_start(30, today)))
     if args.days:
-        print(_window(conn, f"{args.days}d", "AND " + since_sql(args.days)))
-    # Empty filter = no time bound at all.
-    print(_window(conn, "all", ""))
+        print(window_line(conn, f"{args.days}d", window_start(args.days, today)))
+    month = usage_report.window(conn, today.replace(day=1).isoformat())
+    print(_line("this month", month["sessions"], month["work_tokens"],
+                month["cache_read_tokens"], month["list_usd"], month["billed_usd"]))
+    print(window_line(conn, "all", None))
+    if month["subscriptions"]:
+        print(f"\n  Subscriptions this month: ${_fee(month['subscription_usd'])}"
+              + ("" if month["subscription_usd_complete"] else " (total incomplete)")
+              + f" ({', '.join(plan_text(s) for s in month['subscriptions'])})")
 
-    # Three breakdowns. COALESCE(model_used,'unknown') buckets rows with no
-    # recorded model; NULLIF(folder_name,'') turns an EMPTY project name into NULL
-    # first so that COALESCE catches it too, and both the missing and the blank
-    # case land in one '—' row rather than two confusing ones. Limits differ
-    # because there are only a handful of CLIs but many models and projects.
-    _table(conn, "By model", "model", "COALESCE(model_used,'unknown')", 10)
-    _table(conn, "By CLI", "source", "cli_source", 5)
-    _table(conn, "By project", "project", "COALESCE(NULLIF(folder_name,''),'—')", 10)
+    report = usage_report.build(conn)
     conn.close()
+    for title, rows, key in (("By model", report["by_model"], "model"),
+                             ("By CLI", report["by_source"], "source"),
+                             ("By project", report["by_project"], "project")):
+        print(f"\n{_bold(title)}")
+        print(_header())
+        for r in rows[:10]:
+            print(_line(r[key], r["sessions"], r["work_tokens"], r["cache_read_tokens"],
+                        r["list_usd"], r["billed_usd"]))
+    print(f"\n{_bold('Billing')}")
+    for r in report["by_source"]:
+        print(f"  {r['source']:<10} {billing_text(r['billing'])}")
+    for e in report["billing_errors"]:
+        print(f"  Billing settings for {e['source']} could not be read: {e['error']}")
+    c = report["coverage"]
+    print(f"\n  {c['priced']} of {c['sessions']} sessions priced · {c['incomplete']} incomplete"
+          + (f" · {c['billed_incomplete']} with an incomplete billed figure"
+             if c["billed_incomplete"] else "")
+          + f" · {c['legacy']} on the old method · prices as of {c['price_version'] or '—'}")
 
 
 if __name__ == "__main__":

@@ -193,15 +193,6 @@ LIVE = "archived = 0"
 ARCHIVED_VISIBLE = f"(archived = 1 AND archived_reason = '{TRANSCRIPT_MISSING}')"
 VISIBLE = f"({LIVE} OR {ARCHIVED_VISIBLE})"
 
-# The one session dollar figure today's screens show, as an SQL expression to select or
-# SUM in place of the bare cost_usd column. cost_usd is the value at public list price,
-# which is NULL for a model pricing.json does not list — yet for a session billed by the
-# source's own record (OpenCode, cost_basis 'source') the money is known and lives in
-# cost_billed_usd — or, when the source recorded no cost at all, the list price is the
-# best figure there is. Every other row, including one not yet labelled, shows cost_usd.
-DISPLAY_COST = ("CASE WHEN cost_basis = 'source' THEN COALESCE(cost_billed_usd, cost_usd) "
-                "ELSE cost_usd END")
-
 
 def _params(h: SessionHeader) -> dict:
     """Flatten a SessionHeader into the named parameters _UPSERT_SQL binds.

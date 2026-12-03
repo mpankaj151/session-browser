@@ -62,6 +62,25 @@ dates yourself), then:
 "$PY" "$REPO/scripts/report-data.py" --window <window> > /tmp/worklog-report.json
 ```
 
+**Money in the report (non-negotiable wording).** `stats` carries two dollar
+figures and a fee, never one "cost":
+
+- `list_usd` — what the window's tokens are worth at public API list prices. Under
+  a subscription this is NOT money spent: always call it
+  "value at API list price", never "cost" or "spent".
+- `billed_usd` — money actually metered (per-use CLIs; `null` when nothing was).
+  Only this figure, and the subscription fees, may be called "spent" or "cost".
+- `subscription_usd` / `subscriptions` — the flat plans in use and their monthly
+  fees (each fee counted once per calendar month used). A plan with
+  `"assumed": true` is the shipped default, not the user's configured plan: say so
+  rather than presenting it as theirs. `subscription_usd_complete: false` means a
+  fee is not configured — say the total is incomplete.
+- `incomplete_sessions` / `billed_incomplete_sessions` — sessions whose figure is
+  a lower bound ("at least"); `legacy_sessions` — sessions on the old method,
+  outside all of these figures.
+
+A `null` figure is unknown, not $0: omit it or say it is not available.
+
 **Step 3 — Markdown report:** read `references/report-style.md` for the
 structure of the requested mode. If the file named by `[reports].style_override`
 exists, read it too — its instructions WIN over the defaults (personal /

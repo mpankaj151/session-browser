@@ -348,8 +348,7 @@ def build(conn, *, now=None) -> dict:
     days = _fold([r for r in rows if r["day"]], lambda r: r["day"], billing)
     per_day = [{"day": k, **{c: acc[c] for c in _ROW_KEYS}} for k, acc in sorted(days.items())]
     models = _fold(rows, lambda r: r["model"], billing)
-    by_model = [{"model": k, **{c: acc[c] for c in _ROW_KEYS if c != "billed_usd"},
-                 "priced": acc["unpriced"] == 0}
+    by_model = [{"model": k, **{c: acc[c] for c in _ROW_KEYS}, "priced": acc["unpriced"] == 0}
                 for k, acc in sorted(models.items(), key=_by_cost)]
     projects = _fold(rows, lambda r: r["project"], billing)
     by_project = [{"project": k, **{c: acc[c] for c in _ROW_KEYS}}

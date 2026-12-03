@@ -972,22 +972,19 @@ def _app_view(db_path: str) -> dict:
         indexer.connect = orig
 
 
-def test_display_cost_prefers_the_source_figure():
-    conn = _db_with_session("a")
-    conn.executemany("INSERT INTO sessions (session_id, cli_source) VALUES (?, ?)",
-                     [("b", "opencode"), ("c", "claude")])
-    conn.execute("UPDATE sessions SET cost_usd = 2.0, cost_basis = 'subscription' WHERE session_id = 'a'")
-    conn.execute("UPDATE sessions SET cost_usd = 9.0, cost_billed_usd = 0.5, cost_basis = 'source' "
-                 "WHERE session_id = 'b'")
-    conn.execute("UPDATE sessions SET cost_usd = 3.0 WHERE session_id = 'c'")    # no basis yet
-    # A source row with no recorded cost on any model, but a list-priced model: the list
-    # figure is shown rather than a blank.
-    conn.execute("INSERT INTO sessions (session_id, cli_source, cost_usd, cost_billed_usd, "
-                 "cost_basis) VALUES ('d', 'opencode', 4.0, NULL, 'source')")
-    got = dict(conn.execute(f"SELECT session_id, {indexer.DISPLAY_COST} FROM sessions").fetchall())
-    assert got == {"a": 2.0, "b": 0.5, "c": 3.0, "d": 4.0}, got
-    print("  ok  DISPLAY_COST: the source's billed figure for 'source' rows (else its list "
-          "price), else cost_usd")
+def test_cost_label_shows_the_source_figure_for_source_rows():
+    """Which figure a row shows (it was indexer.DISPLAY_COST, one SQL expression): a
+    'source' row its recorded cost, labelled as billed; a subscription row its list value;
+    a row not yet labelled its old figure; a 'source' row with nothing recorded says so
+    rather than showing its list price as if billed."""
+    rows = {"a": {"basis": "subscription", "list_usd": 2.0, "complete": True},
+            "b": {"basis": "source", "list_usd": 9.0, "billed_usd": 0.5, "billed_complete": True},
+            "c": {"basis": None, "list_usd": 3.0},
+            "d": {"basis": "source", "list_usd": 4.0, "billed_usd": None, "billed_complete": False}}
+    got = {k: usage_report.cost_label(v)[0] for k, v in rows.items()}
+    assert got == {"a": "$2.00 at API list price", "b": "$0.50 billed", "c": "$3.00 (old method)",
+                   "d": "not recorded"}, got
+    print("  ok  cost_label: the source's billed figure for 'source' rows, else the list value")
 
 
 def test_aggregate_openai_session_is_priced_at_first_tier_and_incomplete():
@@ -4058,27 +4055,18 @@ def test_unknown_billing_mode_is_loud():
     home = Path(tempfile.mkdtemp())
     (home / "config.toml").write_text('[billing.codex]\nmode = "prepaid"\n')
     env = {**os.environ, "SB_CONFIG": str(home / "config.toml")}
-    p = subprocess.run([sys.executable, "-c", "import sbconfig; print(sbconfig.cost_is_notional"
-                        "(), sbconfig.billing_shown('codex')['mode'])"],
+    p = subprocess.run([sys.executable, "-c", "import sbconfig; print(sbconfig.billing_is_assumed"
+                        "('codex'), sbconfig.billing_shown('codex')['mode'])"],
                        cwd=_REPO, env=env, capture_output=True, text=True, timeout=60)
     assert p.returncode == 0 and p.stdout.split() == ["True", "None"], p.stdout + p.stderr
     print("  ok  billing_for: unknown mode / cost provider -> ValueError naming source and values")
 
 
-def test_notional_flag_follows_the_flat_mode():
-    """sbconfig.cost_is_notional() (read by stats-report and report-data) follows the flat
-    [billing] mode alone — not a source's own table."""
-    api = _OLD_FLAT.replace('"subscription"', '"api"')
-    assert _with_billing(_OLD_FLAT, sbconfig.cost_is_notional) is True
-    assert _with_billing(api, sbconfig.cost_is_notional) is False
-    # A source's own table does not move the flag; a bad flat table reads as notional.
-    assert _with_billing(_OLD_FLAT + '[billing.claude]\nmode = "api"\n', sbconfig.cost_is_notional)
-    assert _with_billing('[billing]\nmode = "metered"\n', sbconfig.cost_is_notional)
-    assert _with_billing('[billing]\nmode = "API"\n', sbconfig.cost_is_notional) is False
+def test_billing_shown_reports_a_bad_table_without_raising():
     b = _with_billing(_OLD_FLAT + '[billing.codex]\nmode = "prepaid"\n',
                       lambda: sbconfig.billing_shown("codex"))
     assert b["mode"] is None and "prepaid" in b["error"], b
-    print("  ok  notional flag: follows the flat [billing] mode, as before")
+    print("  ok  billing_shown: a bad table is mode None plus its error, never an exception")
 
 
 def test_billing_for_normalises_values():
@@ -4114,7 +4102,6 @@ def test_malformed_billing_tables_are_loud():
                 raise AssertionError(f"no ValueError for {src} under {text!r}")
             except ValueError as e:
                 assert "[billing" in str(e) and "table" in str(e), str(e)
-        assert _with_billing(text, sbconfig.cost_is_notional) in (True, False)
         assert _with_billing(text, lambda: sbconfig.billing_shown("opencode"))["mode"] is None
     # `billing = "subscription"`: the real script, in its own process — one line, exit 0.
     home = Path(tempfile.mkdtemp())
@@ -5537,6 +5524,162 @@ renderStats().then(() => console.log(JSON.stringify({
     assert "billing" not in _js_function_source("loadMetaInner"), "header still reads billing"
     print("  ok  office laptop render: Codex subscription only, metered = OpenCode's recorded "
           "costs, GLM $0.02 billed, no Claude Max")
+
+
+def _load_mcp(db: str):
+    """The MCP server module, reading `db`."""
+    srv_dir = _REPO / "mcp" / "session-memory"
+    sys.path.insert(0, str(srv_dir))
+    spec = _ilu.spec_from_file_location("sb_mcp_t10", srv_dir / "server.py")
+    srv = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(srv)
+    srv.common.DB_PATH = db
+    return srv
+
+
+def test_mcp_session_payload_has_basis_and_completeness():
+    db = _usage_db([("c1", "claude", "2026-11-10T18:00:00.000Z", "a"),
+                    ("o1", "opencode", "2026-11-11T18:00:00.000Z", "b")],
+                   [_ue("c1-e", "c1", "claude", "2026-11-05T10:00:00Z", list_usd=12.34,
+                        output_tokens=2),
+                    _ue("o1-e", "o1", "opencode", "2026-11-11T10:00:00Z", model="portkey/glm-5.1",
+                        source_usd=0.0185, output_tokens=9)])
+    srv = _load_mcp(db)
+    keys = ("cost_list_usd", "cost_billed_usd", "cost_basis", "cost_complete", "cost_billed_complete")
+    c1, o1 = srv.get_session_summary("c1"), srv.get_session_summary("o1")
+    assert "cost_usd" not in c1 and "cost_usd" not in o1, c1
+    assert tuple(c1[k] for k in keys) == (12.34, None, "subscription", True, None), c1
+    assert tuple(o1[k] for k in keys) == (None, 0.0185, "source", False, True), o1
+    doc = srv.get_session_summary.__doc__
+    assert "list price" in doc and "subscription" in doc and "billed" in doc, doc
+    assert "≈" not in doc and "notional" not in doc, doc
+    print("  ok  MCP get_session_summary: list / billed / basis / both completeness flags")
+
+
+def _script_env(db: str, billing: str | None) -> dict:
+    """Environment for running a report script over `db` with config.toml = `billing`,
+    everything else in a private temp HOME."""
+    home = Path(tempfile.mkdtemp())
+    (home / ".session-browser").mkdir()
+    env = _cost_pass_env(home, billing or "")
+    env["SB_DB"] = db
+    return env
+
+
+def _run_script(name: str, db: str, billing: str | None, *args) -> subprocess.CompletedProcess:
+    p = subprocess.run([sys.executable, str(_REPO / "scripts" / f"{name}.py"), *args],
+                       env=_script_env(db, billing), cwd=_REPO, capture_output=True, text=True,
+                       timeout=120)
+    assert p.returncode == 0, (name, p.returncode, p.stderr[-800:])
+    return p
+
+
+def _this_month_db() -> tuple[str, str]:
+    """Claude (subscription) worth 50.0 at list price and OpenCode (api/source) with a
+    recorded 2.5 on a model with no list price, both today (UTC); and one Claude event
+    last year, outside this month. Returns (db, today 'YYYY-MM-DD')."""
+    now = datetime.now(timezone.utc)
+    ts = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    db = _usage_db([("c1", "claude", ts.replace("Z", ".000Z"), "a"),
+                    ("o1", "opencode", ts.replace("Z", ".000Z"), "b")],
+                   [_ue("c-now", "c1", "claude", ts, list_usd=50.0, output_tokens=3,
+                        cache_read_tokens=40),
+                    _ue("c-old", "c1", "claude", f"{now.year - 1}-01-15T10:00:00Z", list_usd=7.0,
+                        output_tokens=1),
+                    _ue("o-now", "o1", "opencode", ts, model="portkey/glm-5.1", source_usd=2.5,
+                        output_tokens=2)])
+    return db, now.strftime("%Y-%m-%d")
+
+
+def test_report_data_separates_billed_from_list():
+    db, _ = _this_month_db()
+    rep = json.loads(_run_script("report-data", db, _OLD_FLAT, "--window", "this-month").stdout)
+    st = rep["stats"]
+    for gone in ("cost_usd", "cost_is_notional"):
+        assert gone not in st, st
+    assert (st["list_usd"], st["billed_usd"], st["subscription_usd"],
+            st["subscription_usd_complete"]) == (50.0, 2.5, 100, True), st
+    assert st["subscriptions"] == [{"plan": "Claude Max 5x", "monthly_usd": 100,
+                                    "sources": ["claude"], "assumed": False, "list_usd": 50.0}], st
+    assert (st["incomplete_sessions"], st["billed_incomplete_sessions"], st["legacy_sessions"]) == (
+        1, 0, 0), st
+    # All time: last year's Claude event too, and its month's fee.
+    st = json.loads(_run_script("report-data", db, _OLD_FLAT, "--window", "all").stdout)["stats"]
+    assert (st["list_usd"], st["billed_usd"], st["subscription_usd"]) == (57.0, 2.5, 200), st
+    # Nothing metered: billed is null, never 0.
+    sub = _usage_db([("c1", "claude", "2026-06-01T10:00:00.000Z", "a")],
+                    [_ue("c-e", "c1", "claude", "2026-06-01T10:00:00Z", list_usd=3.0, output_tokens=1)])
+    st = json.loads(_run_script("report-data", sub, _OLD_FLAT, "--from", "2026-06-01",
+                                "--to", "2026-06-30").stdout)["stats"]
+    assert (st["list_usd"], st["billed_usd"]) == (3.0, None), st
+    print("  ok  report-data: list value, billed (null when nothing metered), subscriptions, "
+          "incomplete counts")
+
+
+def _stats_columns(out: str, label: str) -> tuple[str, str]:
+    """(list, billed) — the last two columns of the stats-report line starting `label`."""
+    line = next(ln for ln in out.splitlines() if ln.strip().startswith(label))
+    return tuple(line.split()[-2:])
+
+
+def test_stats_report_prints_list_and_billed_columns():
+    db, _ = _this_month_db()
+    out = _run_script("stats-report", db, _OLD_FLAT).stdout
+    assert "≈" not in out and "notional" not in out, out
+    assert _stats_columns(out, "this month") == ("$50.00", "$2.50"), out
+    assert _stats_columns(out, "all") == ("$57.00", "$2.50"), out
+    assert "list" in out and "billed" in out, out
+    by_cli = out[out.index("By CLI"):]
+    assert _stats_columns(by_cli, "claude") == ("$57.00", "—"), by_cli
+    assert _stats_columns(by_cli, "opencode") == ("—", "$2.50"), by_cli
+    billing = out[out.index("Billing"):]
+    assert "claude     subscription · Claude Max 5x $100/mo" in billing, billing
+    assert "opencode   api" in billing and "Claude Max" not in billing.split("opencode")[1].split("\n")[0], billing
+    assert "Subscriptions this month: $100 (Claude Max 5x $100/mo)" in out, out
+    # The example's default plan, never set by the user, is marked as such.
+    out = _run_script("stats-report", db, None).stdout
+    assert "claude     subscription · Claude Max 5x $100/mo (default)" in out, out
+    # A plan that resolves empty never prints as an empty name.
+    out = _run_script("stats-report", db, '[billing]\nplan = ""\nmonthly_usd = 5\n').stdout
+    assert "(unnamed plan) $5/mo" in out and "·  $5" not in out, out
+    print("  ok  stats-report: list and billed columns (— for none), billing per CLI, "
+          "(default) marked")
+
+
+def test_three_month_totals_agree():
+    """The Usage tab's month, `sb stats`' this-month line and report-data's this-month
+    window are the same numbers."""
+    db, _ = _this_month_db()
+    ui = _usage_get(db, now=datetime.now(timezone.utc).isoformat())["month"]
+    st = json.loads(_run_script("report-data", db, _OLD_FLAT, "--window", "this-month").stdout)["stats"]
+    out = _run_script("stats-report", db, _OLD_FLAT).stdout
+    assert (ui["list_usd"], ui["billed_usd"], ui["subscription_usd"]) == (
+        st["list_usd"], st["billed_usd"], st["subscription_usd"]) == (50.0, 2.5, 100), (ui, st)
+    assert _stats_columns(out, "this month") == ("$50.00", "$2.50"), out
+    assert ui["subscriptions"] == st["subscriptions"], (ui, st)
+    print("  ok  month totals: Usage tab = sb stats = report-data")
+
+
+def test_no_approx_sign_in_ui_or_reports():
+    files = ["session-ui/static/index.html", "session-ui/app.py", "scripts/stats-report.py",
+             "scripts/report-data.py", "skills/work-journal/templates/timeline.html",
+             "skills/work-journal/SKILL.md", "skills/work-journal/references/report-style.md",
+             "mcp/session-memory/server.py", "usage_report.py", "sbconfig.py"]
+    for f in files:
+        assert "≈" not in (_REPO / f).read_text(), f
+    print("  ok  no ≈ in the UI, the API, the MCP server, the reports or the work-journal skill")
+
+
+def test_work_journal_skill_names_the_money_honestly():
+    skill = (_REPO / "skills" / "work-journal" / "SKILL.md").read_text()
+    for needle in ("value at API list price", "billed_usd", "subscription_usd", "list_usd"):
+        assert needle in skill, needle
+    assert "spent" in skill and "notional" not in skill and "cost_usd" not in skill, skill
+    tpl = (_REPO / "skills" / "work-journal" / "templates" / "timeline.html").read_text()
+    assert "cost_usd" not in tpl and "cost_is_notional" not in tpl, "template reads old keys"
+    for key in ("st.list_usd", "st.billed_usd", "st.subscription_usd"):
+        assert key in tpl, key
+    print("  ok  work-journal skill and timeline: list value is never called spending")
 
 
 if __name__ == "__main__":
