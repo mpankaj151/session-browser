@@ -6424,6 +6424,121 @@ def test_bound_notes_read_the_same_on_both_surfaces():
     print("  ok  lower-bound notes: one wording, in the Usage tab and in sb stats")
 
 
+# --- PR 3 final fix wave ---
+def test_a_subscription_shared_by_several_clis_names_them():
+    """A subscription covering more than one CLI lists them — the headline, sb stats and
+    the timeline — so a plan copied from the example for every CLI is visible as such."""
+    shared = {**_SUB, "sources": ["claude", "codex", "copilot"]}
+    m = _month([shared], list_usd=171.4, subscription_usd=100)
+    got = _node("console.log(JSON.stringify(usageHeadline(DATA)));", m)
+    if got is not None:
+        assert [_strip_tags(x) for x in got] == [
+            "Subscriptions: $100 this month (Claude Max 5x $100/mo (claude, codex, copilot) · "
+            "$171 of work at list price (1.7×)). The same work at API list price: $171."], got
+    stats = _load_script("stats-report")
+    assert stats.subscriptions_line(m) == (
+        "  Subscriptions this month: $100 (Claude Max 5x $100/mo (claude, codex, copilot))"), \
+        stats.subscriptions_line(m)
+    assumed = _month([{**shared, "sources": ["claude", "codex"], "assumed": True}],
+                     subscription_usd=None, assumed_subscriptions=1)
+    assert stats.subscriptions_line(assumed) == (
+        "  Subscriptions this month: a default plan not confirmed (Claude Max 5x $100/mo "
+        "(claude, codex) (default))"), stats.subscriptions_line(assumed)
+    # One CLI reads as before.
+    assert stats.subscriptions_line(_month([_SUB], subscription_usd=100)) == (
+        "  Subscriptions this month: $100 (Claude Max 5x $100/mo)")
+    tl = _timeline_moneyTiles({**m, "subscriptions": [shared]})
+    if tl is not None:
+        assert ["$100.00", "Claude Max 5x (claude, codex, copilot)"] in tl, tl
+    print("  ok  shared subscription: its CLIs are listed on the Usage tab, sb stats and timeline")
+
+
+def _doctor_costs(db: str, config: str) -> str:
+    """Run doctor.sh's [costs] block over `db` with config.toml = `config`; its stdout."""
+    tmp = Path(tempfile.mkdtemp())
+    env = {**_cost_pass_env(tmp, config), "SB_DB": db}
+    p = subprocess.run([sys.executable, "-", str(_REPO)], input=_doctor_costs_block(), env=env,
+                       capture_output=True, text=True, timeout=60)
+    assert p.returncode == 0 and p.stderr == "", (p.returncode, p.stderr)
+    return p.stdout
+
+
+_SHARED_PLAN = ("[billing] names one plan (Claude Max 5x, $100/mo) for claude, codex — add "
+                "[billing.<cli>] tables if they are on different plans")
+
+
+def test_doctor_notes_one_example_plan_for_several_active_clis():
+    now = datetime.now(timezone.utc)
+    recent, old = (now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                   (now - timedelta(days=40)).strftime("%Y-%m-%dT%H:%M:%SZ"))
+
+    def v4(codex_ts):
+        return _usage_db([("c1", "claude", recent, "a"), ("x1", "codex", codex_ts, "b"),
+                          ("o1", "opencode", recent, "c")],
+                         [_ue("c1-e", "c1", "claude", recent, list_usd=1.0, output_tokens=1),
+                          _ue("x1-e", "x1", "codex", codex_ts, model="gpt-5.5", list_usd=1.0,
+                              output_tokens=1),
+                          _ue("o1-e", "o1", "opencode", recent, model="portkey/glm-5.1",
+                              source_usd=0.1, output_tokens=1)])
+    both = v4(recent)
+    out = _doctor_costs(both, _OLD_FLAT)
+    assert _SHARED_PLAN in out, out
+    assert _SHARED_PLAN not in _doctor_costs(v4(old), _OLD_FLAT), "only one CLI active"
+    assert _SHARED_PLAN not in _doctor_costs(both, _PRE_PLAN_CONFIG), "a plan of the user's own"
+    assert "names one plan" not in _doctor_costs(both, ""), "no flat plan of the user's at all"
+    split = _OLD_FLAT + '[billing.codex]\nplan = "ChatGPT Plus"\nmonthly_usd = 20\n'
+    assert "names one plan" not in _doctor_costs(both, split), "codex has a table of its own"
+    # Registries older than v4 are skipped silently by this check.
+    v2 = _v2_db_private("s1", 2.0, "claude")
+    v3 = _v3_db([("c1", "claude", 1.0, None, "subscription", 1),
+                 ("x1", "codex", 1.0, None, "subscription", 1)], [])
+    v3.executemany("INSERT INTO usage_events (event_id, session_id, cli_source, ts, model, "
+                   "output_tokens, list_usd) VALUES (?, ?, ?, ?, 'gpt-5.5', 1, 1.0)",
+                   [("c1-e", "c1", "claude", recent), ("x1-e", "x1", "codex", recent)])
+    v3.commit()
+    v3_path = v3.execute("PRAGMA database_list").fetchone()[2]
+    v3.close()
+    for db in (v2, v3_path):
+        assert "names one plan" not in _doctor_costs(db, _OLD_FLAT), db
+    assert subprocess.run(["bash", "-n", str(_REPO / "bin" / "doctor.sh")]).returncode == 0
+    print("  ok  doctor: one example plan named for several active CLIs is pointed out (v4 only)")
+
+
+def test_plan_must_be_text():
+    """A plan that is not text is a BillingConfigError, flat or per CLI: the Usage route
+    still answers (with billing_errors), sb stats and report-data exit as they do for a bad
+    mode, with no traceback."""
+    for text, table in (("[billing]\nplan = 5\n", "[billing]"),
+                        ("[billing]\nplan = true\n", "[billing]"),
+                        ('[billing.codex]\nplan = ["a"]\n', "[billing.codex]")):
+        try:
+            sbconfig.billing_for("codex", _cfg(text))
+        except sbconfig.BillingConfigError as e:
+            assert e.table == table and "plan" in str(e) and "text" in str(e), (text, e)
+        else:
+            raise AssertionError(f"no error for {text!r}")
+        assert _with_billing(text, lambda: sbconfig.billing_shown("codex"))["mode"] is None
+    assert sbconfig.billing_for("codex", _cfg('[billing.codex]\nplan = "Plus"\n'))["plan"] == "Plus"
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    db = _usage_db([("c1", "claude", ts, "a"), ("x1", "codex", ts, "b")],
+                   [_ue("c1-e", "c1", "claude", ts[:19] + "Z", list_usd=1.0, output_tokens=1),
+                    _ue("x1-e", "x1", "codex", ts[:19] + "Z", list_usd=1.0, output_tokens=1)])
+    for bad in ("[billing]\nplan = 5\n", "[billing]\nplan = true\n",
+                '[billing.codex]\nplan = ["a"]\n'):
+        d = _usage_get(db, billing=bad)
+        assert d["billing_errors"] and "plan" in d["billing_errors"][0]["error"], d["billing_errors"]
+        for script, args in (("stats-report", ()), ("report-data", ("--window", "this-month"))):
+            codes = []
+            for cfg in (bad, '[billing]\nmode = "prepaid"\n'):
+                p = subprocess.run([sys.executable, str(_REPO / "scripts" / f"{script}.py"), *args],
+                                   env=_script_env(db, cfg), cwd=_REPO, capture_output=True,
+                                   text=True, timeout=120)
+                assert "Traceback" not in p.stdout + p.stderr, (script, cfg, p.stderr[-600:])
+                codes.append(p.returncode)
+            assert codes[0] == codes[1] == 0, (script, bad, codes)
+    print("  ok  billing: a plan that is not text is a contained BillingConfigError everywhere")
+
+
 if __name__ == "__main__":
     print("Session Browser cost-accounting tests")
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]

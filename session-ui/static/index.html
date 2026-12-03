@@ -1036,8 +1036,10 @@ function multipleText(list, fee){
   return (n>0 && n<0.05) ? '<0.1×' : n.toFixed(1)+'×';
 }
 // One subscription as plain text (callers escape it): "Claude Max 5x $100/mo · $171 of
-// work at list price (1.7×)", or "<plan> — fee not set". `dup` (another subscription in
-// the list has the same plan name at a different fee) adds its CLIs in parentheses so the
+// work at list price (1.7×)", or "<plan> — fee not set". Its CLIs follow in parentheses
+// when it covers more than one ("Claude Max 5x $100/mo (claude, codex)" — one plan named
+// for several CLIs may be a copied default, so it is never left implicit) or when `dup`
+// (another subscription in the list has the same plan name at a different fee), so the
 // two can be told apart. A plan resolved from config.toml.example rather than the user's
 // own config (`assumed`) says so, and gets no multiple — the shipped default is not a fact
 // about this machine. The multiple is this subscription's own list value over its own
@@ -1046,7 +1048,7 @@ function multipleText(list, fee){
 function subPlain(s, dup){
   const plan = String(s.plan ?? '').trim() ? String(s.plan) : '(unnamed plan)';
   let t = plan + (s.monthly_usd==null ? ' — fee not set' : ` $${feeText(s.monthly_usd)}/mo`);
-  if(dup) t += ` (${(s.sources||[]).join(', ')})`;
+  if(dup || (s.sources||[]).length>1) t += ` (${(s.sources||[]).join(', ')})`;
   if(s.assumed) t += ' (default — set your plan in config.toml)';
   if(s.list_usd!=null){
     const lb = s.incomplete_sessions>0 ? '≥ ' : '';

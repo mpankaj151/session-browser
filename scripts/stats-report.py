@@ -88,11 +88,15 @@ _fee = usage_report.fee_text
 
 def plan_text(b: dict) -> str:
     """One subscription as `<plan> $<fee>/mo`, or `<plan> — fee not set`; an empty plan
-    name is '(unnamed plan)', never blank; a plan config.toml never set (the example's
+    name is '(unnamed plan)', never blank; a subscription covering more than one CLI lists
+    them, `<plan> $<fee>/mo (claude, codex)` (as the Usage tab does — one plan named for
+    several CLIs may be a copied default); a plan config.toml never set (the example's
     default, `assumed`) is marked '(default)'."""
     plan = b.get("plan") if str(b.get("plan") or "").strip() else "(unnamed plan)"
     fee = " — fee not set" if b.get("monthly_usd") is None else f" ${_fee(b['monthly_usd'])}/mo"
-    return plan + fee + (" (default)" if b.get("assumed") else "")
+    sources = b.get("sources") or []
+    shared = f" ({', '.join(sources)})" if len(sources) > 1 else ""
+    return plan + fee + shared + (" (default)" if b.get("assumed") else "")
 
 
 def billing_text(b: dict) -> str:

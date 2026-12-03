@@ -360,7 +360,8 @@ def billing_for(source: str, config: dict | None = None) -> dict:
     with no example layer under it.
 
     Raises BillingConfigError (a ValueError) naming the source and the allowed values for
-    a mode outside BILLING_MODES or a cost provider outside COST_PROVIDERS, and when
+    a mode outside BILLING_MODES or a cost provider outside COST_PROVIDERS, for a `plan`
+    (flat or in the source's table) that is not text, and when
     `billing` or `billing.<source>` exists but is not a table — a malformed table is
     never read as an empty one, which would silently drop OpenCode's own billing. Called
     per use, never at import, so a bad table fails only the cost passes it governs.
@@ -370,6 +371,12 @@ def billing_for(source: str, config: dict | None = None) -> dict:
     if not isinstance(own, dict):
         raise BillingConfigError(f"[billing.{source}]",
                                  f"[billing.{source}] must be a table, not {own!r}")
+    # A plan is a name: anything else (a number, a boolean, a list) is rejected here,
+    # loudly, rather than reaching a screen that joins it into text.
+    for name, t in (("[billing]", table), (f"[billing.{source}]", own)):
+        if "plan" in t and not isinstance(t["plan"], str):
+            raise BillingConfigError(name, f"{name} plan = {t['plan']!r} must be text, "
+                                           'e.g. plan = "Claude Max 5x"')
     return _resolve(table, own, source, _plan_and_fee(source, *_layers(config)))
 
 
@@ -410,6 +417,24 @@ def billing_is_assumed(source: str | None = None, config: dict | None = None) ->
         return not any(key in table for table in tables for key in ("plan", "monthly_usd"))
     except Exception:  # noqa: BLE001 — a display hint must never fail a page
         return True
+
+
+# The plan and fee config.toml.example has always shipped as its flat [billing] default.
+# A config.toml that is a full copy of the example states them as the plan of every CLI
+# without a table of its own; whether that was ever confirmed cannot be known.
+EXAMPLE_FLAT_PLAN = ("Claude Max 5x", 100)
+
+
+def flat_billing_is_example(config: dict | None = None) -> bool:
+    """Does the user's OWN flat [billing] table name exactly the example's plan and fee
+    (EXAMPLE_FLAT_PLAN; the plan compared by plan_key)? `config` as for billing_for().
+    `sb doctor` uses it to point out a copied default; never raises."""
+    try:
+        flat = _table(_layers(config)[1], "billing")
+        return (plan_key(flat.get("plan")) == plan_key(EXAMPLE_FLAT_PLAN[0])
+                and _usd(flat.get("monthly_usd")) == EXAMPLE_FLAT_PLAN[1])
+    except Exception:  # noqa: BLE001 — a hint must never fail a health check
+        return False
 
 
 # Per-model prices, committed with the repo rather than configured: they are facts about

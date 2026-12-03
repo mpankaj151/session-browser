@@ -216,8 +216,8 @@
   // fees of the user's own plans. What the work is worth at API list price is labelled
   // as such. "≥" marks a figure that is a lower bound (sessions with usage that could not
   // be priced). A plan taken from the shipped default (`assumed`) is listed on its own,
-  // marked as not confirmed, and never added into the fees total. A null figure is
-  // unknown and is left out, never shown as $0.
+  // marked as not confirmed, and never added into the fees total. A plan shared by several
+  // CLIs names them. A null figure is unknown and is left out, never shown as $0.
   function moneyTiles(st) {
     var out = [];
     if (typeof st.billed_usd === 'number') {
@@ -233,6 +233,7 @@
     }
     subs.forEach(function (x) {
       var plan = String(x.plan || '').trim() ? String(x.plan) : '(unnamed plan)';
+      if (Array.isArray(x.sources) && x.sources.length > 1) plan += ' (' + x.sources.join(', ') + ')';
       if (x.months > 1) plan += ' × ' + x.months + ' months';
       if (x.assumed) plan += ' (default plan — not confirmed)';
       out.push([typeof x.fee_total === 'number' ? usdText(x.fee_total) : 'fee not set', plan]);
