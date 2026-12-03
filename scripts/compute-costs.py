@@ -74,15 +74,19 @@ def process(path: Path, adapter, conn, billing: dict | None = None) -> dict | No
 
 
 def _billing(source: str, bad: set) -> dict | None:
-    """sbconfig.billing_for(source), or None when config gives the source an unknown mode
-    or cost provider — reported as one stderr line the first time per run (`bad` holds
-    the sources already reported), so the caller skips the source and moves on."""
+    """sbconfig.billing_for(source), or None when config gives the source an unusable
+    billing table (an unknown mode or cost provider, or a value where a table belongs) —
+    so the caller skips the source and moves on. Each faulty table is reported as one
+    stderr line the first time per run (`bad` holds the tables already reported): a bad
+    flat [billing] is one line however many sources it leaves without billing."""
     try:
         return sbconfig.billing_for(source)
     except ValueError as e:
-        if source not in bad:
-            bad.add(source)
-            print(f"  ! {e}; {source} skipped, its stored costs kept", file=sys.stderr)
+        table = getattr(e, "table", f"[billing.{source}]")
+        if table not in bad:
+            bad.add(table)
+            who = source if table != "[billing]" else "every source that uses it"
+            print(f"  ! {e}; {who} skipped, stored costs kept", file=sys.stderr)
         return None
 
 
@@ -212,21 +216,24 @@ def relabel_without_transcript(conn, live: set, sources: list[str] | None,
     billed figure of the config in force when it was last read, forever. Only a row whose
     cost_basis differs from the one its source's billing now gives is rolled up
     (usage.rollup_session; a 'legacy' row can still keep its figure there). A row with
-    no stored events is never touched: it keeps its 'legacy' figure. `sources` limits the
+    no stored events is never touched: it keeps its 'legacy' figure, and neither is a
+    'legacy' row whose roll-up would keep that figure. `sources` limits the
     pass (`--source`); None means every source. A source with a bad billing config is
     skipped (see _billing).
 
     The stored events cannot say whether the last read of the transcript was whole, so
     a row that was incomplete stays incomplete; and since nothing is re-priced, the row's
-    price_version is the one its events were priced with, not the current table's. Each
+    price_version is the one its events were priced with (the row's previous one when
+    they carry none), not the current table's. Each
     row is guarded and committed on its own, like the other passes.
     """
     rows = conn.execute(
-        "SELECT session_id, cli_source, cost_basis, cost_complete FROM sessions s "
+        "SELECT session_id, cli_source, cost_basis, cost_complete, price_version "
+        "FROM sessions s "
         "WHERE EXISTS (SELECT 1 FROM usage_events e WHERE e.session_id = s.session_id)"
     ).fetchall()
     done = 0
-    for sid, source, basis, complete in rows:
+    for sid, source, basis, complete, version in rows:
         if sid in live or (sources is not None and source not in sources):
             continue
         billing = _billing(source, bad)
@@ -235,15 +242,22 @@ def relabel_without_transcript(conn, live: set, sources: list[str] | None,
         try:
             if basis == usage.basis_of(billing):
                 continue
+            # skip_kept_legacy: a 'legacy' row the roll-up would leave as it is is not
+            # rewritten at all — it is revisited every run, and its cost_computed_at
+            # must not move each night for nothing.
             r = usage.rollup_session(conn, sid, billing,
-                                     missing_events=0 if complete == 1 else 1)
+                                     missing_events=0 if complete == 1 else 1,
+                                     skip_kept_legacy=True)
+            if not r:
+                continue
+            # The version the events were priced with; events stored without one leave
+            # the row's version as it was before this roll-up (never NULL, never the
+            # current table's, which priced nothing here).
             conn.execute(
-                "UPDATE sessions SET price_version = (SELECT MAX(price_version) FROM "
-                "usage_events WHERE session_id = ?) WHERE session_id = ? "
-                "AND cost_basis != 'legacy'", (sid, sid))
+                "UPDATE sessions SET price_version = COALESCE((SELECT NULLIF(MAX(price_version), "
+                "'') FROM usage_events WHERE session_id = ?), ?) "
+                "WHERE session_id = ? AND cost_basis != 'legacy'", (sid, version, sid))
             conn.commit()
-            # Counted only when the basis moved: a 'legacy' row that kept its figure
-            # is looked at again every run and is not news.
             done += r.get("cost_basis") != basis
         except Exception as e:  # noqa: BLE001 — one bad row must not end the pass
             conn.rollback()

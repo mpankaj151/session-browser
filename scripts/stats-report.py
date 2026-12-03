@@ -45,9 +45,8 @@ import sbconfig  # noqa: E402
 _TOK = ("COALESCE(input_tokens,0)+COALESCE(output_tokens,0)"
         "+COALESCE(cache_read_tokens,0)+COALESCE(cache_write_tokens,0)")
 # Printed before every dollar amount. "≈" under a flat subscription, where the
-# figure is a list-price equivalent rather than money billed; empty when every
-# enabled CLI is billed with mode = "api" and the numbers are real
-# (sbconfig.cost_is_notional() over the [billing] tables).
+# figure is a list-price equivalent rather than money billed; empty when the flat
+# [billing].mode = "api" and the numbers are real (sbconfig.cost_is_notional()).
 PFX = "≈" if sbconfig.cost_is_notional() else ""
 
 

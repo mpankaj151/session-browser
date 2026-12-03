@@ -359,8 +359,8 @@ def build_report(conn, lo: date, hi: date, label: str,
             "cost_usd": round(cost, 2),
             # True under a flat subscription: the figure is a list-price
             # equivalent, an intensity signal, not money billed. The consumer must
-            # label it accordingly. A total over several CLIs is notional when any
-            # enabled CLI's [billing] table is (sbconfig.cost_is_notional()).
+            # label it accordingly. Follows the flat [billing] mode
+            # (sbconfig.cost_is_notional()).
             "cost_is_notional": sbconfig.cost_is_notional(),
         },
         # Busiest project first; weeks in chronological order (the 'YYYY-Www'

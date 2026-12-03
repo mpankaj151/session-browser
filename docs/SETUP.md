@@ -99,13 +99,14 @@ one CLI, key by key:
 | key | values |
 |---|---|
 | `mode` | `subscription` (flat plan: the figure is a `≈` list-price equivalent, nothing billed per session), `api` (pay per token: the figure is billed), `free` (local or free models: billed $0) |
-| `plan`, `monthly_usd` | the plan's name and monthly price, for display |
+| `plan`, `monthly_usd` | the plan's name and monthly price (a number; `0` when billed per use), for display |
 | `cost_provider` | in `api` mode, where the billed figure comes from: `computed` (tokens at list price from `pricing.json`, the default) or `source` (the cost the CLI recorded itself — OpenCode does, per message) |
 
 With no billing settings at all, OpenCode already shows the cost OpenCode
 recorded: `config.toml.example` ships `[billing.opencode] mode = "api",
-cost_provider = "source"`, and a `config.toml` that has only the flat `[billing]`
-table (or none) keeps it. Every other CLI takes the flat `[billing]` table.
+monthly_usd = 0, cost_provider = "source"`, and a `config.toml` that has only the
+flat `[billing]` table (or none) keeps it. Every other CLI takes the flat
+`[billing]` table. `mode` and `cost_provider` ignore case.
 
 A personal laptop — Claude Code on a subscription, OpenCode on local or free
 models:
@@ -127,6 +128,7 @@ OpenCode, and Codex on a ChatGPT subscription:
 [billing.opencode]
 mode          = "api"
 plan          = "<gateway>"
+monthly_usd   = 0               # no flat fee: billed per use
 cost_provider = "source"
 
 [billing.codex]
@@ -137,8 +139,10 @@ monthly_usd = 30
 
 The nightly cost pass applies a change to every session, including those whose
 transcript the CLI has since deleted (re-billed from their stored usage events).
-An unknown `mode` or `cost_provider` skips that one CLI's cost pass with one error
-line naming the table and the allowed values; its stored figures are kept.
+An unknown `mode` or `cost_provider`, or a plain value where a table belongs
+(`billing = "subscription"`, `[billing] opencode = "free"`), skips the cost pass of
+the CLIs that table governs with one error line naming the table; their stored
+figures are kept.
 
 ## 5. Background jobs on Linux (systemd --user)
 

@@ -122,7 +122,7 @@ archive_dir = "~/claude-reasoning-archive"
 # (api mode only) says where the billed figure comes from: "computed" = tokens
 # at list price from pricing.json (the default), "source" = the cost the CLI
 # recorded itself. An unknown mode or cost_provider skips that CLI's cost pass
-# with one error line.
+# with one error line; mode and cost_provider ignore case.
 [billing]                       # default for any source without its own table
 mode        = "subscription"    # subscription | api | free
 plan        = "Claude Max 5x"
@@ -131,6 +131,7 @@ monthly_usd = 100
 [billing.opencode]
 mode          = "api"
 plan          = ""
+monthly_usd   = 0               # no flat fee: billed per use
 cost_provider = "source"        # OpenCode records its own per-message cost
 
 # [billing.codex]

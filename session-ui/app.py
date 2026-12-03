@@ -190,13 +190,13 @@ def _row_to_dict(row, raw_index: dict | None = None) -> dict:
     # record, as OpenCode is — the cost the CLI recorded. `notional` carries the caveat
     # with the number: under a flat monthly subscription no per-session money is actually
     # billed, so the UI shows the figure prefixed with "≈" as an intensity signal, not a bill.
-    # It is per row: each CLI is billed as its own [billing] table says
-    # (sbconfig.cost_is_notional).
+    # Decided by the flat [billing] mode (sbconfig.cost_is_notional), as it always was;
+    # a per-basis label for each row is the cost display's next step.
     d["cost"] = {
         "usd": d.pop("display_cost", None),
         "input": d.get("input_tokens"), "output": d.get("output_tokens"),
         "cache_read": d.get("cache_read_tokens"), "cache_write": d.get("cache_write_tokens"),
-        "notional": sbconfig.cost_is_notional(d.get("cli_source") or "claude"),
+        "notional": sbconfig.cost_is_notional(),
     }
     return d
 
@@ -1043,7 +1043,7 @@ def api_stats_timeseries():
       * `cost` sums indexer.DISPLAY_COST: the public list-price equivalent, or a
         source-billed session's recorded cost (OpenCode). `notional` in the response says
         whether it is money actually billed — under a flat subscription it is not, and the
-        UI prefixes it with "≈"; it is true when any enabled CLI is notional
+        UI prefixes it with "≈"; it follows the flat [billing] mode
         (sbconfig.cost_is_notional()). `billing` / `billing_by_source`: _billing_payload().
 
     Read-only.

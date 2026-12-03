@@ -29,6 +29,7 @@ defined once in docs/GLOSSARY.md; docs/ARCHITECTURE.md draws the pipeline.
 """
 from __future__ import annotations
 
+import math
 import os
 from pathlib import Path
 from typing import Any
@@ -180,13 +181,79 @@ BILLING_MODES = ("subscription", "api", "free")
 COST_PROVIDERS = ("computed", "source")
 
 
+class BillingConfigError(ValueError):
+    """A [billing] table billing_for() cannot use. `table` names the table at fault —
+    "[billing]" when the flat default is (every CLI without its own value is then
+    affected), "[billing.<cli>]" when only that CLI's table is — so a caller can report
+    one problem once, however many CLIs it touches."""
+
+    def __init__(self, table: str, message: str):
+        super().__init__(message)
+        self.table = table
+
+
+def _word(value):
+    """A mode / cost_provider as written, normalised ("API " -> "api"); non-strings as is."""
+    return value.strip().lower() if isinstance(value, str) else value
+
+
+def _usd(value) -> float | int | None:
+    """monthly_usd as a number: a number stays, a numeric string ("30", "19.99") is
+    converted, anything else (absent, unparseable, a boolean) is None — never a guess."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return value
+    if isinstance(value, str):
+        try:
+            usd = float(value.strip())
+        except ValueError:
+            return None
+        return usd if math.isfinite(usd) else None
+    return None
+
+
+def _billing_table(config: dict | None) -> dict:
+    """The [billing] table ({} when there is none); raises BillingConfigError when
+    `billing` exists but is not a table (e.g. `billing = "subscription"`)."""
+    table = (CONFIG if config is None else config).get("billing", {})
+    if not isinstance(table, dict):
+        raise BillingConfigError("[billing]", f"[billing] must be a table, not {table!r}")
+    return table
+
+
+def _resolve(table: dict, own: dict, source: str | None) -> dict:
+    """The flat [billing] keys overlaid with `own` (the source's table), normalised and
+    validated. `source` None resolves the flat default alone."""
+    out = {"mode": table.get("mode", "subscription"), "plan": table.get("plan", ""),
+           "monthly_usd": table.get("monthly_usd"), "cost_provider": "computed"}
+    out.update({key: own[key] for key in out if key in own})
+    out["mode"], out["cost_provider"] = _word(out["mode"]), _word(out["cost_provider"])
+    out["monthly_usd"] = _usd(out["monthly_usd"])
+    if out["mode"] not in BILLING_MODES:
+        if "mode" in own:
+            table_name, where = f"[billing.{source}]", f"[billing.{source}] mode"
+        else:
+            table_name = where = "[billing]"
+            where += " mode" + (f" (the default for {source})" if source else "")
+        raise BillingConfigError(table_name, f"{where} = {out['mode']!r} is not one of "
+                                             f"{' | '.join(BILLING_MODES)}")
+    if out["cost_provider"] not in COST_PROVIDERS:
+        raise BillingConfigError(
+            f"[billing.{source}]", f"[billing.{source}] cost_provider = "
+            f"{out['cost_provider']!r} is not one of {' | '.join(COST_PROVIDERS)}")
+    return out
+
+
 def billing_for(source: str, config: dict | None = None) -> dict:
     """How `source` (e.g. "claude", "opencode") is billed: exactly
     {"mode", "plan", "monthly_usd", "cost_provider"}.
 
     Starts from the flat `[billing]` keys (mode, plan, monthly_usd) — the default for every
     source without a table of its own — and overlays `[billing.<source>]`. cost_provider
-    defaults to "computed" and is read only from the source's own table.
+    defaults to "computed" and is read only from the source's own table. mode and
+    cost_provider are matched without regard to case or surrounding spaces; monthly_usd
+    is a number (a numeric string is converted) or None.
 
     Resolved over CONFIG, so over the layering load_config() does: a config.toml that has
     only the old flat `[billing]` table (or none at all) still inherits the example's
@@ -194,26 +261,18 @@ def billing_for(source: str, config: dict | None = None) -> dict:
     override does not name is kept; and a user's own `[billing.opencode]` overrides only
     the keys it sets. `config` replaces CONFIG — for the tests.
 
-    Raises ValueError naming the source and the allowed values for a mode outside
-    BILLING_MODES or a cost provider outside COST_PROVIDERS. Called per use, never at
-    import, so a bad table fails the one source's cost pass and nothing else.
+    Raises BillingConfigError (a ValueError) naming the source and the allowed values for
+    a mode outside BILLING_MODES or a cost provider outside COST_PROVIDERS, and when
+    `billing` or `billing.<source>` exists but is not a table — a malformed table is
+    never read as an empty one, which would silently drop OpenCode's own billing. Called
+    per use, never at import, so a bad table fails only the cost passes it governs.
     """
-    table = (CONFIG if config is None else config).get("billing")
-    table = table if isinstance(table, dict) else {}
-    own = table.get(source)
-    own = own if isinstance(own, dict) else {}
-    out = {"mode": table.get("mode", "subscription"), "plan": table.get("plan", ""),
-           "monthly_usd": table.get("monthly_usd"), "cost_provider": "computed"}
-    out.update({key: own[key] for key in out if key in own})
-    if out["mode"] not in BILLING_MODES:
-        where = (f"[billing.{source}] mode" if "mode" in own
-                 else f"[billing] mode (the default for {source})")
-        raise ValueError(f"{where} = {out['mode']!r} is not one of "
-                         f"{' | '.join(BILLING_MODES)}")
-    if out["cost_provider"] not in COST_PROVIDERS:
-        raise ValueError(f"[billing.{source}] cost_provider = {out['cost_provider']!r} is not "
-                         f"one of {' | '.join(COST_PROVIDERS)}")
-    return out
+    table = _billing_table(config)
+    own = table.get(source, {})
+    if not isinstance(own, dict):
+        raise BillingConfigError(f"[billing.{source}]",
+                                 f"[billing.{source}] must be a table, not {own!r}")
+    return _resolve(table, own, source)
 
 
 def billing_shown(source: str) -> dict:
@@ -227,17 +286,18 @@ def billing_shown(source: str) -> dict:
                 "error": str(e)}
 
 
-def cost_is_notional(source: str | None = None) -> bool:
-    """Is the dollar figure shown for `source` a list-price equivalent rather than money
-    actually billed? True unless the source's mode is "api".
+def cost_is_notional() -> bool:
+    """Is the dollar figure shown a list-price equivalent rather than money actually
+    billed? Decided, for every session row and every total, by the flat `[billing]` mode
+    alone (True unless it is "api") — as before per-source billing existed: a per-row,
+    per-basis label is the cost display's job, not this flag's. A flat table that cannot
+    be read counts as notional: a figure that cannot be confirmed as billed is never
+    presented as billed. Never raises."""
+    try:
+        return _resolve(_billing_table(None), {}, None)["mode"] != "api"
+    except ValueError:
+        return True
 
-    With no source: a total over every enabled source, notional when any of them is — so
-    a config with only the flat `[billing]` table answers exactly as that table's mode
-    did. A billing table billing_for() rejects counts as notional: a figure that cannot
-    be confirmed as billed is never presented as billed.
-    """
-    names = [source] if source else enabled_sources()
-    return not names or any(billing_shown(name)["mode"] != "api" for name in names)
 
 # Per-model prices, committed with the repo rather than configured: they are facts about
 # the vendors, not a user preference.

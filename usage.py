@@ -210,7 +210,7 @@ def _round(usd: float | None) -> float | None:
 
 
 def rollup_session(conn, session_id: str, billing: dict, missing_events: int = 0, *,
-                   empty_is_zero: bool = False) -> dict:
+                   empty_is_zero: bool = False, skip_kept_legacy: bool = False) -> dict:
     """Recompute `session_id`'s figures from its stored usage events and write them onto
     its `sessions` row. Returns the values written ({} when it has no events).
 
@@ -250,13 +250,18 @@ def rollup_session(conn, session_id: str, billing: dict, missing_events: int = 0
     priced (cost_usd would be NULL) on a row still labelled 'legacy', its cost_usd,
     cost_basis, cost_complete, cost_billed_usd and price_version are kept as they are:
     a NULL is no better a figure than the old one, and no row may lose a value it had.
-    The exception is source billing (api / source) with any event carrying a recorded
-    cost (source_usd): that recorded cost is the billed figure, so the row takes it and
-    basis 'source' even though nothing was list-priced. Its tokens, models,
+    The exception is source billing (api / source) with a WHOLE recorded cost — at least
+    one event carries source_usd, every event with tokens does, and no event is missing
+    (`missing_events` 0): that recorded sum is the billed figure, so the row takes it
+    and basis 'source' even though nothing was list-priced. A partial recorded sum never
+    replaces a legacy figure. Its tokens, models,
     premium_requests and cost_computed_at are still written. Likewise models_used and
     model_used are kept when no event names a model; the returned dict then holds the
     kept values, so it always matches the row. Returns {} as well when there is no
-    `sessions` row to write to. Does not commit.
+    `sessions` row to write to — and, with `skip_kept_legacy`, when the row is 'legacy'
+    and would keep its figure: nothing is written then, not even cost_computed_at (the
+    relabel pass in scripts/compute-costs.py, which revisits such rows every run). Does
+    not commit.
     """
     import costs   # here, not at the top: costs imports this module for UsageEvent
 
@@ -322,10 +327,16 @@ def rollup_session(conn, session_id: str, billing: dict, missing_events: int = 0
         "cost_billed_usd": billed, "cost_basis": basis,
     }
     # :keep_legacy is 1 when there is no new figure to offer — nothing was list-priced
-    # and, under source billing, no event recorded a cost either; a row still labelled
-    # 'legacy' then keeps each cost column's stored value (the five are written, or kept,
-    # together).
-    keep_legacy = cost_usd is None and not (basis == "source" and billed is not None)
+    # and, under source billing, the recorded sum is absent or partial; a row still
+    # labelled 'legacy' then keeps each cost column's stored value (the five are written,
+    # or kept, together).
+    whole_source = (basis == "source" and billed is not None and not partial_source
+                    and not missing_events)
+    keep_legacy = cost_usd is None and not whole_source
+    if skip_kept_legacy and keep_legacy and (conn.execute(
+            "SELECT cost_basis FROM sessions WHERE session_id = ?",
+            (session_id,)).fetchone() or (None,))[0] == "legacy":
+        return {}
     cost_cols = ("cost_usd", "cost_complete", "price_version", "cost_billed_usd", "cost_basis")
     keep = ("CASE WHEN :keep_legacy AND cost_basis = 'legacy' "
             "THEN {col} ELSE :{col} END")
