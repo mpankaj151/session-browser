@@ -4631,9 +4631,11 @@ def test_usage_per_day_attributes_by_event_date():
     v2 = d
     assert v2["per_day"] == [
         {"day": "2026-11-01", "sessions": 1, "work_tokens": 10, "cache_read_tokens": 0,
-         "list_usd": 5.0, "billed_usd": 5.0, "unpriced_events": 0, "unbilled_events": 0},
+         "list_usd": 5.0, "billed_usd": 5.0, "unpriced_events": 0, "unbilled_events": 0,
+         "partial_sessions": 0, "billed_partial_sessions": 0, "unbilled_reason": None},
         {"day": "2026-11-03", "sessions": 1, "work_tokens": 20, "cache_read_tokens": 0,
-         "list_usd": 7.0, "billed_usd": 7.0, "unpriced_events": 0, "unbilled_events": 0}], v2["per_day"]
+         "list_usd": 7.0, "billed_usd": 7.0, "unpriced_events": 0, "unbilled_events": 0,
+         "partial_sessions": 0, "billed_partial_sessions": 0, "unbilled_reason": None}], v2["per_day"]
     # The undated event is in every total, never in a day.
     assert v2["by_model"][0]["list_usd"] == 13.0 and v2["by_model"][0]["work_tokens"] == 35, v2
     print("  ok  usage v2: per_day follows each event's date, not the session's last activity")
@@ -5930,7 +5932,7 @@ console.log(JSON.stringify(out));""", {"months": {"clean": clean, "part": part},
     db, _ = _this_month_db()
     out = _run_script("stats-report", db, _OLD_FLAT).stdout
     assert _stats_columns(out, "this month") == ("≥ $50.00", "$2.50"), out
-    assert "≥ list value: 1 session(s) this month have usage that could not be priced" in out, out
+    assert "  ≥ 1 session(s) this month have usage that could not be priced." in out, out
     # A clean month: exact figures, no mark, no note.
     clean = _usage_db([("c1", "claude", "2026-06-01T10:00:00.000Z", "a")],
                       [_ue("c-e", "c1", "claude", datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -6309,6 +6311,117 @@ renderStats().then(() => console.log(JSON.stringify(view.innerHTML)));""",
                   {**usage, "month": _month([], list_usd=5.0)})
     assert "could not be priced" not in _strip_tags(clean), clean
     print("  ok  lower-bound note: a visible line under the headline, not only a tooltip")
+
+
+
+# --- Task 10, fix round 3 ---
+_COMPUTED_CLAUDE = _OLD_FLAT + '[billing.claude]\nmode = "api"\n'
+
+
+def _row_cells_spa(usage: dict) -> dict:
+    """{project or source: (list text, billed text)} as the SPA's rows print them."""
+    got = _node("console.log(JSON.stringify({p: DATA.by_project.map(r => [r.project, rowListText(r), rowBilledText(r)]),"
+                " s: DATA.by_source.map(r => [r.source, rowListText(r), rowBilledText(r)])}));", usage)
+    if got is None:
+        return None
+    return {k: (a, b) for k, a, b in got["p"] + got["s"]}
+
+
+def test_row_billed_cell_says_why_it_is_missing():
+    """Under api/computed a metered row with no list price is 'unpriced' (the CLI's
+    recording is irrelevant); under api/source it is 'not recorded'; a row mixing both
+    is 'incomplete'. The SPA and sb stats print the same words."""
+    db = _usage_db(
+        [("c1", "claude", "2026-11-12T18:00:00.000Z", "pc"),
+         ("o1", "opencode", "2026-11-12T18:00:00.000Z", "ps"),
+         ("c2", "claude", "2026-11-12T18:00:00.000Z", "pm"),
+         ("o2", "opencode", "2026-11-12T18:00:00.000Z", "pm")],
+        [_ue("c1-e", "c1", "claude", "2026-11-12T10:00:00Z", model="gpt-9-max", output_tokens=5),
+         _ue("o1-e", "o1", "opencode", "2026-11-12T10:00:00Z", model="portkey/glm-5.1", output_tokens=5),
+         _ue("c2-e", "c2", "claude", "2026-11-12T10:00:00Z", model="gpt-9-max", output_tokens=5),
+         _ue("o2-e", "o2", "opencode", "2026-11-12T10:00:00Z", model="gpt-9-max", output_tokens=5)],
+        rollup={"claude": sbconfig.billing_for("claude", _cfg(_COMPUTED_CLAUDE))})
+    d = _usage_get(db, billing=_COMPUTED_CLAUDE)
+    proj = {r["project"]: r for r in d["by_project"]}
+    assert {k: (proj[k]["billed_usd"], proj[k]["unbilled_reason"]) for k in ("pc", "ps", "pm")} == {
+        "pc": (None, "unpriced"), "ps": (None, "not recorded"), "pm": (None, "incomplete")}, proj
+    src = {r["source"]: r["unbilled_reason"] for r in d["by_source"]}
+    assert src == {"claude": "unpriced", "opencode": "not recorded"}, src
+    model = {r["model"]: r["unbilled_reason"] for r in d["by_model"]}
+    assert model == {"gpt-9-max": "incomplete", "portkey/glm-5.1": "not recorded"}, model
+    cells = _row_cells_spa(d)
+    if cells is not None:
+        assert {k: cells[k][1] for k in ("pc", "ps", "pm", "claude", "opencode")} == {
+            "pc": "unpriced", "ps": "not recorded", "pm": "incomplete", "claude": "unpriced",
+            "opencode": "not recorded"}, cells
+    out = _run_script("stats-report", db, _COMPUTED_CLAUDE).stdout
+    for section, end, name, want in (("By project", None, "pc", "unpriced"),
+                                     ("By project", None, "ps", "not recorded"),
+                                     ("By project", None, "pm", "incomplete"),
+                                     ("By CLI", "By project", "claude", "unpriced"),
+                                     ("By CLI", "By project", "opencode", "not recorded"),
+                                     ("By model", "By CLI", "gpt-9-max", "incomplete")):
+        part = out[out.index(section):out.index(end) if end else None]
+        assert _stats_columns(part, name)[1] == want, (name, part)
+    print("  ok  row billed cell: unpriced (computed) / not recorded (source) / incomplete (both)")
+
+
+def test_row_markers_count_missing_events_and_tiered_aggregates():
+    """A row whose only gap is a session with missing events, or an aggregate event on a
+    model priced by prompt-size tier, is a lower bound like the periods are; a clean row
+    is exact. The billed figure of a source-billed session with missing events too."""
+    db = _usage_db(
+        [("m1", "claude", "2026-11-12T18:00:00.000Z", "pmiss"),
+         ("k1", "claude", "2026-11-12T18:00:00.000Z", "pclean"),
+         ("t1", "copilot", "2026-11-12T18:00:00.000Z", "ptier"),
+         ("o1", "opencode", "2026-11-12T18:00:00.000Z", "pocmiss")],
+        [_ue("m1-e", "m1", "claude", "2026-11-12T10:00:00Z", list_usd=10.0, output_tokens=5),
+         _ue("k1-e", "k1", "claude", "2026-11-12T10:00:00Z", list_usd=3.0, output_tokens=5),
+         _ue("t1-e", "t1", "copilot", "2026-11-12T10:00:00Z", model="gpt-5.4", list_usd=4.5,
+             input_tokens=1_200_000, is_aggregate=True),
+         _ue("o1-e", "o1", "opencode", "2026-11-12T10:00:00Z", model="portkey/glm-5.1",
+             source_usd=0.5, output_tokens=5)])
+    c = sqlite3.connect(db)
+    c.execute("UPDATE sessions SET missing_events = 1, cost_complete = 0, billed_complete = 0 "
+              "WHERE session_id IN ('m1', 'o1')")
+    c.commit()
+    c.close()
+    assert costs.has_prompt_tiers("gpt-5.4", "2026-11-12"), "fixture needs a tiered model"
+    d = _usage_get(db)
+    proj = {r["project"]: r for r in d["by_project"]}
+    assert {k: (proj[k]["partial_sessions"], proj[k]["billed_partial_sessions"]) for k in proj} == {
+        "pmiss": (1, 0), "pclean": (0, 0), "ptier": (1, 0), "pocmiss": (1, 1)}, proj
+    cells = _row_cells_spa(d)
+    if cells is not None:
+        assert cells["pmiss"] == ("≥ $10.00", "—") and cells["pclean"] == ("$3.00", "—"), cells
+        assert cells["ptier"][0] == "≥ $4.50" and cells["pocmiss"] == ("unpriced", "≥ $0.50"), cells
+    out = _run_script("stats-report", db, _OLD_FLAT).stdout
+    part = out[out.index("By project"):]
+    assert _stats_columns(part, "pmiss") == ("≥ $10.00", "—"), part
+    assert _stats_columns(part, "pclean") == ("$3.00", "—"), part
+    assert _stats_columns(part, "ptier") == ("≥ $4.50", "—"), part
+    assert _stats_columns(part, "pocmiss") == ("unpriced", "≥ $0.50"), part
+    print("  ok  row markers: missing events and tiered aggregates make a row a lower bound")
+
+
+def test_bound_notes_read_the_same_on_both_surfaces():
+    m = _month([], list_usd=5.0, billed_usd=1.0, incomplete_sessions=2,
+               billed_incomplete_sessions=1)
+    py = usage_report.bound_notes(m)
+    assert py == ["2 session(s) this month have usage that could not be priced.",
+                  "1 session(s) this month have a billed figure that is incomplete."], py
+    js = _node("console.log(JSON.stringify(boundNotes(DATA)));", m)
+    if js is not None:
+        assert [_strip_tags(x) for x in js] == py, (js, py)
+    assert usage_report.bound_notes(_month([], list_usd=5.0)) == []
+    # sb stats prints exactly those sentences for this month.
+    db, _ = _this_month_db()
+    out = _run_script("stats-report", db, _OLD_FLAT).stdout
+    month = _usage_get(db, now=datetime.now(timezone.utc).isoformat())["month"]
+    for note in usage_report.bound_notes(month):
+        assert f"  ≥ {note}" in out, (note, out)
+    assert "≥ billed figure:" not in out and "≥ list value:" not in out, out
+    print("  ok  lower-bound notes: one wording, in the Usage tab and in sb stats")
 
 
 if __name__ == "__main__":

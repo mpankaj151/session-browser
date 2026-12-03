@@ -69,14 +69,17 @@ def _usd(v, lower: bool = False) -> str:
 
 
 def _row_money(r: dict) -> tuple[str, str]:
-    """(list, billed) columns of a By model / CLI / project row: "≥ $X" when part of the
-    row's usage has no list price / no known metered amount; "unpriced" when it has
-    tokens and no priced event at all; "not recorded" when metered usage has no amount."""
+    """(list, billed) columns of a By model / CLI / project row, as the SPA's rowListText
+    and rowBilledText print them: "≥ $X" when a session in the row makes the figure a
+    lower bound (partial_sessions / billed_partial_sessions); "unpriced" when the row has
+    tokens and no priced event at all; a billed figure with no amount names why
+    (unbilled_reason: "unpriced", "not recorded" or "incomplete")."""
     tokens = (r["work_tokens"] or 0) + (r["cache_read_tokens"] or 0)
     lst = ("unpriced" if r["list_usd"] is None and tokens and r["unpriced_events"]
-           else _usd(r["list_usd"], r["unpriced_events"] > 0))
-    billed = ("not recorded" if r["billed_usd"] is None and r["unbilled_events"]
-              else _usd(r["billed_usd"], r["unbilled_events"] > 0))
+           else _usd(r["list_usd"], r["partial_sessions"] > 0))
+    billed = ((r["unbilled_reason"] or "not recorded")
+              if r["billed_usd"] is None and r["unbilled_events"]
+              else _usd(r["billed_usd"], r["billed_partial_sessions"] > 0))
     return lst, billed
 
 
@@ -178,10 +181,9 @@ def main() -> None:
     for label, w in windows:
         print(_window_line(label, w))
     # "≥" means a lower bound; say how many sessions make this month's figures one.
-    for n, what in ((month["incomplete_sessions"], "list value"),
-                    (month["billed_incomplete_sessions"], "billed figure")):
-        if n:
-            print(f"  ≥ {what}: {n} session(s) this month have usage that could not be priced")
+    # The same sentences as the Usage tab's notes (usage_report.bound_notes).
+    for note in usage_report.bound_notes(month):
+        print(f"  ≥ {note}")
     if any(w["incomplete_sessions"] or w["billed_incomplete_sessions"] for _, w in windows) \
             and not (month["incomplete_sessions"] or month["billed_incomplete_sessions"]):
         print("  ≥ marks a lower bound: some sessions in that window have usage that could "

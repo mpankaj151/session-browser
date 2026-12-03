@@ -1000,8 +1000,8 @@ function barRows(rows, keyName, billed){
         <div class="h-4 bg-indigo-500/70" style="width:${pct}%"></div>
       </div>
       <div class="w-16 text-right font-mono" title="${esc(tokTip(r.work_tokens))} of work + ${esc(tokTip(r.cache_read_tokens))} read from cache">${humanTokens(r.work_tokens)}</div>
-      <div class="w-16 text-right font-mono text-slate-500 dark:text-slate-400" title="Value at API list price${r.unpriced_events>0 ? ` — leaves out ${esc(r.unpriced_events)} event(s) with no list price` : ''}">${esc(rowListText(r))}</div>
-      ${billed ? `<div class="w-16 text-right font-mono text-amber-500" title="Billed${r.unbilled_events>0 ? ` — leaves out ${esc(r.unbilled_events)} metered event(s) with no known amount` : ''}">${esc(rowBilledText(r))}</div>` : ''}
+      <div class="w-16 text-right font-mono text-slate-500 dark:text-slate-400" title="Value at API list price${r.partial_sessions>0 ? ` — a lower bound: ${esc(r.partial_sessions)} session(s) here have usage that could not be priced` : ''}">${esc(rowListText(r))}</div>
+      ${billed ? `<div class="w-16 text-right font-mono text-amber-500" title="Billed${r.billed_partial_sessions>0 ? ` — a lower bound: ${esc(r.billed_partial_sessions)} session(s) here have a billed figure that is incomplete` : ''}">${esc(rowBilledText(r))}</div>` : ''}
     </div>`;
   }).join('');
 }
@@ -1012,18 +1012,22 @@ function barRows(rows, keyName, billed){
 function lowerBound(text, n){
   return n>0 ? `<span title="${esc(n)} session(s) this month have usage that could not be priced">≥ ${esc(text)}</span>` : esc(text);
 }
-// A breakdown row's list / billed figure as plain text: "≥ $X" when part of the row's
-// usage has no list price (unpriced_events) / no known metered amount (unbilled_events),
-// "unpriced" when it has tokens but no priced event at all, "not recorded" when its
-// metered usage has no amount, "—" when there is simply no such figure.
+// A breakdown row's list / billed figure as plain text, by the row's own counts (the
+// same rule as the periods): "≥ $X" when a session in the row has usage that makes the
+// figure a lower bound (partial_sessions / billed_partial_sessions: an unpriced event, an
+// aggregate on a prompt-tiered model, missing events); "unpriced" when it has tokens but
+// no priced event at all; for a billed figure with no amount, the reason the row carries
+// ("unpriced" under computed billing, "not recorded" under the CLI's own record,
+// "incomplete" for both); "—" when there is simply no such figure. scripts/stats-report.py
+// _row_money() prints the same.
 function rowListText(r){
   const tokens = (r.work_tokens||0)+(r.cache_read_tokens||0);
   if(r.list_usd==null) return tokens>0 && r.unpriced_events>0 ? 'unpriced' : usd(null);
-  return (r.unpriced_events>0 ? '≥ ' : '') + usd(r.list_usd);
+  return (r.partial_sessions>0 ? '≥ ' : '') + usd(r.list_usd);
 }
 function rowBilledText(r){
-  if(r.billed_usd==null) return r.unbilled_events>0 ? 'not recorded' : usd(null);
-  return (r.unbilled_events>0 ? '≥ ' : '') + usd(r.billed_usd);
+  if(r.billed_usd==null) return r.unbilled_events>0 ? (r.unbilled_reason || 'not recorded') : usd(null);
+  return (r.billed_partial_sessions>0 ? '≥ ' : '') + usd(r.billed_usd);
 }
 // How many times its fee a subscription's work would have cost at list price: "1.7×",
 // "<0.1×" for a sliver above zero.

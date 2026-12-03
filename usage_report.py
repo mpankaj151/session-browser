@@ -91,20 +91,41 @@ def _fold(rows, key, billing: dict) -> dict:
     """Merge _V2_GROUPS rows into one total per key(row): sessions = the distinct
     sessions among them; token counts added; list_usd summed over the rows that have one
     (None when none does); billed_usd the sum of each row's _billed_part under its
-    source's billing (None when nothing contributes); premium_requests likewise;
-    unpriced_events (events with tokens and no list price — the list figure leaves them
-    out) and unbilled_events (metered events with no known amount — the billed figure
-    leaves them out) counted."""
+    source's billing (None when nothing contributes); premium_requests likewise. And
+    what a screen needs to say how far each figure can be trusted:
+      unpriced_events          events with tokens and no list price (list_usd leaves
+                               them out)
+      unbilled_events          metered events with no known amount (billed_usd leaves
+                               them out)
+      partial_sessions         sessions whose list figure in this row is a lower bound:
+                               an unpriced event, an aggregate event on a prompt-tiered
+                               model, or events missing (_flags — the periods' rule)
+      billed_partial_sessions  the same for the billed figure (per-use billing only)
+      unbilled_reason          why metered usage has no amount: "unpriced" (a
+                               cost_provider "computed" source — the model has no list
+                               price), "not recorded" ("source" — the CLI recorded
+                               none), "incomplete" (both), None (no such event)"""
+    flags = _flags(rows, billing)
     out: dict = {}
     for r in rows:
         acc = out.setdefault(key(r), {
             "sessions": set(), "work_tokens": 0, "cache_read_tokens": 0, "list_usd": None,
-            "billed_usd": None, "premium_requests": None, "unpriced": 0, "unbilled": 0})
+            "billed_usd": None, "premium_requests": None, "unpriced": 0, "unbilled": 0,
+            "lp": set(), "bp": set(), "why": set()})
         acc["sessions"].add(r["session_id"])
         acc["work_tokens"] += r["work_tokens"] or 0
         acc["cache_read_tokens"] += r["cache_read_tokens"] or 0
         acc["unpriced"] += r["unpriced"] or 0
-        acc["unbilled"] += _unbilled(billing.get(r["source"]), r)
+        b = billing.get(r["source"])
+        n = _unbilled(b, r)
+        acc["unbilled"] += n
+        if n:
+            acc["why"].add("unpriced" if b["cost_provider"] == "computed" else "not recorded")
+        lp, bp = flags[id(r)]
+        if lp:
+            acc["lp"].add(r["session_id"])
+        if bp:
+            acc["bp"].add(r["session_id"])
         for col, val in (("list_usd", r["list_usd"]), ("premium_requests", r["premium_requests"]),
                          ("billed_usd", _billed_part(billing.get(r["source"]), r["list_usd"],
                                                      r["source_usd"]))):
@@ -114,6 +135,10 @@ def _fold(rows, key, billing: dict) -> dict:
         acc["sessions"] = len(acc["sessions"])
         acc["list_usd"], acc["billed_usd"] = _money(acc["list_usd"]), _money(acc["billed_usd"])
         acc["unpriced_events"], acc["unbilled_events"] = acc["unpriced"], acc["unbilled"]
+        acc["partial_sessions"], acc["billed_partial_sessions"] = len(acc["lp"]), len(acc["bp"])
+        why = acc["why"]
+        acc["unbilled_reason"] = (None if not why else "incomplete" if len(why) > 1
+                                  else next(iter(why)))
     return out
 
 
@@ -125,7 +150,8 @@ def _by_cost(item):
 
 
 _ROW_KEYS = ("sessions", "work_tokens", "cache_read_tokens", "list_usd", "billed_usd",
-             "unpriced_events", "unbilled_events")
+             "unpriced_events", "unbilled_events", "partial_sessions",
+             "billed_partial_sessions", "unbilled_reason")
 
 
 def _counted(pairs: dict) -> list:
@@ -163,18 +189,11 @@ def _unattributed(r, flag: str) -> bool:
     return r[flag] == 0
 
 
-def _partial(rows, billing: dict) -> tuple:
-    """(list_partial, billed_partial): the session ids, among `rows`, whose list value /
-    billed figure is partial BECAUSE OF THESE ROWS — so a period is marked by its own
-    usage, not by an unpriced event in another month:
-      list    an event with tokens and no list price; an aggregate event (one total over
-              many requests) on a model priced by prompt-size tier that day, which can
-              only be priced as a lower bound; or a session with events missing
-              (_unattributed — no event carries that, so the session decides)
-      billed  only under per-use (api) billing: a metered event with no known amount
-              (_unbilled); under "computed", the aggregate-on-a-tier case too; or the
-              session's missing events
-    """
+def _flags(rows, billing: dict) -> dict:
+    """{id(row): (list_partial, billed_partial)} for each _V2_GROUPS row: does this row's
+    usage make the list value / billed figure of whatever contains it a lower bound? The
+    rule is _partial's, applied row by row, so a period, a model, a project and a CLI are
+    all judged by the same evidence."""
     pricing = costs.load_pricing()
     tiered: dict = {}
 
@@ -185,15 +204,45 @@ def _partial(rows, billing: dict) -> tuple:
         if k not in tiered:
             tiered[k] = costs.has_prompt_tiers(r["model"], r["day"] or "", pricing)
         return tiered[k]
-    lst, billed = set(), set()
+    out = {}
     for r in rows:
-        if (r["unpriced"] or 0) > 0 or on_tier(r) or _unattributed(r, "cost_complete"):
-            lst.add(r["session_id"])
         b = billing.get(r["source"])
-        if b is not None and b["mode"] == "api" and (
-                _unbilled(b, r) > 0 or (b["cost_provider"] == "computed" and on_tier(r))
-                or _unattributed(r, "billed_complete")):
-            billed.add(r["session_id"])
+        lp = (r["unpriced"] or 0) > 0 or on_tier(r) or _unattributed(r, "cost_complete")
+        bp = b is not None and b["mode"] == "api" and (
+            _unbilled(b, r) > 0 or (b["cost_provider"] == "computed" and on_tier(r))
+            or _unattributed(r, "billed_complete"))
+        out[id(r)] = (lp, bp)
+    return out
+
+
+def bound_notes(month: dict) -> list:
+    """The sentences that explain a month's "≥" marks — one per partial figure, none for
+    a clean month. The SPA's boundNotes() prints the same words; so does `sb stats`."""
+    out = []
+    if month.get("incomplete_sessions"):
+        out.append(f"{month['incomplete_sessions']} session(s) this month have usage that "
+                   "could not be priced.")
+    if month.get("billed_incomplete_sessions"):
+        out.append(f"{month['billed_incomplete_sessions']} session(s) this month have a "
+                   "billed figure that is incomplete.")
+    return out
+
+
+def _partial(rows, billing: dict) -> tuple:
+    """(list_partial, billed_partial): the session ids, among `rows`, whose list value /
+    billed figure is partial BECAUSE OF THESE ROWS — so a period is marked by its own
+    usage, not by an unpriced event in another month (_flags decides each row):
+      list    an event with tokens and no list price; an aggregate event (one total over
+              many requests) on a model priced by prompt-size tier that day, which can
+              only be priced as a lower bound; or a session with events missing
+              (_unattributed — no event carries that, so the session decides)
+      billed  only under per-use (api) billing: a metered event with no known amount
+              (_unbilled); under "computed", the aggregate-on-a-tier case too; or the
+              session's missing events
+    """
+    flags = _flags(rows, billing)
+    lst = {r["session_id"] for r in rows if flags[id(r)][0]}
+    billed = {r["session_id"] for r in rows if flags[id(r)][1]}
     return lst, billed
 
 
