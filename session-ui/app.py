@@ -190,15 +190,36 @@ def _row_to_dict(row, raw_index: dict | None = None) -> dict:
     # record, as OpenCode is — the cost the CLI recorded. `notional` carries the caveat
     # with the number: under a flat monthly subscription no per-session money is actually
     # billed, so the UI shows the figure prefixed with "≈" as an intensity signal, not a bill.
-    # Decided by the flat [billing] mode (sbconfig.cost_is_notional), as it always was;
-    # a per-basis label for each row is the cost display's next step.
+    # Decided by the flat [billing] mode (sbconfig.cost_is_notional), as it always was.
+    #
+    # Beside those two legacy keys (`usd`, `notional` — the SPA reads them until the cost
+    # display is rewritten) sit the per-row figures and labels of the cost accounting:
+    #   list_usd         cost_usd: the value at public list price (NULL: nothing priced)
+    #   billed_usd       cost_billed_usd: money actually metered (NULL under a subscription)
+    #   basis            cost_basis: 'list-price' | 'source' | 'subscription' | 'free' |
+    #                    'legacy', or NULL when never priced
+    #   complete         cost_complete as a boolean: is list_usd whole?
+    #   billed_complete  billed_complete as a boolean: is billed_usd whole? (NULL under a
+    #                    subscription, and when never priced)
+    #   cache_write_1h   the 1-hour share of cache_write (which counts all cache writes)
+    #   premium_requests Copilot's premium-request count; NULL for every other CLI
+    #   price_version    the pricing.json version the row was priced with
     d["cost"] = {
-        "usd": d.pop("display_cost", None),
+        "list_usd": d.get("cost_usd"), "billed_usd": d.get("cost_billed_usd"),
+        "basis": d.get("cost_basis"), "complete": _flag(d.get("cost_complete")),
+        "billed_complete": _flag(d.get("billed_complete")),
         "input": d.get("input_tokens"), "output": d.get("output_tokens"),
         "cache_read": d.get("cache_read_tokens"), "cache_write": d.get("cache_write_tokens"),
-        "notional": sbconfig.cost_is_notional(),
+        "cache_write_1h": d.get("cache_write_1h_tokens"),
+        "premium_requests": d.get("premium_requests"), "price_version": d.get("price_version"),
+        "usd": d.pop("display_cost", None), "notional": sbconfig.cost_is_notional(),
     }
     return d
+
+
+def _flag(value) -> bool | None:
+    """A 0/1 completeness column as a JSON boolean; NULL (unknown) stays None."""
+    return None if value is None else bool(value)
 
 
 def _billing_payload() -> dict:
@@ -654,6 +675,12 @@ def _build_context(conn, sid: str) -> tuple[str, str] | None:
     reasoning = list(reversed(reasoning))
 
     cost = d.get("cost", {})
+    # The figure printed is cost["usd"] (indexer.DISPLAY_COST): the recorded, billed figure
+    # for a 'source' row that has one, else the list figure. Each is judged by its own
+    # completeness flag, and a figure known to be partial is printed as a lower bound
+    # ("≥") instead of "≈" — never as an exact amount.
+    shows_billed = cost.get("basis") == "source" and cost.get("billed_usd") is not None
+    partial = cost.get("billed_complete" if shows_billed else "complete") is False
     # Total tokens = everything the session sent and received, including the cached parts.
     # `or 0` per column, not one SUM: a single NULL column would otherwise zero the lot.
     tot = sum(int(cost.get(k) or 0) for k in ("input", "output", "cache_read", "cache_write"))
@@ -670,7 +697,7 @@ def _build_context(conn, sid: str) -> tuple[str, str] | None:
         f"- **Session:** `{sid}`  ·  **Source:** {d['cli_source']}  ·  **Model:** {d.get('model_used') or '—'}",
         f"- **Project:** {d.get('folder_name')}  ·  **cwd:** `{d.get('cwd') or ''}`",
         f"- **Activity:** {d.get('start_time','')} → {d.get('last_activity','')}  ·  {d.get('turn_count',0)} turns",
-        f"- **Usage:** {tot:,} tokens" + (f"  ·  ≈${cost['usd']:.2f} (API list-price equiv)" if cost.get('usd') is not None else ""),
+        f"- **Usage:** {tot:,} tokens" + (f"  ·  {'≥' if partial else '≈'}${cost['usd']:.2f} (API list-price equiv)" if cost.get('usd') is not None else ""),
         f"- **Resume this session:** {resume}",
         "",
         "## Goal",
@@ -1025,6 +1052,238 @@ def api_reasoning(sid: str):
                     "title": row["title"] or row["first_message"]})
 
 
+def _now():
+    """The current time, UTC. A module function so the tests can pin "this month"."""
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc)
+
+
+# One row per (event day, event model, session) — the single pass over usage_events every
+# `v2` figure is folded from (see _usage_v2). Grouped first and only then joined to
+# `sessions`, so the join probes a few hundred groups rather than every event. day is substr(ts, 1, 10): '' or NULL for an undated event. work_tokens is the
+# work a model did — fresh input, output, and cache writes of both lifetimes; cache reads
+# are a separate number, because they dwarf the rest and cost a tenth as much. `unpriced`
+# counts events with tokens and no list price; `zero_source` events with tokens whose
+# recorded cost is exactly 0. SUM() of nothing but NULLs is NULL: "no figure", never 0.
+_HAS_TOKENS = ("input_tokens + output_tokens + cache_read_tokens "
+               "+ cache_write_5m_tokens + cache_write_1h_tokens > 0")
+_V2_GROUPS = (
+    "SELECT g.*, s.cli_source AS source, "
+    "COALESCE(NULLIF(s.folder_name, ''), '—') AS project FROM ("
+    "  SELECT session_id, substr(ts, 1, 10) AS day, "
+    "  COALESCE(NULLIF(model, ''), 'unknown') AS model, "
+    "  SUM(input_tokens + output_tokens + cache_write_5m_tokens + cache_write_1h_tokens) "
+    "    AS work_tokens, "
+    "  SUM(cache_read_tokens) AS cache_read_tokens, SUM(list_usd) AS list_usd, "
+    "  SUM(source_usd) AS source_usd, SUM(premium_requests) AS premium_requests, "
+    f"  SUM(list_usd IS NULL AND {_HAS_TOKENS}) AS unpriced, "
+    f"  SUM(source_usd = 0 AND {_HAS_TOKENS}) AS zero_source "
+    "  FROM usage_events GROUP BY day, model, session_id) g "
+    f"JOIN sessions s ON s.session_id = g.session_id WHERE {indexer.VISIBLE}")
+
+
+def _money(usd):
+    """A USD sum rounded as each event is (usage._round): float noise from adding many
+    events never shows as a stray last digit. None stays None."""
+    return None if usd is None else round(usd, 6)
+
+
+def _billed_part(billing: dict | None, list_usd, source_usd):
+    """What one source's events add to a billed figure (the table in _usage_v2):
+    list_usd under api/computed, source_usd under api/source, 0.0 under free, and None —
+    nothing, not zero — under a subscription or a billing that could not be read."""
+    if billing is None:
+        return None
+    if billing["mode"] == "free":
+        return 0.0
+    if billing["mode"] == "api":
+        return list_usd if billing["cost_provider"] == "computed" else source_usd
+    return None
+
+
+def _fold(rows, key, billing: dict) -> dict:
+    """Merge _V2_GROUPS rows into one total per key(row): sessions = the distinct
+    sessions among them; token counts added; list_usd summed over the rows that have one
+    (None when none does); billed_usd the sum of each row's _billed_part under its
+    source's billing (None when nothing contributes); premium_requests likewise."""
+    out: dict = {}
+    for r in rows:
+        acc = out.setdefault(key(r), {
+            "sessions": set(), "work_tokens": 0, "cache_read_tokens": 0, "list_usd": None,
+            "billed_usd": None, "premium_requests": None, "unpriced": 0})
+        acc["sessions"].add(r["session_id"])
+        acc["work_tokens"] += r["work_tokens"] or 0
+        acc["cache_read_tokens"] += r["cache_read_tokens"] or 0
+        acc["unpriced"] += r["unpriced"] or 0
+        for col, val in (("list_usd", r["list_usd"]), ("premium_requests", r["premium_requests"]),
+                         ("billed_usd", _billed_part(billing.get(r["source"]), r["list_usd"],
+                                                     r["source_usd"]))):
+            if val is not None:
+                acc[col] = (acc[col] or 0) + val
+    for acc in out.values():
+        acc["sessions"] = len(acc["sessions"])
+        acc["list_usd"], acc["billed_usd"] = _money(acc["list_usd"]), _money(acc["billed_usd"])
+    return out
+
+
+def _by_cost(item):
+    """Sort key: highest list_usd first (unpriced rows after every priced one), then most
+    work tokens, then the name."""
+    name, acc = item
+    return (acc["list_usd"] is None, -(acc["list_usd"] or 0), -acc["work_tokens"], str(name))
+
+
+_ROW_KEYS = ("sessions", "work_tokens", "cache_read_tokens", "list_usd", "billed_usd")
+
+
+def _own_billing_table(source: str) -> bool:
+    """Does config.toml (layered over the example) give `source` a [billing.<source>]
+    table of its own? Never raises."""
+    table = sbconfig.CONFIG.get("billing", {})
+    return isinstance(table, dict) and isinstance(table.get(source), dict)
+
+
+def _counted(pairs: dict) -> list:
+    """{model: events} as [{"model", "events"}], most events first, then by name."""
+    return [{"model": k, "events": n} for k, n in sorted(pairs.items(), key=lambda x: (-x[1], x[0]))]
+
+
+def _usage_v2(conn, now) -> dict:
+    """The usage figures built on usage_events — the `v2` object of
+    /api/stats/timeseries. `now` is an aware UTC datetime (it picks this calendar month).
+
+    Every figure below counts only events of visible sessions (indexer.VISIBLE: live, plus
+    real sessions whose transcript aged out — that spend happened). Sessions with no
+    stored events (a pre-v3 'legacy' figure, a session never priced) are in no event
+    figure; `coverage` counts them.
+
+    Dates are UTC: an event's day is substr(ts, 1, 10). An event with an empty ts is left
+    out of per_day and of `month` (it has no day), and is in every other figure.
+
+    Money. For each source the billing is sbconfig.billing_for(source), read per request:
+      list_usd    the sum of the events' list prices (usage_events.list_usd); None when
+                  no event in that group has one — never 0 for "could not be priced"
+      billed_usd  money actually metered, per source by its billing:
+                    api / computed  the events' list_usd
+                    api / source    the events' source_usd (the cost the CLI recorded)
+                    free            0
+                    subscription    nothing: a source on a subscription adds nothing,
+                                    and its by_source billed_usd is None
+                  summed over the sources in the group; None when none contributes
+                  (every event in it is on a subscription, unrecorded or unknown).
+      A source whose billing cannot be read (a bad [billing] table) is treated as
+      unknown — its events count in list_usd only — and is listed in `billing_errors`
+      as {"source", "error"}; the route never fails on it.
+    month — the current UTC calendar month, from the 1st 00:00 to the next 1st:
+      list_usd / billed_usd as above over the month's events; both 0.0 when the month
+      has no events at all.
+      subscription_usd — the flat fees of the subscriptions in use this month: the
+      monthly_usd of every source whose mode is "subscription" and that has at least one
+      event this month, each DISTINCT subscription counted once. A source with its own
+      [billing.<source>] table is its own subscription; the sources without one all
+      resolve to the flat [billing] default, which is ONE subscription (one Claude plan,
+      with Codex and Copilot unconfigured, is $100 — not $300). A fee that is not
+      configured (monthly_usd None) adds nothing; when no subscription in use has a fee
+      the figure is None rather than a 0 that would read as "free". 0 when no
+      subscription was used this month.
+
+    Groupings (lists of dicts; each row's `sessions` = distinct sessions with an event
+    in that group): per_day by event day, ascending; by_model by the event's model
+    ("unknown" when none was recorded), with `priced` false when any of its events with
+    tokens has no list price; by_project by the session's folder ("—" when none);
+    by_source by CLI, with its `billing` (sbconfig.billing_shown: mode None plus "error"
+    for a bad table) and premium_requests (Copilot's count; None for the others). The
+    last three are ordered by list_usd, highest first, unpriced rows last.
+
+    coverage: sessions (visible), priced (visible sessions rolled up from events: a basis
+    other than 'legacy'), incomplete (cost_complete = 0: the list value is partial —
+    legacy rows included), legacy (basis 'legacy'), billed_incomplete (billed_complete =
+    0), unpriced_models (models with events that have tokens and no list price),
+    zero_source_cost (models on a source whose cost_provider is "source" with events
+    that have tokens and a recorded cost of exactly 0 — a local model, or a gateway
+    model OpenCode has no price for; never to be read as free), both most events
+    first; price_version (pricing.json's) and pricing_age_days (days from that
+    version's date to `now`; None when it is not a date).
+
+    Cost: one aggregate pass over usage_events (_V2_GROUPS — a few hundred rows come
+    back, never the events) and one over the visible sessions. Read-only.
+    """
+    from datetime import date
+    import costs
+
+    sources = [r[0] for r in conn.execute(
+        f"SELECT DISTINCT cli_source FROM sessions WHERE {indexer.VISIBLE} ORDER BY 1")]
+    billing: dict = {}
+    shown: dict = {}
+    errors = []
+    for src in sources:
+        try:
+            billing[src] = shown[src] = sbconfig.billing_for(src)
+        except ValueError as e:
+            billing[src], shown[src] = None, sbconfig.billing_shown(src)
+            errors.append({"source": src, "error": str(e)})
+
+    rows = conn.execute(_V2_GROUPS).fetchall()
+    days = _fold([r for r in rows if r["day"]], lambda r: r["day"], billing)
+    per_day = [{"day": k, **{c: acc[c] for c in _ROW_KEYS}} for k, acc in sorted(days.items())]
+    models = _fold(rows, lambda r: r["model"], billing)
+    by_model = [{"model": k, **{c: acc[c] for c in _ROW_KEYS if c != "billed_usd"},
+                 "priced": acc["unpriced"] == 0}
+                for k, acc in sorted(models.items(), key=_by_cost)]
+    projects = _fold(rows, lambda r: r["project"], billing)
+    by_project = [{"project": k, **{c: acc[c] for c in _ROW_KEYS}}
+                  for k, acc in sorted(projects.items(), key=_by_cost)]
+    per_source = _fold(rows, lambda r: r["source"], billing)
+    by_source = [{"source": k, "billing": shown[k], **{c: acc[c] for c in _ROW_KEYS},
+                  "premium_requests": acc["premium_requests"]}
+                 for k, acc in sorted(per_source.items(), key=_by_cost)]
+
+    # This UTC calendar month, as day bounds: [first of this month, first of the next).
+    start = f"{now.year:04d}-{now.month:02d}-01"
+    end = f"{now.year + now.month // 12:04d}-{now.month % 12 + 1:02d}-01"
+    in_month = [r for r in rows if r["day"] and start <= r["day"] < end]
+    m = _fold(in_month, lambda r: "month", billing).get("month")
+    subs: dict = {}
+    for r in in_month:
+        b = billing.get(r["source"])
+        if b is not None and b["mode"] == "subscription":
+            ident = (("own", r["source"]) if _own_billing_table(r["source"])
+                     else ("default", b["plan"], b["monthly_usd"]))
+            subs[ident] = b["monthly_usd"]
+    fees = [usd for usd in subs.values() if usd is not None]
+    month = {"list_usd": m["list_usd"] if m else 0.0,
+             "billed_usd": m["billed_usd"] if m else 0.0,
+             "subscription_usd": (sum(fees) if fees else None) if subs else 0}
+
+    cov = conn.execute(
+        "SELECT COUNT(*), COALESCE(SUM(cost_basis IS NOT NULL AND cost_basis != 'legacy'), 0), "
+        "COALESCE(SUM(cost_complete = 0), 0), COALESCE(SUM(cost_basis = 'legacy'), 0), "
+        f"COALESCE(SUM(billed_complete = 0), 0) FROM sessions WHERE {indexer.VISIBLE}"
+    ).fetchone()
+    unpriced: dict = {}
+    zero: dict = {}
+    for r in rows:
+        if r["unpriced"]:
+            unpriced[r["model"]] = unpriced.get(r["model"], 0) + r["unpriced"]
+        b = billing.get(r["source"])
+        if r["zero_source"] and b is not None and b["cost_provider"] == "source":
+            zero[r["model"]] = zero.get(r["model"], 0) + r["zero_source"]
+    version = costs.load_pricing().get("version", "")
+    try:
+        age = (now.date() - date.fromisoformat(str(version)[:10])).days
+    except ValueError:
+        age = None
+    coverage = {
+        "sessions": cov[0], "priced": cov[1], "incomplete": cov[2], "legacy": cov[3],
+        "billed_incomplete": cov[4], "unpriced_models": _counted(unpriced),
+        "zero_source_cost": _counted(zero), "price_version": version,
+        "pricing_age_days": age,
+    }
+    return {"per_day": per_day, "by_model": by_model, "by_project": by_project,
+            "by_source": by_source, "month": month, "coverage": coverage,
+            "billing_errors": errors}
+
+
 @app.get("/api/stats/timeseries")
 def api_stats_timeseries():
     """Aggregates for the usage dashboard — all derived from existing columns via
@@ -1032,7 +1291,12 @@ def api_stats_timeseries():
     and per-model / per-project / per-source breakdowns.
 
     GET /api/stats/timeseries -> {per_day, by_model, by_project, by_source, totals,
-    month_cost, billing, billing_by_source, notional}. No parameters. Always 200.
+    month_cost, billing, billing_by_source, notional, v2}. No parameters. Always 200.
+
+    `v2` is the usage built on usage_events — per-event dates and models, list and billed
+    money per each source's billing, the month's subscriptions, coverage — documented on
+    _usage_v2(). Every other key is the session-level view the current SPA draws, kept
+    with its meaning unchanged until the SPA reads `v2`; those are described below.
 
     Every list is `[{"...": name, "sessions": n, "tokens": n, "cost": usd}, ...]`. All five
     queries share the same shape, so read the first one and the rest follow:
@@ -1100,11 +1364,12 @@ def api_stats_timeseries():
             f"SELECT COALESCE(SUM({indexer.DISPLAY_COST}),0) FROM sessions WHERE {indexer.VISIBLE} "
             "AND last_activity >= strftime('%Y-%m-01', 'now')"
         ).fetchone()[0]
+        v2 = _usage_v2(conn, _now())
     finally:
         conn.close()
     return jsonify({"per_day": per_day, "by_model": by_model, "by_project": by_project,
                     "by_source": by_source, "totals": totals, "month_cost": month_cost,
-                    **_billing_payload(), "notional": sbconfig.cost_is_notional()})
+                    **_billing_payload(), "notional": sbconfig.cost_is_notional(), "v2": v2})
 
 
 @app.get("/api/stats")

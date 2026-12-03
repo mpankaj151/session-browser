@@ -198,12 +198,16 @@ def _word(value):
 
 
 def _usd(value) -> float | int | None:
-    """monthly_usd as a number: a number stays, a numeric string ("30", "19.99") is
-    converted, anything else (absent, unparseable, a boolean) is None — never a guess."""
+    """monthly_usd as a number: a finite number stays, a numeric string ("30", "19.99")
+    is converted, anything else (absent, unparseable, a boolean, or a non-finite value —
+    TOML's `inf` / `nan` literals as much as the strings "inf" / "nan") is None — never a
+    guess, and never a value the JSON responses would have to spell Infinity or NaN."""
     if isinstance(value, bool):
         return None
-    if isinstance(value, (int, float)):
+    if isinstance(value, int):
         return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
     if isinstance(value, str):
         try:
             usd = float(value.strip())
