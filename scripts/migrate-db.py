@@ -43,6 +43,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import indexer  # noqa: E402
 import sbconfig  # noqa: E402
+from usage import HAS_TOKENS  # noqa: E402
 
 # The tables that have existed since the first version. Every statement is IF NOT EXISTS,
 # so running this against a populated registry changes nothing. It is one string executed
@@ -381,8 +382,9 @@ def _backfill_billed_complete(conn: sqlite3.Connection) -> int:
     labels are filled in the same pass; the `billed_complete IS NULL` filter makes a
     second run a no-op and never overwrites a value a roll-up wrote.
     """
-    has_tokens = ("e.input_tokens + e.output_tokens + e.cache_read_tokens "
-                  "+ e.cache_write_5m_tokens + e.cache_write_1h_tokens > 0")
+    # HAS_TOKENS is unqualified: inside this subquery its names resolve to usage_events
+    # (the innermost FROM), not to the sessions row being updated, whose token columns
+    # share those names.
     return conn.execute(
         "UPDATE sessions SET billed_complete = CASE cost_basis "
         "  WHEN 'legacy' THEN 0 "
@@ -390,7 +392,7 @@ def _backfill_billed_complete(conn: sqlite3.Connection) -> int:
         "  WHEN 'list-price' THEN cost_complete "
         "  WHEN 'source' THEN NOT EXISTS (SELECT 1 FROM usage_events e "
         "       WHERE e.session_id = sessions.session_id AND e.source_usd IS NULL "
-        f"      AND {has_tokens}) "
+        f"      AND {HAS_TOKENS}) "
         "END "
         "WHERE billed_complete IS NULL "
         "AND cost_basis IN ('legacy', 'free', 'list-price', 'source')"

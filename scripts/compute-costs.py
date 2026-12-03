@@ -288,8 +288,7 @@ def _unpriced_models(conn, sources: list[str]) -> list[tuple[str, int]]:
     return [tuple(r) for r in conn.execute(
         "SELECT model, COUNT(*) FROM usage_events WHERE list_usd IS NULL "
         "AND source_usd IS NULL "
-        "AND input_tokens + output_tokens + cache_read_tokens + cache_write_5m_tokens "
-        f"    + cache_write_1h_tokens > 0 AND cli_source IN ({marks}) "
+        f"AND {usage.HAS_TOKENS} AND cli_source IN ({marks}) "
         "GROUP BY model ORDER BY model", sources)]
 
 

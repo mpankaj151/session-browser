@@ -187,6 +187,7 @@ scripts/render-job.py + launchd/ + systemd/         background-job templates
 reasoning.py + scripts/extract-reasoning.py        decision trails
 costs.py + scripts/compute-costs.py                tokens -> USD
 usage.py                                           usage events: store + roll up
+usage_report.py                                    usage figures over the events (UI v2)
 usage_extractors.py                                transcript -> usage events
 semsearch.py + scripts/embed-sessions.py           numpy cosine vector search
 redact.py                                          secret masking

@@ -77,6 +77,14 @@ class UsageEvent:
     is_aggregate: bool = False
 
 
+# SQL: "this usage_events row carries tokens" — the one spelling every query over the
+# ledger uses (the roll-up here, scripts/migrate-db.py's backfill, compute-costs' unpriced
+# list, usage_report). Unqualified column names: inside a subquery FROM usage_events they
+# resolve to that table even where an outer `sessions` has columns of the same name.
+HAS_TOKENS = ("input_tokens + output_tokens + cache_read_tokens "
+              "+ cache_write_5m_tokens + cache_write_1h_tokens > 0")
+
+
 # usage_events columns, in UsageEvent field order: the dataclass and the table are kept
 # one-to-one, so the insert is built from the fields rather than listed twice.
 _COLUMNS = tuple(f.name for f in fields(UsageEvent))
@@ -277,15 +285,13 @@ def rollup_session(conn, session_id: str, billing: dict, missing_events: int = 0
     """
     import costs   # here, not at the top: costs imports this module for UsageEvent
 
-    has_tokens = ("input_tokens + output_tokens + cache_read_tokens "
-                  "+ cache_write_5m_tokens + cache_write_1h_tokens > 0")
     (n, main_n, inp, out, cache_read, cache_write, cache_1h, premium, list_sum, source_sum,
      unpriced, unrecorded) = conn.execute(
         "SELECT COUNT(*), SUM(is_subagent = 0), SUM(input_tokens), SUM(output_tokens), "
         "SUM(cache_read_tokens), "
         "SUM(cache_write_5m_tokens + cache_write_1h_tokens), SUM(cache_write_1h_tokens), "
         "SUM(premium_requests), SUM(list_usd), SUM(source_usd), "
-        f"SUM(list_usd IS NULL AND {has_tokens}), SUM(source_usd IS NULL AND {has_tokens}) "
+        f"SUM(list_usd IS NULL AND {HAS_TOKENS}), SUM(source_usd IS NULL AND {HAS_TOKENS}) "
         "FROM usage_events WHERE session_id = ?", (session_id,)).fetchone()
     if not n:
         if not empty_is_zero:
