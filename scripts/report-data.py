@@ -353,14 +353,23 @@ def build_report(conn, lo: date, hi: date, label: str,
     # Money over the same calendar days: from local midnight of `lo` to local midnight
     # after `hi`, as UTC instants, against each usage event's own timestamp. A window that
     # reaches today stays open to now.
+    # Each bound is resolved in the zone's offset ON ITS OWN DATE (summer time included):
+    # with no explicit zone, datetime.astimezone() applies the machine's rules to that
+    # date, exactly as _local() does for the sessions — never today's offset.
     today = today or datetime.now().astimezone().date()
-    zone = tz or datetime.now().astimezone().tzinfo
 
     def instant(d: date) -> str:
-        return (datetime.combine(d, time(), tzinfo=zone).astimezone(timezone.utc)
-                .strftime("%Y-%m-%dT%H:%M:%S"))
+        local = (datetime.combine(d, time(), tzinfo=tz) if tz is not None
+                 else datetime.combine(d, time()).astimezone())
+        return local.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+
+    def month_of(ts: str) -> str:
+        # The local calendar month of an event — the month its subscription's fee is
+        # counted for, in the same zone as the window that selected it.
+        dt = _parse_ts(ts)
+        return dt.astimezone(tz).strftime("%Y-%m") if dt else str(ts)[:7]
     start, end = instant(lo), (None if hi >= today else instant(hi + timedelta(days=1)))
-    money = usage_report.window(conn, start, end)
+    money = usage_report.window(conn, start, end, month_of=month_of)
     return {
         "window": {"from": lo.isoformat(), "to": hi.isoformat(), "label": label},
         "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),

@@ -84,7 +84,8 @@ figures and the subscription fees, never one "cost":
 - `sessions` counts sessions STARTED in the window; `sessions_with_usage` counts
   the sessions with usage in it, which is the population the money figures cover —
   cite `sessions_with_usage` next to any money figure. `usage_window_utc` gives the
-  exact UTC instants the money covers.
+  exact UTC instants the money covers: the report's window is in local time, so its
+  month can differ from the Usage tab's UTC month by the zone offset.
 
 A `null` figure is unknown, not $0: omit it or say it is not available. An amount
 under half a cent is "<$0.01", not $0.

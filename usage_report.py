@@ -28,25 +28,29 @@ from usage import HAS_TOKENS
 # figure here is folded from (see build). Grouped first and only then joined to
 # `sessions`, so the join probes a few hundred groups rather than every event. day is
 # substr(ts, 1, 10): '' or NULL for an undated event. {where} narrows the events (window()
-# bounds them by timestamp; build() takes them all). work_tokens is the
+# bounds them by timestamp; build() takes them all); {group} is the time bucket — the UTC
+# day, or the minute when window() must place events in a local month (no zone's offset
+# is finer than a minute) — and `stamp` an event timestamp of the bucket. work_tokens is the
 # work a model did — fresh input, output, and cache writes of both lifetimes; cache reads
 # are a separate number, because they dwarf the rest and cost a tenth as much. `unpriced`
-# counts events with tokens and no list price; `zero_source` events with tokens whose
-# recorded cost is exactly 0. SUM() of nothing but NULLs is NULL: "no figure", never 0.
+# counts events with tokens and no list price, `unrecorded` those with no recorded cost;
+# `zero_source` events with tokens whose recorded cost is exactly 0; `aggregate` the
+# whole-session totals (Copilot). SUM() of nothing but NULLs is NULL: "no figure", never 0.
 _V2_GROUPS = (
     "SELECT g.*, s.cli_source AS source, "
     "COALESCE(NULLIF(s.folder_name, ''), '—') AS project, "
     "s.cost_complete AS cost_complete, s.billed_complete AS billed_complete, "
-    "s.cost_basis AS cost_basis FROM ("
-    "  SELECT session_id, substr(ts, 1, 10) AS day, "
+    "s.cost_basis AS cost_basis, s.missing_events AS missing_events FROM ("
+    "  SELECT session_id, substr(ts, 1, 10) AS day, MIN(ts) AS stamp, "
     "  COALESCE(NULLIF(model, ''), 'unknown') AS model, "
     "  SUM(input_tokens + output_tokens + cache_write_5m_tokens + cache_write_1h_tokens) "
     "    AS work_tokens, "
     "  SUM(cache_read_tokens) AS cache_read_tokens, SUM(list_usd) AS list_usd, "
     "  SUM(source_usd) AS source_usd, SUM(premium_requests) AS premium_requests, "
     f"  SUM(list_usd IS NULL AND {HAS_TOKENS}) AS unpriced, "
-    f"  SUM(source_usd = 0 AND {HAS_TOKENS}) AS zero_source "
-    "  FROM usage_events {where} GROUP BY day, model, session_id) g "
+    f"  SUM(source_usd IS NULL AND {HAS_TOKENS}) AS unrecorded, "
+    f"  SUM(source_usd = 0 AND {HAS_TOKENS}) AS zero_source, SUM(is_aggregate) AS aggregate "
+    "  FROM usage_events {where} GROUP BY {group}, model, session_id) g "
     f"JOIN sessions s ON s.session_id = g.session_id WHERE {indexer.VISIBLE}")
 
 
@@ -74,20 +78,33 @@ def _billed_part(billing: dict | None, list_usd, source_usd):
     return None
 
 
+def _unbilled(billing: dict | None, r) -> int:
+    """How many of a row's events are metered (their source billed per use, mode "api")
+    with no known amount: unpriced under cost_provider "computed", unrecorded under
+    "source". 0 for a subscription, free or unreadable billing — nothing metered there."""
+    if billing is None or billing["mode"] != "api":
+        return 0
+    return (r["unpriced"] if billing["cost_provider"] == "computed" else r["unrecorded"]) or 0
+
+
 def _fold(rows, key, billing: dict) -> dict:
     """Merge _V2_GROUPS rows into one total per key(row): sessions = the distinct
     sessions among them; token counts added; list_usd summed over the rows that have one
     (None when none does); billed_usd the sum of each row's _billed_part under its
-    source's billing (None when nothing contributes); premium_requests likewise."""
+    source's billing (None when nothing contributes); premium_requests likewise;
+    unpriced_events (events with tokens and no list price — the list figure leaves them
+    out) and unbilled_events (metered events with no known amount — the billed figure
+    leaves them out) counted."""
     out: dict = {}
     for r in rows:
         acc = out.setdefault(key(r), {
             "sessions": set(), "work_tokens": 0, "cache_read_tokens": 0, "list_usd": None,
-            "billed_usd": None, "premium_requests": None, "unpriced": 0})
+            "billed_usd": None, "premium_requests": None, "unpriced": 0, "unbilled": 0})
         acc["sessions"].add(r["session_id"])
         acc["work_tokens"] += r["work_tokens"] or 0
         acc["cache_read_tokens"] += r["cache_read_tokens"] or 0
         acc["unpriced"] += r["unpriced"] or 0
+        acc["unbilled"] += _unbilled(billing.get(r["source"]), r)
         for col, val in (("list_usd", r["list_usd"]), ("premium_requests", r["premium_requests"]),
                          ("billed_usd", _billed_part(billing.get(r["source"]), r["list_usd"],
                                                      r["source_usd"]))):
@@ -96,6 +113,7 @@ def _fold(rows, key, billing: dict) -> dict:
     for acc in out.values():
         acc["sessions"] = len(acc["sessions"])
         acc["list_usd"], acc["billed_usd"] = _money(acc["list_usd"]), _money(acc["billed_usd"])
+        acc["unpriced_events"], acc["unbilled_events"] = acc["unpriced"], acc["unbilled"]
     return out
 
 
@@ -106,7 +124,8 @@ def _by_cost(item):
     return (acc["list_usd"] is None, -(acc["list_usd"] or 0), -acc["work_tokens"], str(name))
 
 
-_ROW_KEYS = ("sessions", "work_tokens", "cache_read_tokens", "list_usd", "billed_usd")
+_ROW_KEYS = ("sessions", "work_tokens", "cache_read_tokens", "list_usd", "billed_usd",
+             "unpriced_events", "unbilled_events")
 
 
 def _counted(pairs: dict) -> list:
@@ -135,7 +154,51 @@ def _billings(conn) -> tuple[dict, dict, list]:
     return billing, shown, errors
 
 
-def _period(rows, billing: dict, shown: dict, start: str | None, end: str | None) -> dict:
+def _unattributed(r, flag: str) -> bool:
+    """A partial figure no single event explains: events the extractor could not read
+    (sessions.missing_events > 0). A session rolled up before that column existed (NULL)
+    falls back to its own completeness flag — the one case the session flag still decides."""
+    if r["missing_events"] is not None:
+        return r["missing_events"] > 0
+    return r[flag] == 0
+
+
+def _partial(rows, billing: dict) -> tuple:
+    """(list_partial, billed_partial): the session ids, among `rows`, whose list value /
+    billed figure is partial BECAUSE OF THESE ROWS — so a period is marked by its own
+    usage, not by an unpriced event in another month:
+      list    an event with tokens and no list price; an aggregate event (one total over
+              many requests) on a model priced by prompt-size tier that day, which can
+              only be priced as a lower bound; or a session with events missing
+              (_unattributed — no event carries that, so the session decides)
+      billed  only under per-use (api) billing: a metered event with no known amount
+              (_unbilled); under "computed", the aggregate-on-a-tier case too; or the
+              session's missing events
+    """
+    pricing = costs.load_pricing()
+    tiered: dict = {}
+
+    def on_tier(r) -> bool:
+        if not r["aggregate"]:
+            return False
+        k = (r["model"], r["day"] or "")
+        if k not in tiered:
+            tiered[k] = costs.has_prompt_tiers(r["model"], r["day"] or "", pricing)
+        return tiered[k]
+    lst, billed = set(), set()
+    for r in rows:
+        if (r["unpriced"] or 0) > 0 or on_tier(r) or _unattributed(r, "cost_complete"):
+            lst.add(r["session_id"])
+        b = billing.get(r["source"])
+        if b is not None and b["mode"] == "api" and (
+                _unbilled(b, r) > 0 or (b["cost_provider"] == "computed" and on_tier(r))
+                or _unattributed(r, "billed_complete")):
+            billed.add(r["session_id"])
+    return lst, billed
+
+
+def _period(rows, billing: dict, shown: dict, start: str | None, end: str | None,
+            month_of=None) -> dict:
     """The money and subscription figures of the _V2_GROUPS rows dated in [start, end)
     (UTC 'YYYY-MM-DD' bounds; None leaves that side open). An undated row is in no period.
 
@@ -143,21 +206,24 @@ def _period(rows, billing: dict, shown: dict, start: str | None, end: str | None
     `sessions` is the sessions with usage in the period, the population every money
     figure here covers.
     incomplete_sessions / billed_incomplete_sessions: of those, the sessions whose list
-    value / billed figure is partial (cost_complete 0; billed_complete 0 on a basis that
-    has a billed figure, 'source' or 'list-price') — a figure with any is a lower bound.
+    value / billed figure for THIS period is partial (_partial: decided by the period's
+    own events; missing events, which no event carries, by the session) — a figure with
+    any is a lower bound.
     subscriptions: as `month` in build(), each also with incomplete_sessions (its own
-    sessions with a partial list value), months (the calendar months of the period in
-    which it had usage) and fee_total (monthly_usd × months; None when the fee is not
-    set). subscription_usd is the sum of the known fee_totals — so a quarter reconciles —
-    and subscription_usd_complete is false when a fee is not set or a source's billing
-    cannot be read.
+    sessions with a partial list value in the period, by the same rule), months (the
+    calendar months of the period in which it had usage — month_of(timestamp) gives an
+    event's month, the UTC month when None) and fee_total (monthly_usd × months; None
+    when the fee is not set). subscription_usd is the sum of the known fee_totals — so a
+    quarter reconciles — and subscription_usd_complete is false when a fee is not set or
+    a source's billing cannot be read.
     """
     inside = [r for r in rows if r["day"] and (start is None or r["day"] >= start)
               and (end is None or r["day"] < end)]
     tot = _fold(inside, lambda r: 0, billing).get(0) or {
         "sessions": 0, "work_tokens": 0, "cache_read_tokens": 0, "list_usd": None,
         "billed_usd": None}
-    subs: dict = {}         # (plan_key(plan), monthly_usd) -> names, months, list, partial
+    list_partial, billed_partial = _partial(inside, billing)
+    subs: dict = {}         # (plan_key(plan), monthly_usd) -> names, months, list, rows
     unreadable = False      # a source active in the period whose billing cannot be read
     for r in inside:
         b = billing.get(r["source"])
@@ -165,20 +231,19 @@ def _period(rows, billing: dict, shown: dict, start: str | None, end: str | None
             unreadable = True
         elif b["mode"] == "subscription":
             acc = subs.setdefault((sbconfig.plan_key(b["plan"]), b["monthly_usd"]),
-                                  {"names": {}, "months": set(), "list_usd": None,
-                                   "partial": set()})
+                                  {"names": {}, "months": set(), "list_usd": None, "rows": []})
             acc["names"][r["source"]] = b["plan"]
-            acc["months"].add(r["day"][:7])
+            acc["months"].add(month_of(r["stamp"]) if month_of else r["day"][:7])
             if r["list_usd"] is not None:
                 acc["list_usd"] = (acc["list_usd"] or 0) + r["list_usd"]
-            if r["cost_complete"] == 0:
-                acc["partial"].add(r["session_id"])
+            acc["rows"].append(r)
     # Shown with the plan as the alphabetically first of its sources wrote it.
     subscriptions = sorted(
         ({"plan": acc["names"][min(acc["names"])], "monthly_usd": fee,
           "sources": sorted(acc["names"]),
           "assumed": all(shown[s].get("assumed") for s in acc["names"]),
-          "list_usd": _money(acc["list_usd"]), "incomplete_sessions": len(acc["partial"]),
+          "list_usd": _money(acc["list_usd"]),
+          "incomplete_sessions": len(_partial(acc["rows"], billing)[0]),
           "months": len(acc["months"]),
           "fee_total": None if fee is None else _money(fee * len(acc["months"]))}
          for (_, fee), acc in subs.items()),
@@ -192,18 +257,19 @@ def _period(rows, billing: dict, shown: dict, start: str | None, end: str | None
             "subscription_usd_complete": not unreadable and all(
                 s["monthly_usd"] is not None for s in subscriptions),
             "subscriptions": subscriptions,
-            "incomplete_sessions": len({r["session_id"] for r in inside
-                                        if r["cost_complete"] == 0}),
-            "billed_incomplete_sessions": len({r["session_id"] for r in inside
-                                               if r["billed_complete"] == 0
-                                               and r["cost_basis"] in _BILLED_BASES})}
+            "incomplete_sessions": len(list_partial),
+            "billed_incomplete_sessions": len(billed_partial)}
 
 
-def window(conn, start: str | None = None, end: str | None = None) -> dict:
+def window(conn, start: str | None = None, end: str | None = None, *, month_of=None) -> dict:
     """The figures of build()'s `month`, over any span of usage events: those whose
     timestamp is in [start, end), each bound a UTC 'YYYY-MM-DD' (a whole day) or
     'YYYY-MM-DDTHH:MM:SS' (an instant, as report-data's local-date windows convert to),
     None for an open side — window(conn) is all time. An undated event is in no window.
+    `month_of(timestamp) -> 'YYYY-MM'` places an event in the calendar month a
+    subscription's fee is counted for: pass the window's own zone (report-data's local
+    windows do), so a local month is one month even where it straddles two UTC months;
+    None counts UTC months, as the Usage tab does.
     Returns _period()'s keys plus "billing_errors" (as in build()). Same events, billing
     and rules as the Usage tab, so this month here is the tab's month to the cent.
     Read-only."""
@@ -215,9 +281,10 @@ def window(conn, start: str | None = None, end: str | None = None) -> dict:
             # instant without zone sorts at or below every stamp of that moment.
             where.append(f"ts {op} ?")
             params.append(bound)
-    sql = _V2_GROUPS.format(where=("WHERE " + " AND ".join(where)) if where else "")
+    sql = _V2_GROUPS.format(where=("WHERE " + " AND ".join(where)) if where else "",
+                            group="day" if month_of is None else "substr(ts, 1, 16)")
     rows = conn.execute(sql, params).fetchall()
-    return {**_period(rows, billing, shown, None, None), "billing_errors": errors}
+    return {**_period(rows, billing, shown, None, None, month_of), "billing_errors": errors}
 
 
 def usd(v) -> str:
@@ -235,11 +302,20 @@ def fee_text(v) -> str:
 
 
 def money(usd) -> str:
-    """A dollar amount as the SPA's money() prints it: whole dollars from 100 up, cents
-    below — rounded half up on the float's exact value, which is what JavaScript's
-    toFixed does (Python's own formatting rounds a tie to even)."""
-    step = Decimal("1") if usd >= 100 else Decimal("0.01")
-    return str(Decimal(usd).quantize(step, rounding=ROUND_HALF_UP))
+    """A dollar amount as the SPA's money() prints it: cents below $100, whole dollars
+    once the amount ROUNDED to cents reaches 100 (99.995 is "100", never "100.00") —
+    rounded half up on the float's exact value, which is what JavaScript's toFixed does
+    (Python's own formatting rounds a tie to even)."""
+    cents = Decimal(usd).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    if cents >= 100:
+        return str(Decimal(usd).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+    return str(cents)
+
+
+def cents(usd) -> str:
+    """A dollar amount always to the cent with thousands grouped ("1,234.50"), rounded
+    the same way as money() — for the terminal and report surfaces that print cents."""
+    return f"{Decimal(usd).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP):,}"
 
 
 # The tooltip of a figure computed by the old, per-line method (cost basis 'legacy').
@@ -395,7 +471,7 @@ def build(conn, *, now=None) -> dict:
     if now is None:
         now = datetime.now(timezone.utc)
     billing, shown, errors = _billings(conn)
-    rows = conn.execute(_V2_GROUPS.format(where="")).fetchall()
+    rows = conn.execute(_V2_GROUPS.format(where="", group="day")).fetchall()
     days = _fold([r for r in rows if r["day"]], lambda r: r["day"], billing)
     per_day = [{"day": k, **{c: acc[c] for c in _ROW_KEYS}} for k, acc in sorted(days.items())]
     models = _fold(rows, lambda r: r["model"], billing)

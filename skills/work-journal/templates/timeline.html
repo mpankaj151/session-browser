@@ -207,7 +207,11 @@
   function note(msg) { return el('div', 'note', msg); }
   // A money figure: "$12.34", "<$0.01" under half a cent (never a fake zero), "$0.00"
   // only for a real zero.
-  function usdText(v) { return (v > 0 && v < 0.005) ? '<$0.01' : '$' + v.toFixed(2); }
+  function usdText(v) {
+    if (v > 0 && v < 0.005) return '<$0.01';
+    var parts = v.toFixed(2).split('.');
+    return '$' + parts[0].replace(/\B(?=(\d{3})+(?!\d))/g, ',') + '.' + parts[1];
+  }
   // The money tiles, as [value, label] pairs. What was spent: the metered figure and the
   // fees of the user's own plans. What the work is worth at API list price is labelled
   // as such. "≥" marks a figure that is a lower bound (sessions with usage that could not

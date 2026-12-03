@@ -64,8 +64,20 @@ def _usd(v, lower: bool = False) -> str:
     when there is no figure at all. `lower` marks a lower bound: '≥ $1,234.56'."""
     if v is None:
         return "—"
-    text = "<$0.01" if 0 < v < 0.005 else f"${v:,.2f}"
+    text = "<$0.01" if 0 < v < 0.005 else "$" + usage_report.cents(v)
     return "≥ " + text if lower else text
+
+
+def _row_money(r: dict) -> tuple[str, str]:
+    """(list, billed) columns of a By model / CLI / project row: "≥ $X" when part of the
+    row's usage has no list price / no known metered amount; "unpriced" when it has
+    tokens and no priced event at all; "not recorded" when metered usage has no amount."""
+    tokens = (r["work_tokens"] or 0) + (r["cache_read_tokens"] or 0)
+    lst = ("unpriced" if r["list_usd"] is None and tokens and r["unpriced_events"]
+           else _usd(r["list_usd"], r["unpriced_events"] > 0))
+    billed = ("not recorded" if r["billed_usd"] is None and r["unbilled_events"]
+              else _usd(r["billed_usd"], r["unbilled_events"] > 0))
+    return lst, billed
 
 
 _fee = usage_report.fee_text
@@ -94,8 +106,12 @@ def billing_text(b: dict) -> str:
 
 def _line(label: str, n: int, work: int, cache: int, lst, billed, list_partial: int = 0,
           billed_partial: int = 0) -> str:
+    """One table line; `lst` / `billed` are figures (formatted here, "≥" when the matching
+    partial count is > 0) or already-formatted column text."""
+    lst = lst if isinstance(lst, str) else _usd(lst, list_partial > 0)
+    billed = billed if isinstance(billed, str) else _usd(billed, billed_partial > 0)
     return (f"  {str(label)[:28]:<28} {n:>4}   {_h(work):>7} work  {_h(cache):>7} cache read"
-            f"  {_usd(lst, list_partial > 0):>13}  {_usd(billed, billed_partial > 0):>13}")
+            f"  {lst:>13}  {billed:>13}")
 
 
 def _header() -> str:
@@ -125,11 +141,14 @@ def subscriptions_line(m: dict) -> str:
     """This month's subscriptions: the user's own plans' fees as the total — a plan taken
     from config.toml.example is listed, marked "(default)", and never added in."""
     mine = [s for s in m["subscriptions"] if not s["assumed"]]
+    known = [s for s in mine if s["fee_total"] is not None]
     total = ""
-    if mine:
-        fees = sum(s["fee_total"] for s in mine if s["fee_total"] is not None)
-        partial = any(s["monthly_usd"] is None for s in mine) or not m["subscription_usd_complete"]
-        total = f"${_fee(fees)}" + (" (total incomplete)" if partial else "")
+    if known:
+        partial = len(known) < len(mine) or not m["subscription_usd_complete"]
+        total = f"${_fee(sum(s['fee_total'] for s in known))}" + (
+            " (total incomplete)" if partial else "")
+    elif mine:
+        total = "fee not set"           # never a "$0" that reads as money spent
     if any(s["assumed"] for s in m["subscriptions"]):
         total += (" + " if total else "") + "a default plan not confirmed"
     return (f"  Subscriptions this month: {total} "
@@ -179,7 +198,7 @@ def main() -> None:
         print(_header())
         for r in rows[:10]:
             print(_line(r[key], r["sessions"], r["work_tokens"], r["cache_read_tokens"],
-                        r["list_usd"], r["billed_usd"]))
+                        *_row_money(r)))
     print(f"\n{_bold('Billing')}")
     for r in report["by_source"]:
         print(f"  {r['source']:<10} {billing_text(r['billing'])}")
