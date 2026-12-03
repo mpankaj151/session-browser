@@ -6799,6 +6799,216 @@ def test_plan_must_be_text():
     print("  ok  billing: a plan that is not text is a contained BillingConfigError everywhere")
 
 
+# One real transcript per CLI: a Claude session with a subagent file, a Codex rollout, a
+# Copilot session and an OpenCode mirror (a recorded cost and a model with none).
+_T1_CLAUDE = "0a1b2c3d-1111-4222-8333-444455556666"
+_T1_CODEX = "019e18fa-0d21-7461-922c-5ccaad36df05"
+_T1_COPILOT = "c0ffee00-1111-4222-8333-444455556666"
+_T1_OC = "ses_" + "t1Mirror".ljust(26, "0")
+
+
+def _four_cli_transcripts(root: Path) -> dict:
+    """{source: (transcript path, adapter, session id)} under `root`."""
+    from sources.claude import ClaudeSource
+    from sources.codex import CodexSource
+    from sources.copilot import CopilotSource
+    from sources.opencode import OpenCodeSource
+    user = {"type": "user", "cwd": "/Users/x/proj", "version": "2.0.0", "promptSource": "typed",
+            "timestamp": "2026-11-29T09:59:00.000Z",
+            "message": {"role": "user", "content": "hello"}}
+    main = _write_jsonl(root / "claude" / "-Users-x-proj" / f"{_T1_CLAUDE}.jsonl",
+                        [user, _asst("msg_A", _USAGE_A),
+                         _asst("msg_B", {"output_tokens": 7}, model="claude-fable-5-2")])
+    _write_jsonl(main.with_suffix("") / "subagents" / "agent-1.jsonl",
+                 [_asst("msg_C", {"input_tokens": 5, "output_tokens": 40})])
+    meta = {"timestamp": "2026-11-29T09:59:00Z", "type": "session_meta",
+            "payload": {"id": _T1_CODEX, "timestamp": "2026-11-29T09:59:00Z", "cwd": "/x",
+                        "cli_version": "0.150.1"}}
+    cx_user = {"timestamp": "2026-11-29T10:00:00Z", "type": "event_msg",
+               "payload": {"type": "user_message", "message": "hi"}}
+    cx = _write_jsonl(root / "codex" / "2026" / "11" / "29" /
+                      f"rollout-2026-11-29T09-59-00-{_T1_CODEX}.jsonl",
+                      [meta, _cx_ctx("gpt-5.5"), cx_user, _cx_total(1000, 200, 50),
+                       _cx_total(3000, 900, 120, ts="2026-11-29T10:00:02Z")])
+    d = root / "copilot" / _T1_COPILOT
+    d.mkdir(parents=True)
+    (d / "workspace.yaml").write_text("cwd: /x\nname: t\ncreated_at: 2026-11-29T10:00:00Z\n"
+                                      "updated_at: 2026-11-29T10:05:00Z\n")
+    _write_jsonl(d / "events.jsonl", [
+        {"type": "user.message", "data": {"content": "hi"}},
+        {"type": "session.shutdown", "timestamp": "2026-11-29T10:05:00.000Z",
+         "data": {"totalPremiumRequests": 22, "modelMetrics": _CP_METRICS}}])
+    oc = _mirror(root / "oc" / "mirror" / f"{_T1_OC}.jsonl", _T1_OC, {
+        "portkey/gpt-5.4": {"input": 100, "output": 50, "cache_read": 400, "cost": 0.04},
+        "portkey/glm-5.1": {"input": 10, "output": 5}})
+    return {"claude": (main, ClaudeSource(root / "claude"), _T1_CLAUDE),
+            "codex": (cx, CodexSource(root / "codex"), _T1_CODEX),
+            "copilot": (d / "events.jsonl", CopilotSource(root / "copilot"), _T1_COPILOT),
+            "opencode": (oc, OpenCodeSource(data_dir=root / "oc" / "data",
+                                            mirror_dir=root / "oc" / "mirror"), _T1_OC)}
+
+
+_COST_COLS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens",
+              "cache_write_1h_tokens", "cost_usd", "cost_billed_usd", "cost_basis",
+              "cost_complete", "billed_complete", "missing_events", "price_version",
+              "premium_requests", "model_used", "models_used")
+
+
+def _cost_state(db: str) -> tuple[dict, list]:
+    """({session id: its cost and token columns}, every stored event) of `db`."""
+    c = sqlite3.connect(db)
+    try:
+        rows = {r[0]: r[1:] for r in c.execute(
+            f"SELECT session_id, {', '.join(_COST_COLS)} FROM sessions ORDER BY 1")}
+        events = c.execute("SELECT * FROM usage_events ORDER BY event_id").fetchall()
+    finally:
+        c.close()
+    return rows, events
+
+
+def _four_cli_db(files: dict) -> str:
+    conn = _temp_db()
+    conn.executemany("INSERT INTO sessions (session_id, cli_source, last_activity) "
+                     "VALUES (?, ?, '2026-11-29T10:05:00.000Z')",
+                     [(sid, src) for src, (_, _, sid) in files.items()])
+    conn.commit()
+    db = conn.execute("PRAGMA database_list").fetchone()[2]
+    conn.close()
+    return db
+
+
+def test_session_end_and_nightly_pricing_write_the_same_figures():
+    """usage.record_session_safely (the session-end hooks) and compute-costs' per-file
+    path (the nightly pass) write identical cost and token columns and events for the
+    same transcript — for each CLI."""
+    files = _four_cli_transcripts(Path(tempfile.mkdtemp()))
+    nightly, hook = _four_cli_db(files), _four_cli_db(files)
+
+    def run():
+        conn = indexer.connect(nightly)
+        try:
+            for path, adapter, _ in files.values():
+                cc.process(path, adapter, conn)
+                conn.commit()
+        finally:
+            conn.close()
+        saved = indexer.connect
+        indexer.connect = _pinned_connect(hook)
+        err = io.StringIO()
+        try:
+            with redirect_stderr(err):
+                got = [usage.record_session_safely(path, adapter, force=True)
+                       for path, adapter, _ in files.values()]
+        finally:
+            indexer.connect = saved
+        return got, err.getvalue()
+    got, err = _with_billing(_COMPUTED_CLAUDE, run)
+    assert got == ["priced"] * 4 and err == "", (got, err)
+    a, b = _cost_state(nightly), _cost_state(hook)
+    assert a == b, (a, b)
+    rows, events = a
+    assert {k: v[_COST_COLS.index("cost_basis")] for k, v in rows.items()} == {
+        _T1_CLAUDE: "list-price", _T1_CODEX: "subscription", _T1_COPILOT: "subscription",
+        _T1_OC: "source"}, rows
+    assert len(events) >= 6 and any(e[6] for e in events), events     # is_subagent
+    print("  ok  session-end and nightly pricing agree column for column, for every CLI")
+
+
+def _real_cost_pass(db: str, registry: dict) -> tuple[str, str]:
+    """compute-costs main() in-process over `db` with `registry` as the sources and the
+    real usage_extractors module."""
+    saved = (sys.argv, cc.build_source_registry, indexer.connect)
+    orig = indexer.connect
+    sys.argv = ["compute-costs.py"]
+    cc.build_source_registry = lambda *a, **k: registry
+    indexer.connect = lambda *a, **k: orig(db)
+    out, err = io.StringIO(), io.StringIO()
+    try:
+        with redirect_stdout(out), redirect_stderr(err):
+            cc.main()
+    finally:
+        sys.argv, cc.build_source_registry, indexer.connect = saved
+    return out.getvalue(), err.getvalue()
+
+
+def test_the_cost_pass_is_idempotent():
+    """Two full cost passes over unchanged transcripts: every session cost column is the
+    same apart from cost_computed_at, the events are the same, and the usage route answers
+    the same JSON."""
+    files = _four_cli_transcripts(Path(tempfile.mkdtemp()))
+    db = _four_cli_db(files)
+    # A session whose transcript is gone, with stored events: the relabel pass re-rolls it.
+    conn = indexer.connect(db)
+    conn.execute("INSERT INTO sessions (session_id, cli_source, last_activity) "
+                 "VALUES ('gone', 'claude', '2026-11-20T10:00:00.000Z')")
+    usage.replace_session_events(conn, "gone", [_stored("gone-e", "claude-opus-5-5", "gone",
+                                                         output_tokens=1000)])
+    conn.commit()
+    conn.close()
+    registry = {src: adapter for src, (_, adapter, _) in files.items()}
+
+    def snapshot():
+        c = sqlite3.connect(db)
+        try:
+            computed = dict(c.execute("SELECT session_id, cost_computed_at FROM sessions"))
+        finally:
+            c.close()
+        return _cost_state(db), computed
+
+    def twice():
+        runs = []
+        for _ in range(2):
+            out, err = _real_cost_pass(db, registry)
+            assert err == "" and "Sessions recorded: 4" in out, (out, err)
+            runs.append((snapshot(), _usage_get(db, now="2026-11-30T12:00:00+00:00",
+                                                billing=_COMPUTED_CLAUDE)))
+        return runs
+    (first, r1), (second, r2) = _with_billing(_COMPUTED_CLAUDE, twice)
+    assert first[0] == second[0], (first[0], second[0])
+    assert all(first[1][k] for k in first[1] if k != "gone") and set(first[1]) == set(second[1])
+    assert r1 == r2, (r1, r2)
+    print("  ok  cost pass: a second run over the same transcripts changes nothing but "
+          "cost_computed_at")
+
+
+def test_doctor_cost_section_on_v4_and_silent_on_v2():
+    """doctor's [costs] block: on a v4 registry its pricing and coverage lines (and the
+    whole doctor.sh exits 0 over it); on a v2 registry only the pricing line; on v3 its
+    registry checks, read-only."""
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    v4 = _usage_db([("c1", "claude", now, "a")],
+                   [_ue("c1-e", "c1", "claude", now, list_usd=1.0, output_tokens=1)])
+    out = _doctor_costs(v4, _OLD_FLAT)
+    assert "pricing.json" in out and ("every model used in the last 30 days has a list price "
+                                      "or a recorded cost") in out, out
+    assert "✗" not in out and "names one plan" not in out, out
+    v2 = _v2_db_private("s1", 2.0, "claude")
+    out = _doctor_costs(v2, _OLD_FLAT)
+    assert "pricing.json" in out and "every model" not in out and "legacy" not in out, out
+    tmp = Path(tempfile.mkdtemp())
+    repo = _fake_repo(tmp, json.loads((_REPO / "pricing.json").read_text())["version"])
+    full = subprocess.run(["bash", str(repo / "bin" / "doctor.sh")],
+                          env={**_cost_pass_env(tmp, _OLD_FLAT), "SB_DB": v4},
+                          capture_output=True, text=True, timeout=180)
+    assert full.returncode == 0 and "Traceback" not in full.stdout + full.stderr, full.stderr[-600:]
+    assert "[costs]" in full.stdout and "every model used in the last 30 days" in full.stdout, \
+        full.stdout
+    # A v3 registry already has usage_events, so the block runs its registry checks on it
+    # (they read only v3 columns) — read-only: the registry stays v3.
+    recent = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    v3 = _v3_db([("c1", "claude", 1.0, None, "legacy", 0)], [])
+    v3.execute("INSERT INTO usage_events (event_id, session_id, cli_source, ts, model, "
+               "output_tokens) VALUES ('e', 'c1', 'claude', ?, 'acme/x', 1)", (recent,))
+    v3.commit()
+    v3_path = v3.execute("PRAGMA database_list").fetchone()[2]
+    v3.close()
+    out = _doctor_costs(v3_path, _OLD_FLAT)
+    assert "acme/x (1 events)" in out and "1 session(s) keep a legacy cost figure" in out, out
+    assert sqlite3.connect(v3_path).execute("PRAGMA user_version").fetchone()[0] == 3
+    print("  ok  doctor [costs]: pricing and coverage lines on v4; registry checks skipped on "
+          "v2, run read-only on v3")
+
+
 if __name__ == "__main__":
     print("Session Browser cost-accounting tests")
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
