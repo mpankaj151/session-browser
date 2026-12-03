@@ -14,7 +14,8 @@ scripts/migrate-db.py creates.
 It also owns that table's writes and the session figures derived from it:
   * replace_session_events() stores one session's events;
   * rollup_session() sums them onto the session's `sessions` row — tokens, models, the
-    list-price cost, whether that cost is complete, and the billed figure and its basis;
+    list-price cost and whether it is complete, and the billed figure, its basis and
+    whether it is complete;
   * record_session() does the whole pass for one transcript: extract, price, store, roll up.
 None of them commits; the caller owns the transaction.
 """
@@ -25,6 +26,8 @@ import sys
 from dataclasses import asdict, dataclass, fields
 from datetime import datetime, timezone
 from pathlib import Path
+
+import sbconfig
 
 
 @dataclass
@@ -72,6 +75,14 @@ class UsageEvent:
     # costs.price_event() takes the first tier and rollup_session() marks the cost
     # incomplete.
     is_aggregate: bool = False
+
+
+# SQL: "this usage_events row carries tokens" — the one spelling every query over the
+# ledger uses (the roll-up here, scripts/migrate-db.py's backfill, compute-costs' unpriced
+# list, usage_report). Unqualified column names: inside a subquery FROM usage_events they
+# resolve to that table even where an outer `sessions` has columns of the same name.
+HAS_TOKENS = ("input_tokens + output_tokens + cache_read_tokens "
+              "+ cache_write_5m_tokens + cache_write_1h_tokens > 0")
 
 
 # usage_events columns, in UsageEvent field order: the dataclass and the table are kept
@@ -170,15 +181,6 @@ def replace_session_events(conn, session_id: str, events: list[UsageEvent], *,
                         (session_id,)).fetchone()[0]
 
 
-def default_billing(source: str) -> dict:
-    """How a CLI's usage is billed when config says nothing: OpenCode runs on metered API
-    keys and records each message's cost itself, so its own figure is the billed one;
-    every other CLI runs under a flat subscription, where nothing is billed per session."""
-    if source == "opencode":
-        return {"mode": "api", "cost_provider": "source"}
-    return {"mode": "subscription", "cost_provider": "computed"}
-
-
 def _billed(billing: dict, cost_usd: float | None,
             source_usd: float | None) -> tuple[float | None, str]:
     """(cost_billed_usd, cost_basis) for a session under `billing`:
@@ -203,6 +205,13 @@ def _billed(billing: dict, cost_usd: float | None,
     raise ValueError(f"unknown billing {billing!r}")
 
 
+def basis_of(billing: dict) -> str:
+    """The cost_basis a rolled-up session takes under `billing` (see _billed); raises
+    ValueError for a billing _billed() rejects. A 'legacy' row can still keep its label
+    (see rollup_session)."""
+    return _billed(billing, None, None)[1]
+
+
 def _round(usd: float | None) -> float | None:
     """A USD sum rounded as price_event rounds each event, so float noise from adding
     many events never shows up as a stray last digit."""
@@ -210,7 +219,7 @@ def _round(usd: float | None) -> float | None:
 
 
 def rollup_session(conn, session_id: str, billing: dict, missing_events: int = 0, *,
-                   empty_is_zero: bool = False) -> dict:
+                   empty_is_zero: bool = False, skip_kept_legacy: bool = False) -> dict:
     """Recompute `session_id`'s figures from its stored usage events and write them onto
     its `sessions` row. Returns the values written ({} when it has no events).
 
@@ -226,19 +235,31 @@ def rollup_session(conn, session_id: str, billing: dict, missing_events: int = 0
                                       (ties: alphabetical first), over the subagents
                                       only when there is no main thread
       cost_usd                        sum of the priced events' list_usd; NULL if none
-      cost_complete                   1 unless an event with tokens is unpriced, or an
+      cost_complete                   completeness of cost_usd, the LIST value only: 1
+                                      unless an event with tokens is unpriced, or an
                                       aggregate event sits on a model priced by prompt
-                                      size (its figure is then only a lower bound), or —
-                                      when the billed figure is the source's own record
-                                      (api / source) — an event with tokens has no
-                                      recorded cost, so the billed sum is partial; or
+                                      size (its figure is then only a lower bound), or
                                       `missing_events` of the session's events could
-                                      not be stored at all
+                                      not be stored at all. It does not look at
+                                      source_usd — that is billed_complete's business
       price_version                   the current pricing.json version
       cost_computed_at                now, UTC
       cost_billed_usd / cost_basis    by `billing` — see _billed()
+      missing_events                  `missing_events`, kept for later roll-ups from the
+                                      stored events (scripts/compute-costs.py's relabel)
+      billed_complete                 completeness of cost_billed_usd, by basis:
+                                        'source'        1 when every event with tokens
+                                                        has a recorded source_usd and
+                                                        `missing_events` is 0, else 0
+                                        'list-price'    cost_complete
+                                        'free'          1
+                                        'subscription'  NULL (nothing billed per session)
+                                      So a gateway OpenCode session on a model with no
+                                      list price, with a cost recorded on every message,
+                                      is cost_complete 0 and billed_complete 1.
 
-    cost_usd, cost_basis and cost_billed_usd are always written together, in one
+    cost_usd, cost_basis, cost_billed_usd and both completeness flags are always
+    written together, in one
     statement: the nightly migration labels any row with a cost and no basis 'legacy',
     and a billed figure left over from an earlier pass would contradict the new cost.
 
@@ -249,23 +270,30 @@ def rollup_session(conn, session_id: str, billing: dict, missing_events: int = 0
     the row is written with zero tokens and a cost, list and billed, of 0.0. And when no event could be
     priced (cost_usd would be NULL) on a row still labelled 'legacy', its cost_usd,
     cost_basis, cost_complete, cost_billed_usd and price_version are kept as they are:
-    a NULL is no better a figure than the old one, and no row may lose a value it had.
-    Its tokens, models, premium_requests and cost_computed_at are still written. Likewise models_used and
+    a NULL is no better a figure than the old one, and no row may lose a value it had
+    (billed_complete and missing_events are kept with them).
+    The exception is source billing (api / source) with a WHOLE recorded cost — at least
+    one event carries source_usd, every event with tokens does, and no event is missing
+    (`missing_events` 0): that recorded sum is the billed figure, so the row takes it
+    and basis 'source' even though nothing was list-priced. A partial recorded sum never
+    replaces a legacy figure. Its tokens, models,
+    premium_requests and cost_computed_at are still written. Likewise models_used and
     model_used are kept when no event names a model; the returned dict then holds the
     kept values, so it always matches the row. Returns {} as well when there is no
-    `sessions` row to write to. Does not commit.
+    `sessions` row to write to — and, with `skip_kept_legacy`, when the row is 'legacy'
+    and would keep its figure: nothing is written then, not even cost_computed_at (the
+    relabel pass in scripts/compute-costs.py, which revisits such rows every run). Does
+    not commit.
     """
     import costs   # here, not at the top: costs imports this module for UsageEvent
 
-    has_tokens = ("input_tokens + output_tokens + cache_read_tokens "
-                  "+ cache_write_5m_tokens + cache_write_1h_tokens > 0")
     (n, main_n, inp, out, cache_read, cache_write, cache_1h, premium, list_sum, source_sum,
      unpriced, unrecorded) = conn.execute(
         "SELECT COUNT(*), SUM(is_subagent = 0), SUM(input_tokens), SUM(output_tokens), "
         "SUM(cache_read_tokens), "
         "SUM(cache_write_5m_tokens + cache_write_1h_tokens), SUM(cache_write_1h_tokens), "
         "SUM(premium_requests), SUM(list_usd), SUM(source_usd), "
-        f"SUM(list_usd IS NULL AND {has_tokens}), SUM(source_usd IS NULL AND {has_tokens}) "
+        f"SUM(list_usd IS NULL AND {HAS_TOKENS}), SUM(source_usd IS NULL AND {HAS_TOKENS}) "
         "FROM usage_events WHERE session_id = ?", (session_id,)).fetchone()
     if not n:
         if not empty_is_zero:
@@ -304,6 +332,11 @@ def rollup_session(conn, session_id: str, billing: dict, missing_events: int = 0
     cost_usd = _round(list_sum)
     billed, basis = _billed(billing, cost_usd, _round(source_sum))
     partial_source = basis == "source" and bool(unrecorded)
+    # The two completeness flags (see the docstring): the list value's, and the billed
+    # figure's by basis.
+    cost_complete = 0 if (unpriced or aggregate_tiered or missing_events) else 1
+    billed_complete = {"source": 0 if (partial_source or missing_events) else 1,
+                       "list-price": cost_complete, "free": 1}.get(basis)
     values = {
         "input_tokens": inp, "output_tokens": out, "cache_read_tokens": cache_read,
         "cache_write_tokens": cache_write, "cache_write_1h_tokens": cache_1h,
@@ -311,17 +344,30 @@ def rollup_session(conn, session_id: str, billing: dict, missing_events: int = 0
         "models_used": json.dumps(models) if models else None,
         "model_used": model_used,
         "cost_usd": cost_usd,
-        "cost_complete": 0 if (unpriced or aggregate_tiered or partial_source
-                               or missing_events) else 1,
+        "cost_complete": cost_complete,
         "price_version": pricing.get("version", ""),
         "cost_computed_at": datetime.now(timezone.utc).isoformat(
             timespec="milliseconds").replace("+00:00", "Z"),
         "cost_billed_usd": billed, "cost_basis": basis,
+        "billed_complete": billed_complete,
+        # Kept on the row so a later roll-up from the stored events alone (the relabel
+        # pass) knows whether events were missing — see scripts/migrate-db.py.
+        "missing_events": int(missing_events or 0),
     }
-    # :keep_cost is 1 when nothing was priced and the row is still 'legacy'; each cost
-    # column then keeps its stored value (the five are written, or kept, together).
-    cost_cols = ("cost_usd", "cost_complete", "price_version", "cost_billed_usd", "cost_basis")
-    keep = ("CASE WHEN :cost_usd IS NULL AND cost_basis = 'legacy' "
+    # :keep_legacy is 1 when there is no new figure to offer — nothing was list-priced
+    # and, under source billing, the recorded sum is absent or partial; a row still
+    # labelled 'legacy' then keeps each cost column's stored value (the seven are
+    # written, or kept, together).
+    whole_source = (basis == "source" and billed is not None and not partial_source
+                    and not missing_events)
+    keep_legacy = cost_usd is None and not whole_source
+    if skip_kept_legacy and keep_legacy and (conn.execute(
+            "SELECT cost_basis FROM sessions WHERE session_id = ?",
+            (session_id,)).fetchone() or (None,))[0] == "legacy":
+        return {}
+    cost_cols = ("cost_usd", "cost_complete", "price_version", "cost_billed_usd", "cost_basis",
+                 "billed_complete", "missing_events")
+    keep = ("CASE WHEN :keep_legacy AND cost_basis = 'legacy' "
             "THEN {col} ELSE :{col} END")
     conn.execute(
         "UPDATE sessions SET input_tokens = :input_tokens, output_tokens = :output_tokens, "
@@ -334,7 +380,7 @@ def rollup_session(conn, session_id: str, billing: dict, missing_events: int = 0
         "cost_computed_at = :cost_computed_at, "
         + ", ".join(f"{c} = {keep.format(col=c)}" for c in cost_cols)
         + " WHERE session_id = :session_id",
-        {**values, "session_id": session_id})
+        {**values, "session_id": session_id, "keep_legacy": int(keep_legacy)})
     row = conn.execute(
         f"SELECT models_used, model_used, {', '.join(cost_cols)} FROM sessions "
         "WHERE session_id = ?", (session_id,)).fetchone()
@@ -366,11 +412,13 @@ def record_session(path: Path, adapter, conn, billing: dict | None = None) -> di
     rolls it up to zero tokens and a 0.0 cost. Otherwise the session is marked
     incomplete, one stderr line names the session and the reason, and nothing stored is
     lowered: what was read is upserted without deleting anything, or, if the session
-    still holds aggregate rows from an earlier release, its events are left untouched. `billing` defaults to default_billing(adapter.name); an
-    unknown mode or cost provider raises ValueError before anything is written, so a bad
-    config never leaves events replaced under a stale roll-up. Does not commit.
+    still holds aggregate rows from an earlier release, its events are left untouched.
+    `billing` defaults to sbconfig.billing_for(adapter.name) — the [billing] config, for
+    the nightly pass and the hooks' and watcher's record_session_safely alike; an unknown
+    mode or cost provider raises ValueError before anything is written, so a bad config
+    never leaves events replaced under a stale roll-up. Does not commit.
     """
-    billing = billing if billing is not None else default_billing(adapter.name)
+    billing = billing if billing is not None else sbconfig.billing_for(adapter.name)
     _billed(billing, None, None)      # validate now; raises ValueError
     try:
         # Imported here so this module works (and its tests run) without the extractor

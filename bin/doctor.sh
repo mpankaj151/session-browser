@@ -3,8 +3,10 @@
 #
 #   ./bin/doctor.sh        (usually run as `sb doctor`)
 #
-# Takes no arguments and changes nothing: every section only reads. It is the first thing
-# to run when something looks wrong, and the thing to paste into a bug report.
+# Takes no arguments and changes no session data: every section only reads, except that
+# the [database] section opens the registry as every tool run does, which upgrades an
+# older registry's schema in place (indexer.connect). It is the first thing to run when
+# something looks wrong, and the thing to paste into a bug report.
 #
 # HOW TO READ THE OUTPUT — three marks, and the middle one matters most:
 #   green ✓   fine.
@@ -91,8 +93,11 @@ echo "[costs]"
 #                       (OpenCode through a gateway) is not a pricing gap and is not listed.
 #   legacy rows       — costs written before per-event pricing; compute-costs can re-cost
 #                       the ones whose transcript is gone from their raw-vault copy.
+#   one example plan  — (v4 registries) a flat [billing] that is exactly the example's
+#                       plan and fee, used by more than one subscription CLI in the last
+#                       30 days: an info line, since a copied block may be a guess.
 # Read-only: the registry is opened with mode=ro, and a registry that does not exist yet,
-# or predates the usage_events table (schema v2), simply skips the two registry checks.
+# or predates the usage_events table (schema v2), simply skips the registry checks.
 "$PY" - "$REPO" <<'PYEOF'
 import json, sqlite3, sys; sys.path.insert(0, sys.argv[1])
 from datetime import date, datetime, timedelta, timezone
@@ -135,6 +140,26 @@ def registry_checks(conn):
     if legacy:
         print(f"  {AMBER} {legacy} session(s) keep a legacy cost figure (written before per-event "
               "pricing) — re-cost from the raw vault: .venv/bin/python scripts/compute-costs.py --legacy-from-vault")
+    if conn.execute("PRAGMA user_version").fetchone()[0] < 4:
+        return                        # older than v4: the check below is skipped
+    # A config.toml copied whole from the example names its flat plan for every CLI with
+    # no table of its own. When several subscription CLIs were used under that one plan,
+    # say so: they may really be on different plans (doctor cannot know).
+    if sbconfig.flat_billing_is_example():
+        plan, fee = sbconfig.EXAMPLE_FLAT_PLAN
+        shared = []
+        for (src,) in conn.execute("SELECT DISTINCT cli_source FROM usage_events "
+                                   "WHERE ts >= ? ORDER BY 1", (since,)):
+            try:
+                b = sbconfig.billing_for(src)
+            except ValueError:
+                continue
+            if (b["mode"] == "subscription" and b["monthly_usd"] == fee
+                    and sbconfig.plan_key(b["plan"]) == sbconfig.plan_key(plan)):
+                shared.append(src)
+        if len(shared) > 1:
+            print(f"  {AMBER} [billing] names one plan ({plan}, ${fee}/mo) for {', '.join(shared)} "
+                  "— add [billing.<cli>] tables if they are on different plans")
 # No registry yet (a fresh install): nothing to check, and nothing is created here.
 if sbconfig.DB_PATH.is_file():
     try:

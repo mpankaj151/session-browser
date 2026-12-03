@@ -43,6 +43,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import indexer  # noqa: E402
 import sbconfig  # noqa: E402
+from usage import HAS_TOKENS  # noqa: E402
 
 # The tables that have existed since the first version. Every statement is IF NOT EXISTS,
 # so running this against a populated registry changes nothing. It is one string executed
@@ -196,8 +197,8 @@ ADDITIVE_COLUMNS = [
     "cache_read_tokens INTEGER",
     #   cache_write — putting that history into the cache; slightly dearer than input.
     "cache_write_tokens INTEGER",
-    # The model that did most of the work, e.g. 'claude-opus-5'. Indexing pass. Used to
-    # pick a pricing tier in pricing.json.
+    # The model that did most of the work, e.g. 'claude-opus-5'. Indexing pass. Shown on
+    # the card; pricing goes by each usage event's own model.
     "model_used TEXT",
     # JSON array of every model seen in the session, for sessions that switched mid-way.
     # Written by the cost pass, which has to read them all anyway.
@@ -217,9 +218,9 @@ ADDITIVE_COLUMNS = [
     # When the SessionEnd hook last saw this session finish. Used to tell "ended and
     # settled" from "still being written to".
     "end_logged_at TIMESTAMP",
-    # List-price equivalent in US dollars for the token counts above. Written by
-    # scripts/compute-costs.py. Under a flat subscription nothing is actually billed per
-    # session, so the UI shows this with '≈' as an intensity signal.
+    # Value at public API list price, in US dollars, of the token counts above. Written
+    # by scripts/compute-costs.py. Under a flat subscription nothing is actually billed
+    # per session, so the UI labels it "at API list price", never as money spent.
     "cost_usd REAL",
     # When the LLM enrichment pass last ran for this session. scripts/enrich-sessions.py
     # compares it with last_activity to skip sessions that have not changed since.
@@ -249,8 +250,11 @@ ADDITIVE_COLUMNS = [
     # cost_usd written before v3 from session totals at one model's rate — kept, not
     # trusted). NULL = never priced.
     "cost_basis TEXT",
-    # 1 when every call in the session was priced, 0 when any could not be (unknown model
-    # or unit) or the figure is a legacy estimate. NULL = never priced.
+    # Completeness of cost_usd, the LIST-price value: 1 when every call in the session was
+    # priced, 0 when any could not be (unknown model or unit), an aggregate sits on a model
+    # priced by prompt size, calls are missing, or the figure is a legacy estimate. Since
+    # schema v4 it says nothing about the billed figure — that is billed_complete.
+    # NULL = never priced.
     "cost_complete INTEGER",
     # Which pricing.json snapshot the session was priced with.
     "price_version TEXT",
@@ -258,6 +262,27 @@ ADDITIVE_COLUMNS = [
     "premium_requests REAL",
     # When the cost pass last priced this session from its usage_events.
     "cost_computed_at TIMESTAMP",
+    # --- schema v4: completeness of cost_billed_usd, kept apart from cost_complete. The two
+    # differ for a gateway OpenCode session: a model with no list price leaves the list
+    # value incomplete, yet the cost OpenCode recorded on every message is exact. By basis:
+    #   'source'        1 when every call with tokens has a recorded cost and none is
+    #                   missing, else 0
+    #   'list-price'    equal to cost_complete (the billed figure IS the list figure)
+    #   'free'          1 (nothing is paid, so 0.0 is exact)
+    #   'subscription'  NULL (nothing is billed per session)
+    #   'legacy'        0
+    # Written by usage.rollup_session(); rows from before v4 are backfilled by
+    # _backfill_billed_complete() below.
+    "billed_complete INTEGER",
+    # How many of the session's usage events the last roll-up knew were missing (not
+    # stored, unverified or undated). Kept so a later roll-up from the stored events alone
+    # — the relabel pass in scripts/compute-costs.py, after a [billing] change — can tell
+    # "events missing" from "a model with no list price": both leave cost_complete 0, and
+    # under a subscription billed_complete is NULL, so without this column a session
+    # moved to a subscription and back could not get an exact billed figure back.
+    # NULL = rolled up before this column existed (the relabel pass then falls back to
+    # the flags). Written by usage.rollup_session() with the other cost columns.
+    "missing_events INTEGER",
 ]
 
 
@@ -345,12 +370,51 @@ def _mark_legacy_costs(conn: sqlite3.Connection) -> int:
     return opencode + legacy
 
 
+def _backfill_billed_complete(conn: sqlite3.Connection) -> int:
+    """Fill billed_complete on rows that have a cost basis but no value yet — the rows
+    written before schema v4. Returns how many rows were filled.
+
+    The value follows the rule usage.rollup_session() writes, read from what is stored:
+      'legacy'      0 — a pre-v3 estimate is never an exact billed figure;
+      'free'        1;
+      'list-price'  the row's cost_complete (its billed figure is its list figure);
+      'source'      1 when the session has no stored event with tokens and no recorded
+                    cost, else 0. A 'source' row with no stored events at all is a pre-v3
+                    OpenCode figure — OpenCode's own recorded total, which
+                    _mark_legacy_costs() above copied into cost_billed_usd — so it is 1.
+                    A missing call cannot be seen in stored events, so a session read
+                    incompletely before v4 can be 1 here until its next roll-up, which
+                    recomputes it (and cost_complete) under the full rule.
+      'subscription' and anything else: left NULL.
+    cost_complete is never touched: the next nightly roll-up recomputes it under the v4
+    rule (list value only). Runs on every migrate, after _mark_legacy_costs so the rows it
+    labels are filled in the same pass; the `billed_complete IS NULL` filter makes a
+    second run a no-op and never overwrites a value a roll-up wrote.
+    """
+    # HAS_TOKENS is unqualified: inside this subquery its names resolve to usage_events
+    # (the innermost FROM), not to the sessions row being updated, whose token columns
+    # share those names.
+    return conn.execute(
+        "UPDATE sessions SET billed_complete = CASE cost_basis "
+        "  WHEN 'legacy' THEN 0 "
+        "  WHEN 'free' THEN 1 "
+        "  WHEN 'list-price' THEN cost_complete "
+        "  WHEN 'source' THEN NOT EXISTS (SELECT 1 FROM usage_events e "
+        "       WHERE e.session_id = sessions.session_id AND e.source_usd IS NULL "
+        f"      AND {HAS_TOKENS}) "
+        "END "
+        "WHERE billed_complete IS NULL "
+        "AND cost_basis IN ('legacy', 'free', 'list-price', 'source')"
+    ).rowcount
+
+
 def migrate(conn: sqlite3.Connection) -> None:
     """Bring `conn`'s database up to the current schema, then stamp the version.
 
     Steps in order: base tables -> additive columns -> archive-reason backfill ->
-    cost-basis labels -> indexes -> optional FTS5 and vector tables -> PRAGMA user_version.
-    Commits at the end. The two backfills run on every call, not once: each touches only
+    cost-basis labels -> billed-completeness backfill -> indexes -> optional FTS5 and
+    vector tables -> PRAGMA user_version.
+    Commits at the end. The three backfills run on every call, not once: each touches only
     rows still missing its value, so a repeat run is a no-op unless a writer has left a
     gap since (see _mark_legacy_costs for what that means for cost writers).
 
@@ -363,6 +427,7 @@ def migrate(conn: sqlite3.Connection) -> None:
         _add_column_if_missing(conn, "sessions", col_def)
     _backfill_archive_reason(conn)
     _mark_legacy_costs(conn)
+    _backfill_billed_complete(conn)
     # Covers the tool's most common query shape: "the newest sessions of one CLI".
     # Putting last_activity DESC in the index lets SQLite read the rows already in order
     # instead of sorting the whole table.

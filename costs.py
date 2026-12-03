@@ -15,7 +15,8 @@ There are five kinds, and they cost wildly different amounts:
                      price of an input token, which is why long sessions cost far less than
                      their raw size suggests
 
-See docs/GLOSSARY.md ("Token", "Cache read / cache write tokens", "Pricing tier").
+See docs/GLOSSARY.md ("Token", "Cache read / cache write tokens", "Price row", "Pricing
+tier").
 
 The unit priced here is one **usage event** (usage.UsageEvent): the usage one API
 response reported. price_event() turns one event into its public list price:
@@ -38,9 +39,9 @@ session's figures up in the registry. Nothing here touches the network or the da
 it is pure arithmetic over pricing.json, so it is cheap to call in a loop.
 
 Caveat worth repeating to a newcomer: under a flat monthly subscription no money is
-actually billed per session, so the figure is the public list-price *equivalent* and the
-UI shows it with `≈` as an intensity signal (see docs/ARCHITECTURE.md, "Cost is notional
-under a subscription").
+actually billed per session, so this figure is the session's *value at API list price* —
+an intensity measure — and the money spent is the plan's fee (see docs/ARCHITECTURE.md,
+"Two figures: list value and billed money").
 """
 from __future__ import annotations
 

@@ -32,7 +32,8 @@ exactly two writes, both of them explicit user actions:
   * POST /api/sessions/<sid>/restore — copies an aged-out transcript back into the CLI's
     own directory (restore.py) so the session can be resumed again;
   * POST /api/sessions/<sid>/bridge  — writes a primer file under
-    `~/.session-browser/bridges/` for the handoff command it hands back.
+    `sbconfig.bridges_dir()` (`~/.session-browser/bridges/`, beside the registry) for the
+    handoff command it hands back.
 
 Cross-cutting rules worth knowing before reading any single route:
   * **Visibility.** No query here spells the archive flag itself. They compose the named
@@ -79,6 +80,7 @@ import reasoning  # noqa: E402
 import redact as _redact  # noqa: E402
 import restore  # noqa: E402
 import sbconfig  # noqa: E402
+import usage_report  # noqa: E402
 from sources.registry import build_source_registry  # noqa: E402
 
 # The SPA and its assets: session-ui/static/index.html plus the compiled tailwind.css.
@@ -132,9 +134,9 @@ def _check_host():
 
 
 # --- helpers ------------------------------------------------------------------
-# Every query whose rows go through _row_to_dict selects this: the whole row plus the
-# dollar figure to display (indexer.DISPLAY_COST), which _row_to_dict moves into `cost`.
-_SESSION_ROW = f"*, {indexer.DISPLAY_COST} AS display_cost"
+# Every query whose rows go through _row_to_dict selects this: the whole row, whose cost
+# columns _row_to_dict gathers into `cost`.
+_SESSION_ROW = "*"
 
 
 def _row_to_dict(row, raw_index: dict | None = None) -> dict:
@@ -183,20 +185,48 @@ def _row_to_dict(row, raw_index: dict | None = None) -> dict:
     # to place back, whatever the adapter could do.
     d["restore_blocker"] = (None if not d.get("archived") or d["restorable"]
                             else "no-raw-copy" if not has_raw else "unsupported")
-    # One nested object so the SPA can render usage without knowing four column names.
-    # The four token counts are what the CLI reported; `usd` is the session's display
-    # figure (indexer.DISPLAY_COST, selected via _SESSION_ROW): the public list-price
-    # value compute-costs.py derived from them, or — for a session billed by its own
-    # record, as OpenCode is — the cost the CLI recorded. `notional` carries the caveat
-    # with the number: under a flat monthly subscription no per-session money is actually
-    # billed, so the UI shows the figure prefixed with "≈" as an intensity signal, not a bill.
+    # One nested object so the SPA can render usage without knowing the column names. The
+    # token counts are what the CLI reported; the figures and labels come from the cost
+    # accounting (usage.py rolls each session up from its usage events):
+    #   list_usd         cost_usd: the value at public API list price (NULL: nothing priced)
+    #   billed_usd       cost_billed_usd: money actually metered (NULL under a subscription)
+    #   basis            cost_basis: 'list-price' | 'source' | 'subscription' | 'free' |
+    #                    'legacy', or NULL when never priced
+    #   complete         cost_complete as a boolean: is list_usd whole?
+    #   billed_complete  billed_complete as a boolean: is billed_usd whole? (NULL under a
+    #                    subscription, and when never priced)
+    #   cache_write_1h   the 1-hour share of cache_write (which counts all cache writes)
+    #   premium_requests Copilot's premium-request count; NULL for every other CLI
+    #   price_version    the pricing.json version the row was priced with
+    # Which figure a screen shows, and the words around it, is decided from basis and the
+    # two flags (usage_report.cost_label, and the SPA's fmtCost) — never from one column.
     d["cost"] = {
-        "usd": d.pop("display_cost", None),
+        "list_usd": d.get("cost_usd"), "billed_usd": d.get("cost_billed_usd"),
+        "basis": d.get("cost_basis"), "complete": _flag(d.get("cost_complete")),
+        "billed_complete": _flag(d.get("billed_complete")),
         "input": d.get("input_tokens"), "output": d.get("output_tokens"),
         "cache_read": d.get("cache_read_tokens"), "cache_write": d.get("cache_write_tokens"),
-        "notional": sbconfig.COST_IS_NOTIONAL,
+        "cache_write_1h": d.get("cache_write_1h_tokens"),
+        "premium_requests": d.get("premium_requests"), "price_version": d.get("price_version"),
     }
     return d
+
+
+def _flag(value) -> bool | None:
+    """A 0/1 completeness column as a JSON boolean; NULL (unknown) stays None."""
+    return None if value is None else bool(value)
+
+
+def _billing_payload() -> dict:
+    """The billing fields /api/stats returns: `billing` — the {mode, plan, monthly_usd}
+    of Claude's billing (the flat [billing] table unless a [billing.claude] overrides
+    it) — and `billing_by_source`, every configured CLI's full billing_for() dict. Never
+    raises: a bad table shows as mode null (sbconfig.billing_shown). The Usage tab reads
+    its billing from /api/stats/timeseries (by_source[].billing, month.subscriptions)."""
+    claude = sbconfig.billing_shown("claude")
+    return {"billing": {k: claude[k] for k in ("mode", "plan", "monthly_usd")},
+            "billing_by_source": {s: sbconfig.billing_shown(s)
+                                  for s in sbconfig.CONFIG.get("sources", {})}}
 
 
 def _is_active(last_activity: str | None) -> bool:
@@ -640,9 +670,16 @@ def _build_context(conn, sid: str) -> tuple[str, str] | None:
     reasoning = list(reversed(reasoning))
 
     cost = d.get("cost", {})
-    # Total tokens = everything the session sent and received, including the cached parts.
-    # `or 0` per column, not one SUM: a single NULL column would otherwise zero the lot.
-    tot = sum(int(cost.get(k) or 0) for k in ("input", "output", "cache_read", "cache_write"))
+    # The cost text is the card's own (usage_report.cost_label, the twin of the SPA's
+    # fmtCost): "$X billed", "$X at API list price", "≥ $X metered", "unpriced", ... —
+    # the figure the session's cost basis makes meaningful, and a partial one only ever
+    # as a lower bound.
+    cost_text, _ = usage_report.cost_label(cost)
+    # Work tokens (input, output, cache writes) and cache reads are printed apart: the
+    # re-read history dwarfs the rest and costs a tenth as much. `or 0` per column: a
+    # single NULL column must not zero the lot.
+    work = sum(int(cost.get(k) or 0) for k in ("input", "output", "cache_write"))
+    cache_read = int(cost.get("cache_read") or 0)
     # /resume refuses archived rows; the primer must not hand out `cr` for them.
     resume = (f"restore it first (transcript aged out{' on ' + d['archived_at'][:10] if d.get('archived_at') else ''})"
               if d.get("archived") else f"`cr {sid}`")
@@ -656,7 +693,8 @@ def _build_context(conn, sid: str) -> tuple[str, str] | None:
         f"- **Session:** `{sid}`  ·  **Source:** {d['cli_source']}  ·  **Model:** {d.get('model_used') or '—'}",
         f"- **Project:** {d.get('folder_name')}  ·  **cwd:** `{d.get('cwd') or ''}`",
         f"- **Activity:** {d.get('start_time','')} → {d.get('last_activity','')}  ·  {d.get('turn_count',0)} turns",
-        f"- **Usage:** {tot:,} tokens" + (f"  ·  ≈${cost['usd']:.2f} (API list-price equiv)" if cost.get('usd') is not None else ""),
+        f"- **Usage:** {work + cache_read:,} tokens ({work:,} + {cache_read:,} cache read)"
+        + (f" · {cost_text}" if cost_text else ""),
         f"- **Resume this session:** {resume}",
         "",
         "## Goal",
@@ -814,7 +852,8 @@ def _build_bridge(conn, sid: str, target: str) -> dict | None:
 
     Takes the context primer from _build_context(), puts a short instruction header in
     front of it ("you are taking over an in-progress task ..."), saves the result to
-    `~/.session-browser/bridges/<id8>-<source>-to-<target>.md`, and formats the matching
+    `<bridges dir beside the registry>/<id8>-<source>-to-<target>.md` (sbconfig.bridges_dir
+    of the file `conn` has open), and formats the matching
     _BRIDGE_CMD template around that path.
 
     Returns {command, primer, path, target, source, origin_cwd_exists}, or None if there
@@ -859,7 +898,12 @@ def _build_bridge(conn, sid: str, target: str) -> dict | None:
     # The primer goes to a file rather than into the command itself: it is a page of
     # Markdown, far past what a shell will accept as one pasted argument, and a file can
     # be re-read or edited before the handoff is actually run.
-    bridges = Path.home() / ".session-browser" / "bridges"
+    # Beside the registry this connection has open (sbconfig.bridges_dir, resolved now,
+    # not when sbconfig was imported), so `sb demo` — or a test that pins a temp
+    # registry — writes into its own sandbox rather than the real ~/.session-browser.
+    # An in-memory registry has no file (''), and falls back to sbconfig.DB_PATH's folder.
+    db_file = next((r[2] for r in conn.execute("PRAGMA database_list") if r[1] == "main"), "")
+    bridges = sbconfig.bridges_dir(db_file or None)
     bridges.mkdir(parents=True, exist_ok=True)
     fpath = bridges / f"{sid[:8]}-{source}-to-{target}.md"
     fpath.write_text(primer, encoding="utf-8")
@@ -896,7 +940,8 @@ def api_bridge(sid: str):
     403 the CSRF header is missing. 400 the target is unknown. 409 the target CLI is not
     installed on this machine. 404 no session with that id.
 
-    Side effect: writes one file under ~/.session-browser/bridges/. Nothing is executed.
+    Side effect: writes one file under sbconfig.bridges_dir() (~/.session-browser/bridges/
+    on a normal install). Nothing is executed.
     """
     # This endpoint writes a primer file to disk. POST + a custom header keeps
     # cross-origin pages out: an <img>/<form> can send neither, and fetch()
@@ -1011,92 +1056,61 @@ def api_reasoning(sid: str):
                     "title": row["title"] or row["first_message"]})
 
 
+def _now():
+    """The current time, UTC. A module function so the tests can pin "this month"."""
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc)
+
+
+# The keys /api/stats/timeseries answers with (usage_report.build), each null when the
+# figures could not be built.
+_USAGE_KEYS = ("per_day", "by_model", "by_project", "by_source", "month", "coverage",
+               "billing_errors")
+
+
 @app.get("/api/stats/timeseries")
 def api_stats_timeseries():
-    """Aggregates for the usage dashboard — all derived from existing columns via
-    GROUP BY (no schema change). Powers the activity heatmap, per-day tokens/cost,
-    and per-model / per-project / per-source breakdowns.
+    """GET /api/stats/timeseries -> everything the Usage tab draws, built on usage_events
+    (one row per billed API response) by usage_report.build(), which documents each key:
 
-    GET /api/stats/timeseries -> {per_day, by_model, by_project, by_source, totals,
-    month_cost, billing, notional}. No parameters. Always 200.
+      {per_day, by_model, by_project, by_source, month, coverage, billing_errors, error}
 
-    Every list is `[{"...": name, "sessions": n, "tokens": n, "cost": usd}, ...]`. All five
-    queries share the same shape, so read the first one and the rest follow:
-      * `COALESCE(x, 0)` per token column before adding, never `SUM(a+b+c+d)` — in SQL
-        anything + NULL is NULL, so one missing column would zero a whole session's tokens;
-      * `indexer.VISIBLE` everywhere, so aged-out sessions still count (that spend really
-        happened) while subagent noise never does;
-      * `cost` sums indexer.DISPLAY_COST: the public list-price equivalent, or a
-        source-billed session's recorded cost (OpenCode). `notional` in the response says
-        whether it is money actually billed — under a flat subscription it is not, and the
-        UI prefixes it with "≈".
+      * per_day — per UTC event day: sessions (distinct sessions with usage that day),
+        work_tokens, cache_read_tokens, list_usd, billed_usd. Drives the heatmap.
+      * by_model / by_project / by_source — the same figures per group; by_source also
+        carries the CLI's `billing` ({mode, plan, monthly_usd, cost_provider, assumed})
+        and Copilot's premium_requests.
+      * month — this UTC calendar month: list_usd (value at API list price), billed_usd
+        (money metered by api/free sources), the flat subscriptions in use with their fees
+        (subscription_usd, subscription_usd_complete, subscriptions[]).
+      * coverage — how many visible sessions are priced, incomplete, on the old method,
+        which models have no list price or were recorded at $0, and the prices' version.
+      * billing_errors — one {source, error} per CLI whose [billing] table is unreadable.
+    A money figure is null when nothing contributed one, never 0 for "unknown".
 
-    Read-only.
+    No parameters. Always 200: if building the figures fails, every key above is null,
+    `error` says why in one line (null otherwise) and one line goes to stderr, so the tab
+    shows a message rather than the page breaking. Read-only.
     """
     conn = indexer.connect()
     try:
-        # per-day: session count, tokens, cost — last 365 days
-        # substr(last_activity,1,10) takes the 'YYYY-MM-DD' out of the stored timestamp —
-        # cheap because the column's own text layout makes the date a fixed-width prefix.
-        # Rows with an empty timestamp are dropped; they would group under a blank day.
-        # Ordered ascending so the heatmap can be drawn straight through.
-        per_day = [dict(r) for r in conn.execute(
-            "SELECT substr(last_activity,1,10) AS day, COUNT(*) AS sessions, "
-            "COALESCE(SUM(COALESCE(input_tokens,0)+COALESCE(output_tokens,0)+COALESCE(cache_read_tokens,0)+COALESCE(cache_write_tokens,0)),0) AS tokens, "
-            f"COALESCE(SUM({indexer.DISPLAY_COST}),0) AS cost "
-            f"FROM sessions WHERE {indexer.VISIBLE} AND last_activity!='' "
-            "GROUP BY day ORDER BY day"
-        ).fetchall()]
-        # Per model, most expensive first, top 20. A session whose model was never
-        # recorded groups under the literal 'unknown' rather than vanishing into NULL.
-        by_model = [dict(r) for r in conn.execute(
-            "SELECT COALESCE(model_used,'unknown') AS model, COUNT(*) AS sessions, "
-            "COALESCE(SUM(COALESCE(input_tokens,0)+COALESCE(output_tokens,0)+COALESCE(cache_read_tokens,0)+COALESCE(cache_write_tokens,0)),0) AS tokens, "
-            f"COALESCE(SUM({indexer.DISPLAY_COST}),0) AS cost FROM sessions WHERE {indexer.VISIBLE} "
-            "GROUP BY model ORDER BY cost DESC LIMIT 20"
-        ).fetchall()]
-        # Per project, top 15 by cost. NULLIF(folder_name,'') turns the empty string into
-        # NULL so COALESCE can catch both "never recorded" and "recorded as empty" and
-        # label them with a dash — the dropdown drops such rows, the chart shows them.
-        by_project = [dict(r) for r in conn.execute(
-            "SELECT COALESCE(NULLIF(folder_name,''),'—') AS project, COUNT(*) AS sessions, "
-            "COALESCE(SUM(COALESCE(input_tokens,0)+COALESCE(output_tokens,0)+COALESCE(cache_read_tokens,0)+COALESCE(cache_write_tokens,0)),0) AS tokens, "
-            f"COALESCE(SUM({indexer.DISPLAY_COST}),0) AS cost FROM sessions WHERE {indexer.VISIBLE} "
-            "GROUP BY project ORDER BY cost DESC LIMIT 15"
-        ).fetchall()]
-        # Per CLI — no LIMIT, there are only a handful of them.
-        by_source = [dict(r) for r in conn.execute(
-            "SELECT cli_source AS source, COUNT(*) AS sessions, "
-            "COALESCE(SUM(COALESCE(input_tokens,0)+COALESCE(output_tokens,0)+COALESCE(cache_read_tokens,0)+COALESCE(cache_write_tokens,0)),0) AS tokens, "
-            f"COALESCE(SUM({indexer.DISPLAY_COST}),0) AS cost FROM sessions WHERE {indexer.VISIBLE} "
-            "GROUP BY source ORDER BY cost DESC"
-        ).fetchall()]
-        # Grand totals across everything visible — the same sums with no GROUP BY.
-        totals = dict(conn.execute(
-            "SELECT COUNT(*) AS sessions, "
-            "COALESCE(SUM(COALESCE(input_tokens,0)+COALESCE(output_tokens,0)+COALESCE(cache_read_tokens,0)+COALESCE(cache_write_tokens,0)),0) AS tokens, "
-            f"COALESCE(SUM({indexer.DISPLAY_COST}),0) AS cost FROM sessions WHERE {indexer.VISIBLE}"
-        ).fetchone())
-        # this-calendar-month cost (the headline "≈$X of API-equivalent" number)
-        # strftime('%Y-%m-01','now') is the 1st of the current month, '2026-09-01'. That is
-        # a prefix of the stored 'YYYY-MM-DDT...' spelling, and '2026-09-01' sorts at or
-        # below every stamp on that day, so the whole 1st is included.
-        month_cost = conn.execute(
-            f"SELECT COALESCE(SUM({indexer.DISPLAY_COST}),0) FROM sessions WHERE {indexer.VISIBLE} "
-            "AND last_activity >= strftime('%Y-%m-01', 'now')"
-        ).fetchone()[0]
+        try:
+            body, error = usage_report.build(conn, now=_now()), None
+        except Exception as e:  # noqa: BLE001
+            error = " ".join(f"{type(e).__name__}: {e}".split())
+            body = dict.fromkeys(_USAGE_KEYS)
+            print(f"[usage] /api/stats/timeseries: {error}", file=sys.stderr)
     finally:
         conn.close()
-    return jsonify({"per_day": per_day, "by_model": by_model, "by_project": by_project,
-                    "by_source": by_source, "totals": totals, "month_cost": month_cost,
-                    "billing": sbconfig.BILLING, "notional": sbconfig.COST_IS_NOTIONAL})
+    return jsonify({**body, "error": error})
 
 
 @app.get("/api/stats")
 def api_stats():
     """GET /api/stats -> the counts in the page header.
 
-    Body: {total, enriched, folders, archived, by_source, billing}. `enriched` is how many
+    Body: {total, enriched, folders, archived, by_source, billing, billing_by_source}
+    (the billing fields: _billing_payload()). `enriched` is how many
     of those sessions have a written summary; `by_source` is {"claude": 41, "codex": 7};
     `archived` is always the full Archived-tab count regardless of scope, because it is
     what the tab's own badge shows. Always 200, read-only.
@@ -1134,7 +1148,7 @@ def api_stats():
     finally:
         conn.close()
     return jsonify({"total": total, "enriched": enriched, "folders": folders,
-                    "archived": archived, "by_source": by_source, "billing": sbconfig.BILLING})
+                    "archived": archived, "by_source": by_source, **_billing_payload()})
 
 
 # Only when this file is RUN (`python session-ui/app.py`), not when it is imported — the

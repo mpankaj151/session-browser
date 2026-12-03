@@ -65,20 +65,35 @@ each term. Terms are grouped by theme; **bold** marks the defined term.
   however many transcript lines repeat it, and a subagent's events belong to the session
   that spawned it. An *aggregate* event is a whole session's total for one model, for a
   source that records nothing finer (Copilot).
-- **Cost (USD)** — the public list price for a session's tokens (`cost_usd`), summed
-  over its usage events priced from `pricing.json` by `scripts/compute-costs.py`. Under a
-  flat subscription nothing is actually billed per session; the figure is then shown
-  with `≈` as a measure of intensity, not money spent. OpenCode records a per-message
-  cost itself, which is used as-is as the billed figure.
-- **Cost basis** — where a session's billed figure comes from: `subscription` (nothing
-  billed per session), `source` (the CLI's own recorded cost), `list-price`, `free`, or
-  `legacy` (a figure from before per-event pricing, kept until it is re-costed).
-  `list-price` and `free` are set by per-source billing, which arrives in a later
-  release; until then nothing writes them. `cost_complete` is 0 when any event could
-  not be priced.
-- **Pricing tier** — one price row in `pricing.json`: the per-million-token prices for a
-  model, listed under its exact id and in force from a dated `from` day. A few models
-  split a row into prompt-size tiers, chosen per request.
+- **List value** — what a session's tokens are worth at public API list prices
+  (`cost_usd`; `list_usd` in the API and reports): its usage events priced from
+  `pricing.json` by `scripts/compute-costs.py`. Under a flat subscription this is an
+  intensity measure, not money spent — the UI says "$X at API list price". NULL
+  (shown "unpriced" or "—") when no event could be priced; never a guessed $0.
+- **Billed figure** — money actually metered for a session (`cost_billed_usd`;
+  `billed_usd`): its tokens at list price for a CLI billed per use, the cost the CLI
+  recorded itself for OpenCode ("$X billed"), $0 for a free CLI. NULL under a
+  subscription, where no session is billed — the plan's monthly fee is the money.
+- **Cost basis** — which figure applies to a session and how it was reached:
+  `subscription` (list value only; nothing billed per session), `list-price` (billed
+  per use at list price — "metered"), `source` (the CLI's own recorded cost —
+  "billed"), `free`, or `legacy` (a figure from before per-event pricing whose
+  transcript is gone, kept and shown as "(old method)"). Set per CLI by config.toml's
+  `[billing]` table and its `[billing.<cli>]` overrides (see docs/SETUP.md, "Billing
+  per CLI").
+- **Complete / incomplete** — whether a figure covers all of a session's usage.
+  `cost_complete` is about the list value (0 when an event has no list price),
+  `billed_complete` about the billed figure (0 when a message has no recorded cost or
+  usage could not be read; NULL under a subscription). An incomplete figure is a
+  lower bound and is shown as "≥ $X". The two are separate: a gateway model with no
+  list price but a recorded cost is list-incomplete yet billed-exact.
+- **Price row** — one dated entry for a model in `pricing.json`: its per-million-token
+  prices, listed under the model's exact id and in force from a `from` day, so a price
+  change applies from the day it took effect.
+- **Pricing tier** — a prompt-size band inside a price row: a few models charge more
+  per token once a single request's prompt passes a threshold, so the tier is chosen
+  per request. An aggregate event (Copilot), whose requests are unknown, takes the
+  first tier and is marked incomplete.
 
 ## What this tool derives from a session
 

@@ -60,7 +60,8 @@ Keep it pasteable: no H1 fluff above the fold, bullets over paragraphs.
 **Skills & tools** (derived from topics and session types — technologies
   exercised, not a keyword dump)
 **Stats appendix** (table: sessions, non-trivial, active days, by_type,
-  by_outcome, by_source, notional cost)
+  by_outcome, by_source, value at API list price, billed spend, subscriptions
+  — see SKILL.md, "Money in the report")
 ```
 
 Impact and Themes are the sections managers read — write them from the
