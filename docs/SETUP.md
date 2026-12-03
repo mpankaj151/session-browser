@@ -119,8 +119,9 @@ that fee — so name the plan when a CLI has its own fee.
 The plan and fee in `config.toml.example` ("Claude Max 5x", $100) are an example.
 Until your own `config.toml` sets `plan` or `monthly_usd` — in `[billing]` or the
 CLI's own table — the Usage tab shows that subscription as "Claude Max 5x $100/mo
-(default — set your plan in config.toml)" and leaves it out of the "N× the fee"
-comparison, and `sb stats` marks it "(default)".
+(default — set your plan in config.toml)", gives it no "(N×)" comparison and never
+adds its fee to the subscription total (the headline says "+ a default plan not
+confirmed"), and `sb stats` marks it "(default)".
 
 A personal laptop — Claude Code on a subscription, OpenCode on local or free
 models:

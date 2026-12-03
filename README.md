@@ -85,13 +85,18 @@ sb refresh [--enrich] # run the indexing pipeline now
 A GitHub-style activity heatmap, per-model/project/CLI breakdowns, and a
 headline in two figures, never one:
 
-- *"Subscriptions: $100 this month (Claude Max 5x $100/mo). The same work at API
-  list price: $171 (1.7× the fee)."* — what your flat plans cost, and what the
-  same work would have cost at public API prices: an intensity measure, not money
-  you paid. A plan you never set in `config.toml` is marked as the shipped default
-  and left out of the multiple.
+- *"Subscriptions: $100 this month (Claude Max 5x $100/mo · $171 of work at list
+  price (1.7×)). The same work at API list price: $171."* — what your flat plans
+  cost, and what the same work would have cost at public API prices: an intensity
+  measure, not money you paid. A plan you never set in `config.toml` is listed as
+  the shipped default ("a default plan not confirmed"), never added to the total,
+  and gets no multiple.
 - *"Metered spend this month: $0.13."* — money actually billed per use (an API
   key, or a gateway whose cost OpenCode recorded).
+
+A figure that is only a lower bound — some session behind it has usage that could
+not be priced — reads "≥ $X", with the reason as its tooltip; an amount under half
+a cent reads "<$0.01", never as a $0.00 it was not.
 
 Work tokens (input, output, cache writes) and cache reads are shown as separate
 numbers, and a coverage line says how much could be priced: sessions priced,
