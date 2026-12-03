@@ -123,17 +123,16 @@ archive_dir = "~/claude-reasoning-archive"
 # at list price from pricing.json (the default), "source" = the cost the CLI
 # recorded itself. An unknown mode or cost_provider skips that CLI's cost pass
 # with one error line; mode and cost_provider ignore case. Give each plan its own
-# monthly_usd: a [billing.<cli>] table that names another plan without one shows
-# its fee as unknown, never the [billing] plan's.
+# monthly_usd: a plan you name without one (in [billing] or a [billing.<cli>]) has
+# an unknown fee, never another plan's; plan names ignore case and spaces.
 [billing]                       # default for any source without its own table
 mode        = "subscription"    # subscription | api | free
 plan        = "Claude Max 5x"
 monthly_usd = 100
 
 [billing.opencode]
-mode          = "api"
-plan          = ""
-monthly_usd   = 0               # no flat fee: billed per use
+mode          = "api"           # billed per use; plan and monthly_usd only matter under
+                                # mode = "subscription"
 cost_provider = "source"        # OpenCode records its own per-message cost
 
 # [billing.codex]

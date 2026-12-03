@@ -3930,23 +3930,36 @@ def _cfg(text: str | None) -> dict:
     return sbconfig.load_config(path, _REPO / "config.toml.example")
 
 
+def _set_billing(cfg) -> tuple:
+    """Make sbconfig's billing that of `cfg` (a load_config() result): the merged
+    [billing] table and the two raw layers billing_for() judges plans and fees on.
+    Returns what was there, for _restore_billing."""
+    saved = (sbconfig.CONFIG.get("billing"), sbconfig._DEFAULT_CONFIG, sbconfig._USER_CONFIG)
+    sbconfig.CONFIG["billing"] = cfg.get("billing", {})
+    sbconfig._DEFAULT_CONFIG, sbconfig._USER_CONFIG = cfg.defaults, cfg.user
+    return saved
+
+
+def _restore_billing(saved: tuple) -> None:
+    sbconfig.CONFIG["billing"], sbconfig._DEFAULT_CONFIG, sbconfig._USER_CONFIG = saved
+
+
 # Billing in every test of this suite follows the committed defaults, never the
 # config.toml of the machine running it (record_session with billing=None reads it).
-sbconfig.CONFIG["billing"] = _cfg(None)["billing"]
+_set_billing(_cfg(None))
 
 
 def _with_billing(text: str | None, fn):
     """Run fn() with sbconfig's [billing] as config.toml `text` layered over the example."""
-    saved = sbconfig.CONFIG.get("billing")
-    sbconfig.CONFIG["billing"] = _cfg(text).get("billing", {})
+    saved = _set_billing(_cfg(text))
     try:
         return fn()
     finally:
-        sbconfig.CONFIG["billing"] = saved
+        _restore_billing(saved)
 
 
 _OLD_FLAT = '[billing]\nmode = "subscription"\nplan = "Claude Max 5x"\nmonthly_usd = 100\n'
-_OC_SOURCE = {"mode": "api", "plan": "", "cost_provider": "source"}
+_OC_SOURCE = {"mode": "api", "cost_provider": "source"}
 
 
 def _billing_of(cfg, source, *keys):
@@ -3980,9 +3993,13 @@ def test_legacy_flat_billing_config_still_works():
                          'plan = "ChatGPT Business"\nmonthly_usd = 30\n')):
         cfg = _cfg(text)
         assert _billing_of(cfg, "opencode", *_OC_SOURCE) == _OC_SOURCE, (label, cfg["billing"])
+        # Exactly as before the fee rules: plan and fee as that config states them.
+        plan, fee = (("ChatGPT Business", 30) if "ChatGPT" in text else ("Claude Max 5x", 100))
         for src in ("claude", "codex", "copilot"):
             b = sbconfig.billing_for(src, cfg)
-            assert (b["mode"], b["cost_provider"]) == ("subscription", "computed"), (label, src, b)
+            assert b == {"mode": "subscription", "plan": plan, "monthly_usd": fee,
+                         "cost_provider": "computed"}, (label, src, b)
+            assert _with_billing(text, lambda: sbconfig.billing_for(src)) == b, (label, src)
     assert sbconfig.billing_for("codex", _cfg(_OLD_FLAT)) == {
         "mode": "subscription", "plan": "Claude Max 5x", "monthly_usd": 100,
         "cost_provider": "computed"}
@@ -4099,8 +4116,11 @@ def test_billing_for_normalises_values():
         cfg = _cfg(_OLD_FLAT + f'[billing.codex]\nmonthly_usd = {raw}\n')
         assert sbconfig.billing_for("codex", cfg)["monthly_usd"] == want, (raw, want)
     assert sbconfig.billing_for("codex", {"billing": {"mode": "api"}})["monthly_usd"] is None
-    # OpenCode is billed per use: no flat fee inherited from the [billing] table's $100.
-    assert sbconfig.billing_for("opencode", _cfg(_OLD_FLAT))["monthly_usd"] == 0
+    # OpenCode is billed per use (api): the example no longer gives it a plan or fee, so
+    # it shows the flat pair, which matters only under mode = "subscription".
+    oc = sbconfig.billing_for("opencode", _cfg(_OLD_FLAT))
+    assert (oc["mode"], oc["cost_provider"], oc["plan"], oc["monthly_usd"]) == (
+        "api", "source", "Claude Max 5x", 100), oc
     assert sbconfig.billing_for("claude", _cfg(_OLD_FLAT))["monthly_usd"] == 100
     print("  ok  billing_for: mode / cost_provider ignore case and spaces; monthly_usd is a number")
 
@@ -4807,8 +4827,9 @@ def test_usage_bad_billing_config_reports_errors_and_still_answers():
     src = {r["source"]: r for r in v2["by_source"]}
     assert src["codex"]["billed_usd"] is None and src["codex"]["list_usd"] == 3.0, src
     assert src["codex"]["billing"]["mode"] is None, src
+    # Codex's billing cannot be read, so it may be a subscription no one can see.
     assert v2["month"] == {"list_usd": 4.0, "billed_usd": None, "subscription_usd": 100,
-                          "subscription_usd_complete": True,
+                          "subscription_usd_complete": False,
                           "subscriptions": [{"plan": "Claude Max 5x", "monthly_usd": 100, "sources": ["claude"]}]}, v2["month"]
     print("  ok  usage v2: a bad [billing.<cli>] is reported in billing_errors, never a 500")
 
@@ -4986,6 +5007,60 @@ def test_relabel_round_trip_keeps_an_exact_recorded_cost_complete():
     assert flags() == {"oc": ("source", 0, 1), "ocm": ("source", 0, 0)}, flags()
     print("  ok  compute-costs relabel: source -> subscription -> source keeps an exact "
           "recorded cost billed-complete")
+
+
+def _month_of(db, extra):
+    m = _usage_get(db, billing=extra)["v2"]["month"]
+    return m["subscription_usd"], m["subscription_usd_complete"], m["subscriptions"]
+
+
+def test_a_fee_belongs_to_the_plan_it_was_written_with():
+    """Judged on the user's own layer, not the merge over config.toml.example."""
+    db = _three_cli_db()
+    all3 = ["claude", "codex", "copilot"]
+    # A flat plan of the user's own with no fee: unknown, not the example's $100.
+    flat_plus = '[billing]\nmode = "subscription"\nplan = "ChatGPT Plus"\n'
+    assert sbconfig.billing_for("claude", _cfg(flat_plus))["monthly_usd"] is None
+    assert _month_of(db, flat_plus) == (0, False, [
+        {"plan": "ChatGPT Plus", "monthly_usd": None, "sources": all3}])
+    assert _month_of(db, flat_plus + "monthly_usd = 20\n") == (20, True, [
+        {"plan": "ChatGPT Plus", "monthly_usd": 20, "sources": all3}])
+    # A fee alone applies to the example's plan.
+    assert sbconfig.billing_for("claude", _cfg('[billing]\nmonthly_usd = 200\n'))[
+        "plan"] == "Claude Max 5x"
+    assert sbconfig.billing_for("claude", _cfg('[billing]\nmonthly_usd = 200\n'))[
+        "monthly_usd"] == 200
+    # OpenCode on a subscription of its own, named without a fee.
+    oc_db = _usage_db([("c1", "claude", "2026-11-10T18:00:00.000Z", "a"),
+                       ("o1", "opencode", "2026-11-11T18:00:00.000Z", "b")],
+                      [_ue("c-e", "c1", "claude", "2026-11-05T10:00:00Z", list_usd=1.0,
+                           output_tokens=1),
+                       _ue("o-e", "o1", "opencode", "2026-11-05T10:00:00Z",
+                           model="portkey/glm-5.1", source_usd=0.1, output_tokens=1)])
+    zen = _OLD_FLAT + '[billing.opencode]\nmode = "subscription"\nplan = "OpenCode Zen"\n'
+    assert sbconfig.billing_for("opencode", _cfg(zen))["monthly_usd"] is None
+    assert _month_of(oc_db, zen) == (100, False, [
+        {"plan": "Claude Max 5x", "monthly_usd": 100, "sources": ["claude"]},
+        {"plan": "OpenCode Zen", "monthly_usd": None, "sources": ["opencode"]}])
+    # OpenCode switched to "subscription" and nothing else: the flat plan, counted once.
+    sub = _OLD_FLAT + '[billing.opencode]\nmode = "subscription"\n'
+    assert _month_of(oc_db, sub) == (100, True, [
+        {"plan": "Claude Max 5x", "monthly_usd": 100, "sources": ["claude", "opencode"]}])
+    # The flat plan in another case and spacing is the same plan, with its fee.
+    variant = _OLD_FLAT + '[billing.codex]\nplan = "claude max 5x "\n'
+    assert sbconfig.billing_for("codex", _cfg(variant))["monthly_usd"] == 100
+    assert _month_of(db, variant) == (100, True, [
+        {"plan": "Claude Max 5x", "monthly_usd": 100, "sources": all3}])
+    print("  ok  billing: a fee belongs to the plan it was written with, on the user's layer")
+
+
+def test_subscription_total_is_rounded():
+    db = _three_cli_db()
+    cfg = ('[billing]\nmode = "subscription"\nplan = "Pro"\nmonthly_usd = 9.99\n'
+           '[billing.codex]\nplan = "ChatGPT Plus"\nmonthly_usd = 20\n')
+    total, complete, subs = _month_of(db, cfg)
+    assert (total, complete, len(subs)) == (29.99, True, 2), (total, subs)
+    print("  ok  usage v2: subscription_usd is rounded like every money figure")
 
 
 def test_pricing_age_is_never_negative():

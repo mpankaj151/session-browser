@@ -142,15 +142,19 @@ def build(conn, *, now=None) -> dict:
       subscriptions — the distinct flat subscriptions in use this month, as
       [{"plan", "monthly_usd", "sources"}], by plan name. A source counts when its mode is
       "subscription" and it has at least one event this month. A subscription IS its
-      resolved (plan, monthly_usd) pair: sources that resolve to the same pair are one
+      resolved (plan, monthly_usd) pair, the plan compared by sbconfig.plan_key (case and
+      surrounding spaces ignored; shown as the alphabetically first of its sources wrote
+      it): sources that resolve to the same pair are one
       subscription, whether or not they have a [billing.<source>] table of their own —
       one Claude plan with Codex and Copilot unconfigured, or with a table restating it,
       is one $100 subscription, not two or three. (sbconfig never lends a fee: a table
       naming another plan without its own monthly_usd resolves to monthly_usd None.)
-      subscription_usd — the sum of the KNOWN fees of those subscriptions; 0 when none
-      was used or none has a known fee.
+      subscription_usd — the sum of the KNOWN fees of those subscriptions, rounded like
+      every money figure here; 0 when none was used or none has a known fee.
       subscription_usd_complete — false when any subscription in use has no known fee
-      (monthly_usd None: the UI says "fee not set"), true otherwise.
+      (monthly_usd None: "fee not set"), or when a source with events this month has a
+      billing that cannot be read (it may be a subscription no one can see); true
+      otherwise.
 
     Groupings (lists of dicts; each row's `sessions` = distinct sessions with an event
     in that group): per_day by event day, ascending; by_model by the event's model
@@ -207,20 +211,26 @@ def build(conn, *, now=None) -> dict:
     end = f"{now.year + now.month // 12:04d}-{now.month % 12 + 1:02d}-01"
     in_month = [r for r in rows if r["day"] and start <= r["day"] < end]
     m = _fold(in_month, lambda r: "month", billing).get("month") or {}
-    subs: dict = {}         # (plan, monthly_usd) -> the sources on it
+    subs: dict = {}         # (plan_key(plan), monthly_usd) -> {source: plan as written}
+    unreadable = False      # a source active this month whose billing cannot be read
     for r in in_month:
         b = billing.get(r["source"])
-        if b is not None and b["mode"] == "subscription":
-            subs.setdefault((b["plan"], b["monthly_usd"]), set()).add(r["source"])
-    subscriptions = [{"plan": plan, "monthly_usd": fee, "sources": sorted(srcs)}
-                     for (plan, fee), srcs in sorted(
-                         subs.items(), key=lambda kv: (str(kv[0][0]), kv[0][1] is None,
-                                                       kv[0][1] or 0))]
+        if b is None:
+            unreadable = True
+        elif b["mode"] == "subscription":
+            key = (sbconfig.plan_key(b["plan"]), b["monthly_usd"])
+            subs.setdefault(key, {})[r["source"]] = b["plan"]
+    # Shown with the plan as the alphabetically first of its sources wrote it.
+    subscriptions = sorted(
+        ({"plan": names[min(names)], "monthly_usd": fee, "sources": sorted(names)}
+         for (_, fee), names in subs.items()),
+        key=lambda x: (str(sbconfig.plan_key(x["plan"])), x["monthly_usd"] is None,
+                       x["monthly_usd"] or 0))
     month = {"list_usd": m.get("list_usd"), "billed_usd": m.get("billed_usd"),
-             "subscription_usd": sum(s["monthly_usd"] for s in subscriptions
-                                     if s["monthly_usd"] is not None),
-             "subscription_usd_complete": all(s["monthly_usd"] is not None
-                                              for s in subscriptions),
+             "subscription_usd": _money(sum(s["monthly_usd"] for s in subscriptions
+                                            if s["monthly_usd"] is not None)),
+             "subscription_usd_complete": not unreadable and all(
+                 s["monthly_usd"] is not None for s in subscriptions),
              "subscriptions": subscriptions}
 
     cov = conn.execute(

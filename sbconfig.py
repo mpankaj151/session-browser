@@ -89,6 +89,17 @@ def config_path() -> Path:
     return Path(os.path.expanduser(env)) if env else _REPO_ROOT / "config.toml"
 
 
+class LayeredConfig(dict):
+    """load_config()'s result: the merged config, plus the two layers it was merged from —
+    `defaults` (config.toml.example as parsed) and `user` (the machine's config.toml as
+    parsed, {} when there is none). The merge loses who wrote a key; billing_for() needs
+    to know, because a plan's fee belongs to the layer that wrote that plan."""
+
+    def __init__(self, merged: dict, defaults: dict, user: dict):
+        super().__init__(merged)
+        self.defaults, self.user = defaults, user
+
+
 def load_config(path: Path | str | None = None, defaults: Path | str | None = None) -> dict[str, Any]:
     """config.toml LAYERED over config.toml.example.
 
@@ -103,19 +114,24 @@ def load_config(path: Path | str | None = None, defaults: Path | str | None = No
     defaults file: `path` is the override (default: config_path()), `defaults` is the
     baseline (default: <repo>/config.toml.example). A missing file on either side is not
     an error — a fresh checkout with no config.toml must still start up.
+
+    Returns a LayeredConfig: the merged dict, which also keeps both layers as parsed.
     """
     defaults_path = Path(defaults) if defaults else _REPO_ROOT / "config.toml.example"
-    cfg = _load_toml(defaults_path) if defaults_path.exists() else {}
+    base = _load_toml(defaults_path) if defaults_path.exists() else {}
     override_path = Path(os.path.expanduser(str(path))) if path else config_path()
-    if override_path.exists():
-        cfg = _deep_merge(cfg, _load_toml(override_path))
-    return cfg
+    user = _load_toml(override_path) if override_path.exists() else {}
+    return LayeredConfig(_deep_merge(base, user) if user else base, base, user)
 
 
 # Read once, at import time. Every module shares this dict, so a config change needs a
 # restart of the watcher / UI — which is what the installer does anyway.
 CONFIG = load_config()
 CONFIG_PATH = config_path()
+# The two layers CONFIG was merged from, as parsed (private: billing_for() reads them to
+# tell which layer wrote a plan and its fee). {} when there is no config.toml.
+_DEFAULT_CONFIG: dict = CONFIG.defaults
+_USER_CONFIG: dict = CONFIG.user
 
 REPO_ROOT = _REPO_ROOT
 
@@ -226,17 +242,62 @@ def _billing_table(config: dict | None) -> dict:
     return table
 
 
-def _resolve(table: dict, own: dict, source: str | None) -> dict:
-    """The flat [billing] keys overlaid with `own` (the source's table), normalised and
-    validated. `source` None resolves the flat default alone."""
-    out = {"mode": table.get("mode", "subscription"), "plan": table.get("plan", ""),
-           "monthly_usd": table.get("monthly_usd"), "cost_provider": "computed"}
-    out.update({key: own[key] for key in out if key in own})
-    # A fee is never borrowed: a source table naming a plan other than the flat table's,
-    # with no monthly_usd of its own, has an unknown fee — not the flat plan's price.
-    # (No plan, or the flat plan itself, inherits the flat fee.)
-    if "plan" in own and "monthly_usd" not in own and own["plan"] != table.get("plan", ""):
-        out["monthly_usd"] = None
+def plan_key(plan):
+    """The form two plan names are compared in: case and surrounding spaces ignored
+    ("claude max 5x " is "Claude Max 5x"). A plan is still shown as written."""
+    return plan.strip().casefold() if isinstance(plan, str) else plan
+
+
+def _table(layer: dict, *keys) -> dict:
+    """layer[keys[0]][keys[1]]... when every step is a table, else {} — for reading a raw
+    layer, whose shape the merged table has already been checked against."""
+    for key in keys:
+        layer = layer.get(key) if isinstance(layer, dict) else None
+    return layer if isinstance(layer, dict) else {}
+
+
+def _over(pair: tuple, layer: dict) -> tuple:
+    """(plan, monthly_usd) after one layer's table over `pair`. A fee belongs to the plan
+    it was written with:
+      the table sets monthly_usd           -> its fee, with its plan (else pair's plan)
+      it sets a plan that differs from     -> that plan, fee None (unknown — never the
+      pair's (plan_key), no monthly_usd       other plan's price)
+      otherwise                            -> its plan as written, if any, and pair's fee
+    """
+    plan, fee = pair
+    if "monthly_usd" in layer:
+        return layer.get("plan", plan), layer["monthly_usd"]
+    if "plan" in layer and plan_key(layer["plan"]) != plan_key(plan):
+        return layer["plan"], None
+    return layer.get("plan", plan), fee
+
+
+def _plan_and_fee(source: str | None, defaults: dict, user: dict) -> tuple:
+    """The resolved (plan, monthly_usd) of `source` (None: the flat default), judged on
+    the layer each key was written in — never on the merged table, which cannot say
+    whether the user set a fee:
+      flat    the example's flat pair, then the user's flat [billing] over it (_over)
+      source  that flat pair, then the example's [billing.<source>], then the user's
+              [billing.<source>], each over the last (_over); a source table that sets
+              neither plan nor fee inherits the flat pair
+    So a user's [billing] plan = "ChatGPT Plus" with no fee has fee None, not the
+    example's Claude Max price; a [billing.<cli>] naming another plan without a fee has
+    fee None; one restating the flat plan (in any case or spacing) shares its fee."""
+    pair = _over(("", None), _table(defaults, "billing"))
+    pair = _over(pair, _table(user, "billing"))
+    if source is not None:
+        pair = _over(pair, _table(defaults, "billing", source))
+        pair = _over(pair, _table(user, "billing", source))
+    return pair
+
+
+def _resolve(table: dict, own: dict, source: str | None, pair: tuple) -> dict:
+    """The flat [billing] mode overlaid with `own` (the source's merged table) for mode
+    and cost_provider, with `pair` (_plan_and_fee) as plan and monthly_usd; normalised
+    and validated. `source` None resolves the flat default alone."""
+    out = {"mode": table.get("mode", "subscription"), "plan": pair[0],
+           "monthly_usd": pair[1], "cost_provider": "computed"}
+    out.update({key: own[key] for key in ("mode", "cost_provider") if key in own})
     out["mode"], out["cost_provider"] = _word(out["mode"]), _word(out["cost_provider"])
     out["monthly_usd"] = _usd(out["monthly_usd"])
     if out["mode"] not in BILLING_MODES:
@@ -262,15 +323,21 @@ def billing_for(source: str, config: dict | None = None) -> dict:
     source without a table of its own — and overlays `[billing.<source>]`. cost_provider
     defaults to "computed" and is read only from the source's own table. mode and
     cost_provider are matched without regard to case or surrounding spaces; monthly_usd
-    is a number (a numeric string is converted) or None — None, too, when the source's
-    table names a different plan from the flat one without a monthly_usd of its own (a
-    fee is never borrowed from another plan).
+    is a number (a numeric string is converted) or None.
+
+    plan and monthly_usd are judged on the layer that wrote them (_plan_and_fee): a fee
+    belongs to the plan it was written with, so a plan the user names without a fee —
+    in [billing] or in [billing.<source>] — has monthly_usd None rather than a fee
+    borrowed from another plan (the example's, or the flat one); a plan restating the one
+    it overrides (case and spaces ignored) keeps that one's fee.
 
     Resolved over CONFIG, so over the layering load_config() does: a config.toml that has
     only the old flat `[billing]` table (or none at all) still inherits the example's
     `[billing.opencode]` (mode "api", cost_provider "source"), because a nested table the
     override does not name is kept; and a user's own `[billing.opencode]` overrides only
-    the keys it sets. `config` replaces CONFIG — for the tests.
+    the keys it sets. `config` replaces CONFIG — for the tests: a LayeredConfig (from
+    load_config) brings its own layers; a plain dict is taken as the user's whole config,
+    with no example layer under it.
 
     Raises BillingConfigError (a ValueError) naming the source and the allowed values for
     a mode outside BILLING_MODES or a cost provider outside COST_PROVIDERS, and when
@@ -283,7 +350,17 @@ def billing_for(source: str, config: dict | None = None) -> dict:
     if not isinstance(own, dict):
         raise BillingConfigError(f"[billing.{source}]",
                                  f"[billing.{source}] must be a table, not {own!r}")
-    return _resolve(table, own, source)
+    return _resolve(table, own, source, _plan_and_fee(source, *_layers(config)))
+
+
+def _layers(config: dict | None) -> tuple[dict, dict]:
+    """(defaults, user) for `config`: CONFIG's own layers when None; a LayeredConfig's
+    layers; a plain dict as the user's whole config over no defaults."""
+    if config is None:
+        return _DEFAULT_CONFIG, _USER_CONFIG
+    if isinstance(config, LayeredConfig):
+        return config.defaults, config.user
+    return {}, config
 
 
 def billing_shown(source: str) -> dict:
@@ -305,7 +382,7 @@ def cost_is_notional() -> bool:
     be read counts as notional: a figure that cannot be confirmed as billed is never
     presented as billed. Never raises."""
     try:
-        return _resolve(_billing_table(None), {}, None)["mode"] != "api"
+        return _resolve(_billing_table(None), {}, None, ("", None))["mode"] != "api"
     except ValueError:
         return True
 

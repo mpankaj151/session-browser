@@ -104,11 +104,13 @@ one CLI, key by key:
 
 With no billing settings at all, OpenCode already shows the cost OpenCode
 recorded: `config.toml.example` ships `[billing.opencode] mode = "api",
-monthly_usd = 0, cost_provider = "source"`, and a `config.toml` that has only the
+cost_provider = "source"`, and a `config.toml` that has only the
 flat `[billing]` table (or none) keeps it. Every other CLI takes the flat
 `[billing]` table. `mode` and `cost_provider` ignore case. Give each plan its own
-`monthly_usd`: a `[billing.<cli>]` table that names a different `plan` without one has
-an unknown fee (shown as "fee not set"), never the flat plan's price.
+`monthly_usd`: a `plan` you name without one — in `[billing]` or a `[billing.<cli>]` —
+has an unknown fee, never another plan's price, and the usage data then reports that
+fee as not set and the month's subscription total as incomplete. Plan names are
+compared ignoring case and surrounding spaces.
 
 A personal laptop — Claude Code on a subscription, OpenCode on local or free
 models:
