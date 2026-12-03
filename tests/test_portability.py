@@ -278,10 +278,13 @@ spec = importlib.util.spec_from_file_location("sb_mcp", sys.argv[1] + "/mcp/sess
 mcp = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mcp)
 rows = c.get("/api/sessions").get_json()
-print(json.dumps({"rows": {s["session_id"]: s["cost"]["usd"] for s in rows},
+usage = c.get("/api/stats/timeseries").get_json()
+print(json.dumps({"rows": {s["session_id"]: s["cost"]["billed_usd"] for s in rows},
+                  "complete": {s["session_id"]: s["cost"]["billed_complete"] for s in rows},
                   "mcp": {s["session_id"]: mcp.get_session_summary(s["session_id"])["cost_usd"]
                           for s in rows},
-                  "total": c.get("/api/stats/timeseries").get_json()["totals"]["cost"]}))
+                  "total": sum(r["billed_usd"] for r in usage["by_source"]),
+                  "error": usage["error"]}))
 """
 
 
@@ -324,8 +327,9 @@ def test_office_laptop_opencode_portkey_v2_registry():
     assert p.returncode == 0, _out(p)[-1500:]
     shown = json.loads(p.stdout.strip().splitlines()[-1])
     assert shown["rows"] == {sid: c for sid, (_, c) in _OFFICE.items()}, shown
+    assert shown["complete"] == {sid: True for sid in _OFFICE}, shown
     assert shown["mcp"] == shown["rows"], shown
-    assert abs(shown["total"] - sum(c for _, c in _OFFICE.values())) < 1e-9, shown
+    assert shown["error"] is None and abs(shown["total"] - sum(c for _, c in _OFFICE.values())) < 1e-9, shown
     stats = lap.script("stats-report.py")            # `sb stats`: the all-time line
     all_line = next(ln for ln in stats.stdout.splitlines() if ln.strip().startswith("all"))
     assert stats.returncode == 0 and all_line.rstrip().endswith("0.13"), _out(stats)[-800:]

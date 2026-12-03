@@ -188,9 +188,10 @@ EMBED_MODEL = CONFIG.get("embeddings", {}).get("model", "all-MiniLM-L6-v2")
 EMBED_BACKEND = CONFIG.get("embeddings", {}).get("backend", "auto")
 
 # How each CLI's usage is billed, which decides what a session's billed figure is. Under a
-# flat subscription no session is billed individually, so the dollar figure computed from
-# token counts is only a list-price equivalent — the UI shows it with "≈". `mode = "api"`
-# (pay per request) is the case where it is real money; "free" means nothing is paid.
+# flat subscription no session is billed individually: the dollar figure computed from
+# token counts is its value at API list price, and the money spent is the plan's monthly
+# fee. `mode = "api"` (pay per request) is the case where the figure is money billed;
+# "free" means nothing is paid.
 BILLING_MODES = ("subscription", "api", "free")
 # Where an "api" source's billed figure comes from: "computed" prices its tokens at list
 # price (pricing.json); "source" takes the cost the CLI recorded itself (OpenCode).
@@ -279,7 +280,8 @@ def _plan_and_fee(source: str | None, defaults: dict, user: dict) -> tuple:
       flat    the example's flat pair, then the user's flat [billing] over it (_over)
       source  that flat pair, then the example's [billing.<source>], then the user's
               [billing.<source>], each over the last (_over); a source table that sets
-              neither plan nor fee inherits the flat pair
+              neither plan nor fee inherits the flat pair — unless it sets a per-use
+              mode (below)
     So a user's [billing] plan = "ChatGPT Plus" with no fee has fee None, not the
     example's Claude Max price; a [billing.<cli>] naming another plan without a fee has
     fee None; one restating the flat plan (in any case or spacing) shares its fee.
@@ -384,6 +386,24 @@ def billing_shown(source: str) -> dict:
     except ValueError as e:
         return {"mode": None, "plan": "", "monthly_usd": None, "cost_provider": None,
                 "error": str(e)}
+
+
+def billing_is_assumed(source: str | None = None, config: dict | None = None) -> bool:
+    """Is the subscription plan and fee resolved for `source` (None: the flat [billing]
+    table) the shipped example's rather than the user's own? True when the user's
+    config.toml sets neither `plan` nor `monthly_usd` in its flat [billing] table nor in
+    [billing.<source>] — so "Claude Max 5x, $100" there is config.toml.example's default,
+    not a fact about this machine, and must be shown as an assumption. `config` as for
+    billing_for(). Never raises: a layer that cannot be read counts as assumed, which
+    only ever adds that caveat."""
+    try:
+        _, user = _layers(config)
+        tables = [_table(user, "billing")]
+        if source is not None:
+            tables.append(_table(user, "billing", source))
+        return not any(key in table for table in tables for key in ("plan", "monthly_usd"))
+    except Exception:  # noqa: BLE001 — a display hint must never fail a page
+        return True
 
 
 def cost_is_notional() -> bool:

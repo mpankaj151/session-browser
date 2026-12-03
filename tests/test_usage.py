@@ -951,9 +951,9 @@ def test_opencode_recorded_cost_survives_upgrade():
                     "cache_write_5m_tokens FROM usage_events")
     assert ev == (f"msg_{sid[4:]}_0", 0, 0.0185, 940, 300), ev
     shown = _app_view(db_path)
-    assert [s["cost"]["usd"] for s in shown["sessions"]] == [0.0185], shown["sessions"]
-    assert abs(shown["usage"]["totals"]["cost"] - 0.0185) < 1e-9, shown["usage"]["totals"]
-    assert abs(shown["usage"]["by_source"][0]["cost"] - 0.0185) < 1e-9, shown["usage"]
+    assert [s["cost"]["billed_usd"] for s in shown["sessions"]] == [0.0185], shown["sessions"]
+    assert [usage_report.cost_label(s["cost"])[0] for s in shown["sessions"]] == ["$0.02 billed"]
+    assert abs(shown["usage"]["by_source"][0]["billed_usd"] - 0.0185) < 1e-9, shown["usage"]
     print("  ok  OpenCode upgrade: no list price, the recorded 0.0185 is billed and displayed")
 
 
@@ -4065,37 +4065,12 @@ def test_unknown_billing_mode_is_loud():
     print("  ok  billing_for: unknown mode / cost provider -> ValueError naming source and values")
 
 
-def _notional_view(text: str, only_opencode: bool) -> tuple:
-    """(an OpenCode row's cost.notional in /api/sessions, /api/stats/timeseries' notional,
-    sbconfig.cost_is_notional()) under config.toml `text`, optionally with every source
-    but OpenCode switched off."""
-    conn = _db_with_session("ses_oc", "opencode")
-    conn.execute("UPDATE sessions SET cost_usd = 0.04, cost_billed_usd = 0.04, "
-                 "cost_basis = 'source', last_activity = '2026-11-29T10:00:00.000Z'")
-    conn.commit()
-    db = conn.execute("PRAGMA database_list").fetchone()[2]
-    conn.close()
-    saved = sbconfig.CONFIG.get("sources")
-    if only_opencode:
-        sbconfig.CONFIG["sources"] = {name: {**cfg, "enabled": name == "opencode"}
-                                      for name, cfg in saved.items()}
-    try:
-        shown = _with_billing(text, lambda: _app_view(db))
-        flag = _with_billing(text, sbconfig.cost_is_notional)
-    finally:
-        sbconfig.CONFIG["sources"] = saved
-    row = next(r for r in shown["sessions"] if r["session_id"] == "ses_oc")
-    return row["cost"]["notional"], shown["usage"]["notional"], flag
-
-
 def test_notional_flag_follows_the_flat_mode():
-    """As before per-source billing: every row's cost.notional and the totals' notional
-    flag (/api/stats/timeseries, stats-report, report-data) follow the flat [billing]
-    mode alone — not the row's source, and not which CLIs are enabled."""
+    """sbconfig.cost_is_notional() (read by stats-report and report-data) follows the flat
+    [billing] mode alone — not a source's own table."""
     api = _OLD_FLAT.replace('"subscription"', '"api"')
-    for only_opencode in (False, True):
-        assert _notional_view(_OLD_FLAT, only_opencode) == (True, True, True), only_opencode
-        assert _notional_view(api, only_opencode) == (False, False, False), only_opencode
+    assert _with_billing(_OLD_FLAT, sbconfig.cost_is_notional) is True
+    assert _with_billing(api, sbconfig.cost_is_notional) is False
     # A source's own table does not move the flag; a bad flat table reads as notional.
     assert _with_billing(_OLD_FLAT + '[billing.claude]\nmode = "api"\n', sbconfig.cost_is_notional)
     assert _with_billing('[billing]\nmode = "metered"\n', sbconfig.cost_is_notional)
@@ -4103,7 +4078,7 @@ def test_notional_flag_follows_the_flat_mode():
     b = _with_billing(_OLD_FLAT + '[billing.codex]\nmode = "prepaid"\n',
                       lambda: sbconfig.billing_shown("codex"))
     assert b["mode"] is None and "prepaid" in b["error"], b
-    print("  ok  notional flag: rows and totals follow the flat [billing] mode, as before")
+    print("  ok  notional flag: follows the flat [billing] mode, as before")
 
 
 def test_billing_for_normalises_values():
@@ -4666,7 +4641,7 @@ def test_usage_per_day_attributes_by_event_date():
         _ue("e2", "s1", "claude", "2026-11-03T09:00:00Z", list_usd=7.0, output_tokens=20),
         _ue("e3", "s1", "claude", "", list_usd=1.0, output_tokens=5)])       # undated
     d = _usage_get(db, billing=_OLD_FLAT.replace('"subscription"', '"api"'))
-    v2 = d["v2"]
+    v2 = d
     assert v2["per_day"] == [
         {"day": "2026-11-01", "sessions": 1, "work_tokens": 10, "cache_read_tokens": 0,
          "list_usd": 5.0, "billed_usd": 5.0},
@@ -4674,8 +4649,6 @@ def test_usage_per_day_attributes_by_event_date():
          "list_usd": 7.0, "billed_usd": 7.0}], v2["per_day"]
     # The undated event is in every total, never in a day.
     assert v2["by_model"][0]["list_usd"] == 13.0 and v2["by_model"][0]["work_tokens"] == 35, v2
-    # The legacy keys keep their meaning: one session, on its last_activity day.
-    assert [(r["day"], r["sessions"]) for r in d["per_day"]] == [("2026-11-03", 1)], d["per_day"]
     print("  ok  usage v2: per_day follows each event's date, not the session's last activity")
 
 
@@ -4683,14 +4656,14 @@ def test_usage_separates_cache_reads_from_work_tokens():
     db = _usage_db([("s1", "claude", "2026-11-03T18:00:00.000Z", "proj")], [
         _ue("e1", "s1", "claude", "2026-11-03T09:00:00Z", list_usd=1.0, input_tokens=10,
             output_tokens=20, cache_write_5m_tokens=30, cache_read_tokens=1000)])
-    v2 = _usage_get(db)["v2"]
+    v2 = _usage_get(db)
     for rows in (v2["per_day"], v2["by_model"], v2["by_project"], v2["by_source"]):
         assert (rows[0]["work_tokens"], rows[0]["cache_read_tokens"]) == (60, 1000), rows
     # 1-hour cache writes are work too.
     db = _usage_db([("s1", "claude", "2026-11-03T18:00:00.000Z", "proj")], [
         _ue("e1", "s1", "claude", "2026-11-03T09:00:00Z", list_usd=1.0, cache_write_1h_tokens=7,
             cache_read_tokens=3)])
-    assert _usage_get(db)["v2"]["per_day"][0]["work_tokens"] == 7
+    assert _usage_get(db)["per_day"][0]["work_tokens"] == 7
     print("  ok  usage v2: work_tokens = input + output + cache writes; cache reads apart")
 
 
@@ -4708,26 +4681,29 @@ def _month_db() -> str:
 
 def test_usage_month_figures_by_billing_mode():
     d = _usage_get(_month_db())
-    assert d["v2"]["month"] == {"list_usd": 50.0, "billed_usd": 2.5, "subscription_usd": 100,
-                               "subscription_usd_complete": True,
-                               "subscriptions": [{"plan": "Claude Max 5x", "monthly_usd": 100, "sources": ["claude"]}]}, d["v2"]
-    src = {r["source"]: r for r in d["v2"]["by_source"]}
+    assert d["month"] == {"list_usd": 50.0, "billed_usd": 2.5, "subscription_usd": 100,
+                          "subscription_usd_complete": True,
+                          "subscriptions": [{"plan": "Claude Max 5x", "monthly_usd": 100,
+                                             "sources": ["claude"], "assumed": False,
+                                             "list_usd": 50.0}]}, d
+    src = {r["source"]: r for r in d["by_source"]}
     assert src["claude"]["billed_usd"] is None and src["claude"]["list_usd"] == 90.0, src
     assert src["opencode"]["billed_usd"] == 2.5 and src["opencode"]["list_usd"] is None, src
     assert src["claude"]["billing"] == {"mode": "subscription", "plan": "Claude Max 5x",
-                                        "monthly_usd": 100, "cost_provider": "computed"}, src
-    assert d["v2"]["billing_errors"] == [], d["v2"]
+                                        "monthly_usd": 100, "cost_provider": "computed",
+                                        "assumed": False}, src
+    assert d["billing_errors"] == [], d
     # A month with nothing in it: no subscription is counted, and there is no figure.
-    assert _usage_get(_month_db(), now="2027-01-02T00:00:00+00:00")["v2"]["month"] == {
+    assert _usage_get(_month_db(), now="2027-01-02T00:00:00+00:00")["month"] == {
         "list_usd": None, "billed_usd": None, "subscription_usd": 0,
         "subscription_usd_complete": True, "subscriptions": []}
     # Claude on api/computed: its list figure is the billed one.
     api = _OLD_FLAT + '[billing.claude]\nmode = "api"\n'
-    assert _usage_get(_month_db(), billing=api)["v2"]["month"] == {
+    assert _usage_get(_month_db(), billing=api)["month"] == {
         "list_usd": 50.0, "billed_usd": 52.5, "subscription_usd": 0,
         "subscription_usd_complete": True, "subscriptions": []}
     free = _OLD_FLAT + '[billing.claude]\nmode = "free"\n'
-    assert _usage_get(_month_db(), billing=free)["v2"]["month"]["billed_usd"] == 2.5
+    assert _usage_get(_month_db(), billing=free)["month"]["billed_usd"] == 2.5
     print("  ok  usage v2: month list / billed / subscription follow each source's billing")
 
 
@@ -4739,13 +4715,13 @@ def test_usage_month_counts_one_shared_subscription_once():
     events = [_ue(f"{s}-e", f"{s}1", s, "2026-11-05T10:00:00Z", list_usd=1.0, output_tokens=1)
               for s in ("claude", "codex", "copilot")]
     db = _usage_db(sessions, events)
-    assert _usage_get(db)["v2"]["month"]["subscription_usd"] == 100
+    assert _usage_get(db)["month"]["subscription_usd"] == 100
     own = _OLD_FLAT + '[billing.codex]\nplan = "ChatGPT Business"\nmonthly_usd = 30\n'
-    assert _usage_get(db, billing=own)["v2"]["month"]["subscription_usd"] == 130
+    assert _usage_get(db, billing=own)["month"]["subscription_usd"] == 130
     # Only Codex active this month: the default plan it resolves to is still counted once.
     db = _usage_db([("x1", "codex", "2026-11-10T18:00:00.000Z", "a")],
                    [_ue("x-e", "x1", "codex", "2026-11-05T10:00:00Z", list_usd=1.0, output_tokens=1)])
-    assert _usage_get(db)["v2"]["month"]["subscription_usd"] == 100
+    assert _usage_get(db)["month"]["subscription_usd"] == 100
     print("  ok  usage v2: one flat default subscription is counted once across CLIs")
 
 
@@ -4772,7 +4748,7 @@ def test_usage_coverage_lists_unpriced_models_and_incomplete_sessions():
               "billed_complete = 0 WHERE session_id = 'lg'")
     c.commit()
     c.close()
-    cov = _usage_get(db, now="2026-12-09T08:00:00+00:00")["v2"]["coverage"]
+    cov = _usage_get(db, now="2026-12-09T08:00:00+00:00")["coverage"]
     assert cov == {"sessions": 6, "priced": 4, "incomplete": 4, "legacy": 1,
                    "billed_incomplete": 2,
                    # most events first, then by name
@@ -4783,34 +4759,10 @@ def test_usage_coverage_lists_unpriced_models_and_incomplete_sessions():
                    "price_version": costs.load_pricing()["version"],
                    "pricing_age_days": (date(2026, 12, 9) - date.fromisoformat(
                        costs.load_pricing()["version"])).days}, cov
-    by_model = {r["model"]: r for r in _usage_get(db)["v2"]["by_model"]}
+    by_model = {r["model"]: r for r in _usage_get(db)["by_model"]}
     assert by_model["gpt-9-max"]["priced"] is False and by_model["claude-opus-5-5"]["priced"] is True
     assert by_model["gpt-9-max"]["list_usd"] is None and by_model["gpt-9-max"]["sessions"] == 1
     print("  ok  usage v2: coverage counts sessions, lists unpriced and $0-recorded models")
-
-
-def test_session_cost_object_shape():
-    db = _usage_db([("c1", "claude", "2026-11-10T18:00:00.000Z", "a"),
-                    ("o1", "opencode", "2026-11-11T18:00:00.000Z", "b")],
-                   [_ue("c1-e", "c1", "claude", "2026-11-05T10:00:00Z", list_usd=12.34,
-                        input_tokens=1, output_tokens=2, cache_read_tokens=3,
-                        cache_write_5m_tokens=4, cache_write_1h_tokens=5),
-                    _ue("o1-e", "o1", "opencode", "2026-11-11T10:00:00Z", model="portkey/glm-5.1",
-                        source_usd=0.04, output_tokens=9)])
-    rows = {r["session_id"]: r["cost"] for r in _usage_get(db, path="/api/sessions")}
-    keys = {"list_usd", "billed_usd", "basis", "complete", "billed_complete", "input", "output",
-            "cache_read", "cache_write", "cache_write_1h", "premium_requests", "price_version",
-            "usd", "notional"}                                      # last two: legacy
-    assert set(rows["c1"]) == keys and set(rows["o1"]) == keys, rows
-    assert rows["c1"] == {"list_usd": 12.34, "billed_usd": None, "basis": "subscription",
-                          "complete": True, "billed_complete": None, "input": 1, "output": 2,
-                          "cache_read": 3, "cache_write": 9, "cache_write_1h": 5,
-                          "premium_requests": None, "price_version": costs.load_pricing()["version"],
-                          "usd": 12.34, "notional": True}, rows["c1"]
-    o = rows["o1"]
-    assert (o["list_usd"], o["billed_usd"], o["basis"], o["complete"], o["billed_complete"],
-            o["usd"]) == (None, 0.04, "source", False, True, 0.04), o
-    print("  ok  session cost object: list/billed/basis/complete/billed_complete + legacy keys")
 
 
 def test_usage_bad_billing_config_reports_errors_and_still_answers():
@@ -4820,7 +4772,7 @@ def test_usage_bad_billing_config_reports_errors_and_still_answers():
                     _ue("c-e", "c1", "claude", "2026-11-05T10:00:00Z", list_usd=1.0, output_tokens=1)],
                    rollup={"codex": _SUBSCRIPTION, "claude": _SUBSCRIPTION})
     bad = _OLD_FLAT + '[billing.codex]\nmode = "prepaid"\n'
-    v2 = _usage_get(db, billing=bad)["v2"]
+    v2 = _usage_get(db, billing=bad)
     errs = v2["billing_errors"]
     assert [e["source"] for e in errs] == ["codex"] and "prepaid" in errs[0]["error"], errs
     src = {r["source"]: r for r in v2["by_source"]}
@@ -4829,7 +4781,9 @@ def test_usage_bad_billing_config_reports_errors_and_still_answers():
     # Codex's billing cannot be read, so it may be a subscription no one can see.
     assert v2["month"] == {"list_usd": 4.0, "billed_usd": None, "subscription_usd": 100,
                           "subscription_usd_complete": False,
-                          "subscriptions": [{"plan": "Claude Max 5x", "monthly_usd": 100, "sources": ["claude"]}]}, v2["month"]
+                          "subscriptions": [{"plan": "Claude Max 5x", "monthly_usd": 100,
+                                             "sources": ["claude"], "assumed": False,
+                                             "list_usd": 1.0}]}, v2["month"]
     print("  ok  usage v2: a bad [billing.<cli>] is reported in billing_errors, never a 500")
 
 
@@ -4843,33 +4797,14 @@ def test_non_finite_monthly_usd_never_reaches_json():
             text = _usage_get(db, billing=billing, path=path, raw=True)
             assert "Infinity" not in text and "NaN" not in text, (lit, path, text[:300])
             body = json.loads(text)
-            assert body["billing"]["monthly_usd"] is None, (lit, path, body["billing"])
-        v2 = _usage_get(db, billing=billing)["v2"]
+            shown = body["billing"] if "billing" in body else body["by_source"][0]["billing"]
+            assert shown["monthly_usd"] is None, (lit, path, shown)
+        v2 = _usage_get(db, billing=billing)
         assert (v2["month"]["subscription_usd"], v2["month"]["subscription_usd_complete"],
                 v2["month"]["subscriptions"]) == (
-            0, False, [{"plan": "X", "monthly_usd": None, "sources": ["claude"]}]), (lit, v2["month"])
+            0, False, [{"plan": "X", "monthly_usd": None, "sources": ["claude"],
+                        "assumed": False, "list_usd": 1.0}]), (lit, v2["month"])
     print("  ok  sbconfig: a TOML inf / nan monthly_usd is None; no Infinity/NaN in the JSON")
-
-
-def test_copy_context_marks_an_incomplete_list_figure():
-    db = _usage_db([("ok", "claude", "2026-11-10T18:00:00.000Z", "a"),
-                    ("part", "claude", "2026-11-10T18:00:00.000Z", "a"),
-                    ("oc", "opencode", "2026-11-10T18:00:00.000Z", "a")],
-                   [_ue("ok-e", "ok", "claude", "2026-11-05T10:00:00Z", list_usd=2.0, output_tokens=1),
-                    _ue("p-1", "part", "claude", "2026-11-05T10:00:00Z", list_usd=2.0, output_tokens=1),
-                    _ue("p-2", "part", "claude", "2026-11-05T10:00:00Z", model="gpt-9-max",
-                        output_tokens=1),
-                    _ue("oc-e", "oc", "opencode", "2026-11-05T10:00:00Z", model="portkey/glm-5.1",
-                        source_usd=0.04, output_tokens=1)])
-
-    def usage_line(sid):
-        md = _usage_get(db, path=f"/api/sessions/{sid}/context")["markdown"]
-        return next(ln for ln in md.splitlines() if ln.startswith("- **Usage:**"))
-    assert "≈$2.00 (API list-price equiv)" in usage_line("ok"), usage_line("ok")
-    assert "≥$2.00 (API list-price equiv)" in usage_line("part"), usage_line("part")
-    # OpenCode's recorded cost is exact (billed_complete 1) though its list value is not.
-    assert "≈$0.04" in usage_line("oc"), usage_line("oc")
-    print("  ok  Copy Context: an incomplete list figure is printed as a lower bound (≥)")
 
 
 # --- Task 9, fix round 1 ---
@@ -4886,29 +4821,30 @@ def test_one_subscription_is_counted_once_and_never_borrows_a_fee():
     one, whether or not they have a table of their own; a table that names another plan
     without a fee has an unknown fee, never the flat table's."""
     db = _three_cli_db()
-    flat = {"plan": "Claude Max 5x", "monthly_usd": 100}
+    flat = {"plan": "Claude Max 5x", "monthly_usd": 100, "assumed": False}
     all3 = ["claude", "codex", "copilot"]
+    plus = {"plan": "ChatGPT Plus", "sources": ["codex"], "assumed": False, "list_usd": 1.0}
     rows = [
         ("all three on the flat default", "", 100, True,
-         [{**flat, "sources": all3}]),
+         [{**flat, "sources": all3, "list_usd": 3.0}]),
         ("codex: its own plan and fee", '[billing.codex]\nplan = "ChatGPT Plus"\nmonthly_usd = 20\n',
-         120, True, [{"plan": "ChatGPT Plus", "monthly_usd": 20, "sources": ["codex"]},
-                     {**flat, "sources": ["claude", "copilot"]}]),
+         120, True, [{**plus, "monthly_usd": 20},
+                     {**flat, "sources": ["claude", "copilot"], "list_usd": 2.0}]),
         ("codex: its own plan, an unreadable fee",
          '[billing.codex]\nplan = "ChatGPT Plus"\nmonthly_usd = "twenty"\n', 100, False,
-         [{"plan": "ChatGPT Plus", "monthly_usd": None, "sources": ["codex"]},
-          {**flat, "sources": ["claude", "copilot"]}]),
+         [{**plus, "monthly_usd": None},
+          {**flat, "sources": ["claude", "copilot"], "list_usd": 2.0}]),
         ("codex: its own plan, no fee", '[billing.codex]\nplan = "ChatGPT Plus"\n', 100, False,
-         [{"plan": "ChatGPT Plus", "monthly_usd": None, "sources": ["codex"]},
-          {**flat, "sources": ["claude", "copilot"]}]),
+         [{**plus, "monthly_usd": None},
+          {**flat, "sources": ["claude", "copilot"], "list_usd": 2.0}]),
         ("codex: a table restating the mode", '[billing.codex]\nmode = "subscription"\n', 100,
-         True, [{**flat, "sources": all3}]),
+         True, [{**flat, "sources": all3, "list_usd": 3.0}]),
         ("claude: a table restating the default plan and fee",
          '[billing.claude]\nplan = "Claude Max 5x"\nmonthly_usd = 100\n', 100, True,
-         [{**flat, "sources": all3}]),
+         [{**flat, "sources": all3, "list_usd": 3.0}]),
     ]
     for label, extra, usd, complete, subs in rows:
-        m = _usage_get(db, billing=_OLD_FLAT + extra)["v2"]["month"]
+        m = _usage_get(db, billing=_OLD_FLAT + extra)["month"]
         assert (m["subscription_usd"], m["subscription_usd_complete"], m["subscriptions"]) == (
             usd, complete, subs), (label, m)
     cfg = _cfg(_OLD_FLAT + '[billing.codex]\nplan = "ChatGPT Plus"\n')
@@ -4924,45 +4860,21 @@ def test_v2_billed_is_null_only_when_no_metered_source_contributes():
     sub_only = _usage_db([("c1", "claude", "2026-11-10T18:00:00.000Z", "a")],
                          [_ue("c-e", "c1", "claude", "2026-11-05T10:00:00Z", list_usd=3.0,
                               output_tokens=1)])
-    m = _usage_get(sub_only)["v2"]["month"]
+    m = _usage_get(sub_only)["month"]
     assert (m["list_usd"], m["billed_usd"]) == (3.0, None), m
     # No events at all this month: no figure either way.
-    m = _usage_get(sub_only, now="2026-07-01T00:00:00+00:00")["v2"]["month"]
+    m = _usage_get(sub_only, now="2026-07-01T00:00:00+00:00")["month"]
     assert (m["list_usd"], m["billed_usd"]) == (None, None), m
     # The only metered event this month was recorded at $0: billed is a real 0.0; it has
     # no list price, so list_usd is null.
     zero = _usage_db([("o1", "opencode", "2026-11-10T18:00:00.000Z", "a")],
                      [_ue("o-e", "o1", "opencode", "2026-11-05T10:00:00Z", model="ollama/qwen3",
                           source_usd=0.0, output_tokens=1)])
-    v2 = _usage_get(zero)["v2"]
+    v2 = _usage_get(zero)
     assert (v2["month"]["list_usd"], v2["month"]["billed_usd"]) == (None, 0.0), v2["month"]
     assert v2["per_day"][0]["billed_usd"] == 0.0 and v2["by_source"][0]["billed_usd"] == 0.0, v2
     print("  ok  usage v2: billed is null only when no api/free source contributes; a month "
           "with no events is null")
-
-
-def test_v2_failure_leaves_the_legacy_route_answering():
-    import usage_report
-    db = _month_db()
-    good = _usage_get(db)
-
-    def broken(*a, **k):
-        raise RuntimeError("boom\nsecond line")
-    saved = usage_report.build
-    usage_report.build = broken
-    err = io.StringIO()
-    try:
-        with redirect_stderr(err):
-            bad = _usage_get(db)
-    finally:
-        usage_report.build = saved
-    assert bad["v2"] is None and bad["v2_error"] == "RuntimeError: boom second line", bad
-    assert good["v2_error"] is None and good["v2"] is not None, good
-    assert {k: v for k, v in bad.items() if k not in ("v2", "v2_error")} == {
-        k: v for k, v in good.items() if k not in ("v2", "v2_error")}, bad
-    lines = err.getvalue().splitlines()
-    assert len(lines) == 1 and "boom" in lines[0], err.getvalue()
-    print("  ok  usage route: a failing v2 is null plus v2_error; every legacy key still answers")
 
 
 def test_relabel_round_trip_keeps_an_exact_recorded_cost_complete():
@@ -5009,7 +4921,7 @@ def test_relabel_round_trip_keeps_an_exact_recorded_cost_complete():
 
 
 def _month_of(db, extra):
-    m = _usage_get(db, billing=extra)["v2"]["month"]
+    m = _usage_get(db, billing=extra)["month"]
     return m["subscription_usd"], m["subscription_usd_complete"], m["subscriptions"]
 
 
@@ -5020,10 +4932,11 @@ def test_a_fee_belongs_to_the_plan_it_was_written_with():
     # A flat plan of the user's own with no fee: unknown, not the example's $100.
     flat_plus = '[billing]\nmode = "subscription"\nplan = "ChatGPT Plus"\n'
     assert sbconfig.billing_for("claude", _cfg(flat_plus))["monthly_usd"] is None
+    mine = {"sources": all3, "assumed": False, "list_usd": 3.0}
     assert _month_of(db, flat_plus) == (0, False, [
-        {"plan": "ChatGPT Plus", "monthly_usd": None, "sources": all3}])
+        {"plan": "ChatGPT Plus", "monthly_usd": None, **mine}])
     assert _month_of(db, flat_plus + "monthly_usd = 20\n") == (20, True, [
-        {"plan": "ChatGPT Plus", "monthly_usd": 20, "sources": all3}])
+        {"plan": "ChatGPT Plus", "monthly_usd": 20, **mine}])
     # A fee alone applies to the example's plan.
     assert sbconfig.billing_for("claude", _cfg('[billing]\nmonthly_usd = 200\n'))[
         "plan"] == "Claude Max 5x"
@@ -5039,17 +4952,19 @@ def test_a_fee_belongs_to_the_plan_it_was_written_with():
     zen = _OLD_FLAT + '[billing.opencode]\nmode = "subscription"\nplan = "OpenCode Zen"\n'
     assert sbconfig.billing_for("opencode", _cfg(zen))["monthly_usd"] is None
     assert _month_of(oc_db, zen) == (100, False, [
-        {"plan": "Claude Max 5x", "monthly_usd": 100, "sources": ["claude"]},
-        {"plan": "OpenCode Zen", "monthly_usd": None, "sources": ["opencode"]}])
+        {"plan": "Claude Max 5x", "monthly_usd": 100, "sources": ["claude"], "assumed": False,
+         "list_usd": 1.0},
+        {"plan": "OpenCode Zen", "monthly_usd": None, "sources": ["opencode"],
+         "assumed": False, "list_usd": None}])
     # OpenCode switched to "subscription" and nothing else: the flat plan, counted once.
     sub = _OLD_FLAT + '[billing.opencode]\nmode = "subscription"\n'
     assert _month_of(oc_db, sub) == (100, True, [
-        {"plan": "Claude Max 5x", "monthly_usd": 100, "sources": ["claude", "opencode"]}])
+        {"plan": "Claude Max 5x", "monthly_usd": 100, "sources": ["claude", "opencode"],
+         "assumed": False, "list_usd": 1.0}])
     # The flat plan in another case and spacing is the same plan, with its fee.
     variant = _OLD_FLAT + '[billing.codex]\nplan = "claude max 5x "\n'
     assert sbconfig.billing_for("codex", _cfg(variant))["monthly_usd"] == 100
-    assert _month_of(db, variant) == (100, True, [
-        {"plan": "Claude Max 5x", "monthly_usd": 100, "sources": all3}])
+    assert _month_of(db, variant) == (100, True, [{"plan": "Claude Max 5x", "monthly_usd": 100, **mine}])
     print("  ok  billing: a fee belongs to the plan it was written with, on the user's layer")
 
 
@@ -5103,20 +5018,258 @@ def test_a_per_use_source_carries_no_plan_or_fee_unless_its_table_sets_one():
                        _ue("o-e", "o1", "opencode", "2026-11-05T10:00:00Z",
                            model="portkey/glm-5.1", source_usd=0.1, output_tokens=1)])
     d = _usage_get(oc_db)
-    oc = next(r for r in d["v2"]["by_source"] if r["source"] == "opencode")
-    assert oc["billing"] == _PER_USE_OC, oc
-    assert d["billing_by_source"]["opencode"] == _PER_USE_OC, d["billing_by_source"]
+    oc = next(r for r in d["by_source"] if r["source"] == "opencode")
+    assert oc["billing"] == {**_PER_USE_OC, "assumed": False}, oc
     assert _usage_get(oc_db, path="/api/stats")["billing_by_source"]["opencode"] == _PER_USE_OC
-    assert d["v2"]["month"]["subscriptions"] == [
-        {"plan": "Claude Max 5x", "monthly_usd": 100, "sources": ["claude"]}], d["v2"]["month"]
+    assert d["month"]["subscriptions"] == [
+        {"plan": "Claude Max 5x", "monthly_usd": 100, "sources": ["claude"], "assumed": False,
+         "list_usd": 1.0}], d["month"]
     print("  ok  billing: a per-use source has no plan or fee unless its own table sets one")
 
 
 def test_pricing_age_is_never_negative():
     db = _three_cli_db()
-    cov = _usage_get(db, now="2020-01-01T00:00:00+00:00")["v2"]["coverage"]
+    cov = _usage_get(db, now="2020-01-01T00:00:00+00:00")["coverage"]
     assert cov["pricing_age_days"] == 0, cov
     print("  ok  usage v2: pricing_age_days is clamped at 0")
+
+
+# --- Task 10: display ---
+import usage_report  # noqa: E402
+
+_LEGACY_TITLE = ("Computed before per-response accounting and not recomputable; it may be "
+                 "too high or too low")
+
+# Decision B's copy table: (cost object, text, title). The Python cost_label and the SPA's
+# fmtCost must both produce exactly these strings (the second is driven with node).
+_FMTCOST_CASES = [
+    ({"basis": None, "list_usd": None, "billed_usd": None}, "", ""),
+    ({"basis": "subscription", "list_usd": None, "billed_usd": None, "input": 0}, "", ""),
+    ({"basis": "legacy", "list_usd": 6.0, "billed_usd": None, "complete": False, "input": 10},
+     "$6.00 (old method)", _LEGACY_TITLE),
+    ({"basis": "subscription", "list_usd": None, "complete": False, "output": 5},
+     "unpriced", "No list price for this model in pricing.json"),
+    ({"basis": "subscription", "list_usd": 12.34, "complete": True, "output": 5,
+      "cache_read": 900}, "$12.34 at API list price", "Not billed — covered by your subscription"),
+    ({"basis": "subscription", "list_usd": 123.456, "complete": False, "output": 5},
+     "≥ $123 at API list price",
+     "Some usage in this session has no list price or could not be read"),
+    ({"basis": "subscription", "list_usd": 0.125, "complete": True, "output": 1},
+     "$0.13 at API list price", "Not billed — covered by your subscription"),   # a tie rounds up
+    ({"basis": "free", "list_usd": 0.5, "billed_usd": 0.0, "complete": True,
+      "billed_complete": True, "output": 3}, "free", "$0.50 at API list price"),
+    ({"basis": "free", "list_usd": None, "billed_usd": 0.0, "complete": False,
+      "billed_complete": True, "output": 3}, "free", "No list price for this model"),
+    ({"basis": "list-price", "list_usd": 2.5, "billed_usd": 2.5, "complete": True,
+      "billed_complete": True, "input": 9}, "$2.50 metered", "Tokens × public list price"),
+    ({"basis": "list-price", "list_usd": 2.5, "billed_usd": 2.5, "complete": False,
+      "billed_complete": False, "input": 9}, "≥ $2.50 metered",
+     "Some usage in this session has no list price"),
+    ({"basis": "list-price", "list_usd": 0.0, "billed_usd": 0.0, "complete": True,
+      "billed_complete": True, "input": 9}, "$0.00 metered", "Tokens × public list price"),
+    ({"basis": "list-price", "list_usd": None, "billed_usd": None, "complete": False,
+      "billed_complete": False, "input": 9}, "unpriced",
+     "No list price for this model in pricing.json"),
+    ({"basis": "source", "list_usd": None, "billed_usd": None, "complete": False,
+      "billed_complete": False, "output": 4}, "not recorded",
+     "The CLI recorded no cost for this session"),
+    ({"basis": "source", "list_usd": 0.05, "billed_usd": 0.0412, "complete": True,
+      "billed_complete": True, "output": 4}, "$0.04 billed",
+     "Cost recorded by the CLI itself · $0.05 at API list price"),
+    # The office laptop: a Portkey GLM session — exact recorded cost, no list price.
+    ({"basis": "source", "list_usd": None, "billed_usd": 0.0185, "complete": False,
+      "billed_complete": True, "input": 120, "output": 940, "cache_read": 5000,
+      "cache_write": 300}, "$0.02 billed",
+     "Cost recorded by the CLI itself · no list price for this model"),
+    ({"basis": "source", "list_usd": None, "billed_usd": 0.0185, "complete": False,
+      "billed_complete": False, "output": 4}, "≥ $0.02 billed",
+     "Some messages in this session have no recorded cost"),
+    ({"basis": None, "list_usd": None, "billed_usd": None, "output": 4}, "not priced yet",
+     "The nightly cost pass has not priced this session yet"),
+]
+
+
+def test_cost_label_copy_table():
+    for cost, text, title in _FMTCOST_CASES:
+        assert usage_report.cost_label(cost) == (text, title), (cost, usage_report.cost_label(cost))
+    glm = _FMTCOST_CASES[15][0]
+    text, title = usage_report.cost_label(glm)
+    assert "≥" not in text and "unpriced" not in text and text == "$0.02 billed", text
+    assert usage_report.cost_label(None) == ("", "")
+    print("  ok  cost_label: decision B's copy table, string for string (GLM: $0.02 billed)")
+
+
+def test_money_rounds_like_javascript_tofixed():
+    for v, want in ((0.0185, "0.02"), (0.125, "0.13"), (0.005, "0.01"), (2.675, "2.67"),
+                    (99.995, "100.00"), (100.5, "101"), (171.404848, "171"), (0, "0.00")):
+        assert usage_report.money(v) == want, (v, usage_report.money(v), want)
+    print("  ok  money(): JS toFixed rounding (half up on the exact float), whole dollars >= 100")
+
+
+_USAGE_TOP = {"per_day", "by_model", "by_project", "by_source", "month", "coverage",
+              "billing_errors", "error"}
+
+
+def test_usage_route_answers_the_event_figures_at_top_level():
+    d = _usage_get(_month_db())
+    assert set(d) == _USAGE_TOP and d["error"] is None, sorted(d)
+    for gone in ("v2", "v2_error", "totals", "month_cost", "notional", "billing",
+                 "billing_by_source"):
+        assert gone not in d, gone
+    assert d["month"]["list_usd"] == 50.0 and d["month"]["billed_usd"] == 2.5, d["month"]
+    assert [r["day"] for r in d["per_day"]] == ["2026-10-31", "2026-11-01", "2026-11-11"]
+    print("  ok  usage route: per_day / by_* / month / coverage / billing_errors at top level, "
+          "no legacy keys")
+
+
+def test_usage_route_failure_is_null_keys_and_an_error():
+    db = _month_db()
+
+    def broken(*a, **k):
+        raise RuntimeError("boom\nsecond line")
+    saved = usage_report.build
+    usage_report.build = broken
+    err = io.StringIO()
+    try:
+        with redirect_stderr(err):
+            bad = _usage_get(db)
+    finally:
+        usage_report.build = saved
+    assert bad == {**dict.fromkeys(_USAGE_TOP - {"error"}), "error": "RuntimeError: boom second line"}, bad
+    lines = err.getvalue().splitlines()
+    assert len(lines) == 1 and "boom" in lines[0], err.getvalue()
+    print("  ok  usage route: a failure answers 200 with every key null and one error line")
+
+
+def test_session_cost_object_has_only_the_new_keys():
+    db = _usage_db([("c1", "claude", "2026-11-10T18:00:00.000Z", "a"),
+                    ("o1", "opencode", "2026-11-11T18:00:00.000Z", "b")],
+                   [_ue("c1-e", "c1", "claude", "2026-11-05T10:00:00Z", list_usd=12.34,
+                        input_tokens=1, output_tokens=2, cache_read_tokens=3,
+                        cache_write_5m_tokens=4, cache_write_1h_tokens=5),
+                    _ue("o1-e", "o1", "opencode", "2026-11-11T10:00:00Z", model="portkey/glm-5.1",
+                        source_usd=0.04, output_tokens=9)])
+    rows = {r["session_id"]: r["cost"] for r in _usage_get(db, path="/api/sessions")}
+    keys = {"list_usd", "billed_usd", "basis", "complete", "billed_complete", "input", "output",
+            "cache_read", "cache_write", "cache_write_1h", "premium_requests", "price_version"}
+    assert set(rows["c1"]) == keys and set(rows["o1"]) == keys, rows
+    assert rows["c1"] == {"list_usd": 12.34, "billed_usd": None, "basis": "subscription",
+                          "complete": True, "billed_complete": None, "input": 1, "output": 2,
+                          "cache_read": 3, "cache_write": 9, "cache_write_1h": 5,
+                          "premium_requests": None,
+                          "price_version": costs.load_pricing()["version"]}, rows["c1"]
+    o = rows["o1"]
+    assert (o["list_usd"], o["billed_usd"], o["basis"], o["complete"], o["billed_complete"]) == (
+        None, 0.04, "source", False, True), o
+    thread = _usage_get(db, path="/api/sessions/c1/thread")
+    assert all(set(s["cost"]) == keys for s in thread["siblings"]), thread
+    print("  ok  session cost object: list/billed/basis/complete/billed_complete; no usd/notional")
+
+
+def test_billing_is_assumed_only_when_the_user_set_no_plan_or_fee():
+    cases = [  # (config.toml, source, assumed)
+        (None, None, True), (None, "claude", True), (None, "codex", True),
+        ('[enrichment]\nprovider = "auto"\n', "claude", True),
+        ('[billing]\nmode = "subscription"\n', "claude", True),
+        (_OLD_FLAT, None, False), (_OLD_FLAT, "claude", False), (_OLD_FLAT, "copilot", False),
+        ('[billing]\nplan = "ChatGPT Plus"\n', "claude", False),
+        ('[billing]\nmonthly_usd = 200\n', None, False),
+        ('[billing.codex]\nplan = "ChatGPT Plus"\nmonthly_usd = 20\n', "codex", False),
+        ('[billing.codex]\nplan = "ChatGPT Plus"\nmonthly_usd = 20\n', "claude", True),
+        ('[billing.codex]\nplan = "ChatGPT Plus"\nmonthly_usd = 20\n', None, True),
+        ('[billing.codex]\nmode = "subscription"\n', "codex", True),
+    ]
+    for text, source, want in cases:
+        assert sbconfig.billing_is_assumed(source, _cfg(text)) is want, (text, source)
+        assert _with_billing(text, lambda: sbconfig.billing_is_assumed(source)) is want, (text, source)
+    # Never raises, whatever the layers hold.
+    assert sbconfig.billing_is_assumed("claude", {"billing": "subscription"}) is True
+    assert sbconfig.billing_is_assumed("claude", {"billing": {"claude": 3}}) is True
+    print("  ok  billing_is_assumed: true only when config.toml sets no plan or fee for it")
+
+
+def test_subscriptions_carry_assumed_and_their_own_list_value():
+    db = _three_cli_db()
+    all3 = ["claude", "codex", "copilot"]
+    d = _usage_get(db, billing=None)              # no config.toml: the example's default
+    assert d["month"]["subscriptions"] == [
+        {"plan": "Claude Max 5x", "monthly_usd": 100, "sources": all3, "assumed": True,
+         "list_usd": 3.0}], d["month"]
+    assert all(r["billing"]["assumed"] is True for r in d["by_source"]), d["by_source"]
+    d = _usage_get(db)                            # the owner's shape: the plan written out
+    assert d["month"]["subscriptions"] == [
+        {"plan": "Claude Max 5x", "monthly_usd": 100, "sources": all3, "assumed": False,
+         "list_usd": 3.0}], d["month"]
+    assert all(r["billing"]["assumed"] is False for r in d["by_source"]), d["by_source"]
+    # Codex on a plan of its own, Claude and Copilot on the example's default.
+    own = '[billing.codex]\nplan = "ChatGPT Plus"\nmonthly_usd = 20\n'
+    assert _usage_get(db, billing=own)["month"]["subscriptions"] == [
+        {"plan": "ChatGPT Plus", "monthly_usd": 20, "sources": ["codex"], "assumed": False,
+         "list_usd": 1.0},
+        {"plan": "Claude Max 5x", "monthly_usd": 100, "sources": ["claude", "copilot"],
+         "assumed": True, "list_usd": 2.0}]
+    # One subscription shared by a source the user configured and one they did not: it is
+    # the user's (assumed only when EVERY source on it is).
+    mixed = '[billing.codex]\nplan = "Claude Max 5x"\nmonthly_usd = 100\n'
+    assert _usage_get(db, billing=mixed)["month"]["subscriptions"] == [
+        {"plan": "Claude Max 5x", "monthly_usd": 100, "sources": all3, "assumed": False,
+         "list_usd": 3.0}]
+    print("  ok  month.subscriptions: assumed (all sources on the example's default) and "
+          "their own list value")
+
+
+def test_usage_window_matches_the_month_and_counts_a_fee_per_month():
+    db = _month_db()
+    conn = indexer.connect(db)
+    try:
+        nov = _with_billing(_OLD_FLAT, lambda: usage_report.window(conn, "2026-11-01", "2026-12-01"))
+        month = _usage_get(db)["month"]
+        assert {k: nov[k] for k in month} == month, (nov, month)
+        assert (nov["sessions"], nov["work_tokens"], nov["incomplete_sessions"],
+                nov["billed_incomplete_sessions"], nov["billing_errors"]) == (2, 2, 1, 0, []), nov
+        # October and November: Claude's subscription was used in both, so its fee counts
+        # twice; its list value is the two months' work.
+        two = _with_billing(_OLD_FLAT, lambda: usage_report.window(conn, "2026-10-01", "2026-12-01"))
+        assert (two["subscription_usd"], two["list_usd"], two["billed_usd"]) == (200, 90.0, 2.5), two
+        assert two["subscriptions"] == [{"plan": "Claude Max 5x", "monthly_usd": 100,
+                                         "sources": ["claude"], "assumed": False,
+                                         "list_usd": 90.0}], two
+        # All time is the open window; a window with nothing in it has no figure.
+        assert _with_billing(_OLD_FLAT, lambda: usage_report.window(conn))["list_usd"] == 90.0
+        empty = _with_billing(_OLD_FLAT, lambda: usage_report.window(conn, "2027-01-01"))
+        assert (empty["sessions"], empty["list_usd"], empty["billed_usd"],
+                empty["subscription_usd"], empty["subscriptions"]) == (0, None, None, 0, []), empty
+    finally:
+        conn.close()
+    print("  ok  usage_report.window: this month equals the route's month; a fee per month used")
+
+
+def test_copy_context_usage_line_uses_the_card_text():
+    db = _usage_db([("ok", "claude", "2026-11-10T18:00:00.000Z", "a"),
+                    ("part", "claude", "2026-11-10T18:00:00.000Z", "a"),
+                    ("oc", "opencode", "2026-11-10T18:00:00.000Z", "a")],
+                   [_ue("ok-e", "ok", "claude", "2026-11-05T10:00:00Z", list_usd=2.0,
+                        input_tokens=10, output_tokens=20, cache_write_5m_tokens=30,
+                        cache_read_tokens=1000),
+                    _ue("p-1", "part", "claude", "2026-11-05T10:00:00Z", list_usd=2.0, output_tokens=1),
+                    _ue("p-2", "part", "claude", "2026-11-05T10:00:00Z", model="gpt-9-max",
+                        output_tokens=1),
+                    _ue("oc-e", "oc", "opencode", "2026-11-05T10:00:00Z", model="portkey/glm-5.1",
+                        source_usd=0.0185, output_tokens=1)])
+
+    def usage_line(sid):
+        md = _usage_get(db, path=f"/api/sessions/{sid}/context")["markdown"]
+        return next(ln for ln in md.splitlines() if ln.startswith("- **Usage:**"))
+    assert usage_line("ok") == (
+        "- **Usage:** 1,060 tokens (60 + 1,000 cache read) · $2.00 at API list price"), usage_line("ok")
+    assert usage_line("part") == (
+        "- **Usage:** 2 tokens (2 + 0 cache read) · ≥ $2.00 at API list price"), usage_line("part")
+    assert usage_line("oc") == "- **Usage:** 1 tokens (1 + 0 cache read) · $0.02 billed", usage_line("oc")
+    for sid in ("ok", "part", "oc"):
+        md = _usage_get(db, path=f"/api/sessions/{sid}/context")["markdown"]
+        assert "≈" not in md and "list-price equiv" not in md, md
+    print("  ok  Copy Context: work + cache-read tokens, then the card's own cost text")
+
 
 
 if __name__ == "__main__":

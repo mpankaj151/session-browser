@@ -1099,6 +1099,13 @@ def test_api_archived_state_and_visible_stats():
             indexer.upsert(_header("agent-noise", turn_count=0, first_message=""), conn=conn)
             indexer.archive("agent-noise", indexer.NOT_A_SESSION, conn=conn)
             conn.execute("UPDATE sessions SET cost_usd=100.0 WHERE session_id='agent-noise'")
+            # The Usage tab sums usage events: one per session, priced like its row.
+            conn.executemany(
+                "INSERT INTO usage_events (event_id, session_id, cli_source, ts, model, "
+                "output_tokens, list_usd) VALUES (?, ?, 'claude', '2026-05-01T10:00:00Z', "
+                "'claude-opus-5-5', 1, ?)",
+                [("e-live", "live", 1.0), ("e-has", "aged-has-copy", 2.0),
+                 ("e-no", "aged-no-copy", 2.0), ("e-noise", "agent-noise", 100.0)])
             conn.commit()
             indexer.connect = lambda *a, **k: orig_connect(db_path)
             c = sb.app.test_client()
@@ -1119,8 +1126,10 @@ def test_api_archived_state_and_visible_stats():
             arch_stats = c.get("/api/stats?state=archived").get_json()
             assert arch_stats["total"] == 2 and arch_stats["by_source"] == {"claude": 2}, arch_stats
             assert arch_stats["archived"] == 2, arch_stats
-            totals = c.get("/api/stats/timeseries").get_json()["totals"]
-            assert totals["sessions"] == 3 and abs(totals["cost"] - 5.0) < 1e-9, totals
+            usage = c.get("/api/stats/timeseries").get_json()
+            assert usage["coverage"]["sessions"] == 3, usage["coverage"]
+            src = usage["by_source"]
+            assert [(r["sessions"], r["list_usd"]) for r in src] == [(3, 5.0)], src
     finally:
         indexer.connect, reasoning.ARCHIVE, sb.SOURCES = orig_connect, old_archive, old_sources
         conn.close()
@@ -2784,6 +2793,9 @@ def test_stats_filters_and_sums_are_exact():
         indexer.upsert(_header("new", last_activity=new, folder_name="proj"), conn=conn)
         conn.execute("UPDATE sessions SET input_tokens=1000, output_tokens=2000, cache_read_tokens=3000, "
                      "cache_write_tokens=NULL, cost_usd=1.75, model_used='m' WHERE session_id='new'")
+        conn.execute("INSERT INTO usage_events (event_id, session_id, cli_source, ts, model, "
+                     "input_tokens, output_tokens, cache_read_tokens, list_usd) "
+                     "VALUES ('e1', 'new', 'claude', ?, 'm', 1000, 2000, 3000, 1.75)", (new,))
         conn.commit()
         c = sb.app.test_client()
         ids = [s["session_id"] for s in c.get("/api/sessions?days=7").get_json()]
@@ -2791,8 +2803,9 @@ def test_stats_filters_and_sums_are_exact():
         stats = c.get("/api/stats").get_json()
         assert stats["folders"] == len(c.get("/api/sessions/folders").get_json()) == 1, stats
         ts = c.get("/api/stats/timeseries").get_json()
-        assert ts["by_model"][0]["tokens"] == 6000, ts["by_model"]
-        assert ts["totals"]["tokens"] == 6000, ts["totals"]
+        assert (ts["by_model"][0]["work_tokens"], ts["by_model"][0]["cache_read_tokens"]) == (
+            3000, 3000), ts["by_model"]
+        assert ts["per_day"][0]["sessions"] == 1 and ts["per_day"][0]["day"] == new[:10], ts["per_day"]
     finally:
         restore()
     print("  ok  stats: day cutoff exact, folder count matches the dropdown, NULL token columns don't zero sums")
