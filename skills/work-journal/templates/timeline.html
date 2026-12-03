@@ -217,7 +217,8 @@
   // is worth at API list price is labelled as such. "≥" marks a figure that is a lower
   // bound (sessions with usage that could not be priced, or not counted yet). A plan taken
   // from the shipped default (`assumed`) is listed on its own as "a default plan, not
-  // confirmed — not counted as spent", and never added into the fees total. A plan shared
+  // confirmed — not counted as spent", and never added into the fees total; a plan with
+  // sessions not counted yet says so. A plan shared
   // by several CLIs names them. A null figure is unknown and is left out, never shown as $0.
   function moneyTiles(st) {
     var out = [];
@@ -238,6 +239,7 @@
       if (Array.isArray(x.sources) && x.sources.length > 1) plan += ' (' + x.sources.join(', ') + ')';
       if (x.months > 1) plan += ' × ' + x.months + ' months';
       if (x.assumed) plan += ' (a default plan, not confirmed — not counted as spent)';
+      if (x.uncounted_sessions > 0) plan += ' (sessions not counted yet)';
       out.push([typeof x.fee_total === 'number' ? usdText(x.fee_total) : 'fee not set', plan]);
     });
     if (typeof st.list_usd === 'number') {

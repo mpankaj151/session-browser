@@ -322,9 +322,11 @@ def _period(rows, billing: dict, shown: dict, start: str | None, end: str | None
     sessions with a partial list value in the period, by the same rule),
     uncounted_sessions (the period's uncounted sessions whose source resolves to it),
     months (the calendar months of the period in which it had usage — month_of(timestamp)
-    gives an event's month, the UTC month when None) and fee_total (monthly_usd × months;
-    None when the fee is not set). A subscription is listed only from sources with events
-    in the period. subscription_usd is the sum of the known fee_totals of the subscriptions
+    gives an event's month, and an uncounted session's last_activity its month; the UTC
+    month when None) and fee_total (monthly_usd × months; None when the fee is not set).
+    A subscription is in use in the period when one of its sources has events OR uncounted
+    sessions there: one whose sessions are all uncounted is listed too (list_usd None),
+    so its fee is never missing from the total. subscription_usd is the sum of the known fee_totals of the subscriptions
     NOT assumed (an assumed one is the example's default, never money the user is known to
     have spent) — so a quarter reconciles — and None when no non-assumed subscription was
     in use at all; assumed_subscriptions counts the assumed ones (listed, never added in).
@@ -351,19 +353,24 @@ def _period(rows, billing: dict, shown: dict, start: str | None, end: str | None
             if r["list_usd"] is not None:
                 acc["list_usd"] = (acc["list_usd"] or 0) + r["list_usd"]
             acc["rows"].append(r)
-    # An uncounted session adds to the subscription its source resolves to — when that
-    # subscription is in use (has events) in the period; it never lists one by itself.
+    # An uncounted session puts its subscription in use in the period too — listed even
+    # when none of its sessions there has events (its list_usd then None) — and counts in
+    # its uncounted_sessions; its month is its last_activity's.
     metered_uncounted = 0
     for u in uncounted:
         b = billing.get(u["source"])
         if b is None:
-            continue
-        if b["mode"] in ("api", "free"):
+            unreadable = True
+        elif b["mode"] in ("api", "free"):
             metered_uncounted += 1
         elif b["mode"] == "subscription":
-            acc = subs.get((sbconfig.plan_key(b["plan"]), b["monthly_usd"]))
-            if acc is not None:
-                acc["uncounted"] = acc.get("uncounted", 0) + 1
+            acc = subs.setdefault((sbconfig.plan_key(b["plan"]), b["monthly_usd"]),
+                                  {"names": {}, "months": set(), "list_usd": None, "rows": []})
+            acc["names"][u["source"]] = b["plan"]
+            if u["last_activity"]:
+                acc["months"].add(month_of(u["last_activity"]) if month_of
+                                  else u["last_activity"][:7])
+            acc["uncounted"] = acc.get("uncounted", 0) + 1
     # Shown with the plan as the alphabetically first of its sources wrote it.
     subscriptions = sorted(
         ({"plan": acc["names"][min(acc["names"])], "monthly_usd": fee,
@@ -564,7 +571,7 @@ def build(conn, *, now=None) -> dict:
       at API list price of that subscription's events this month (None when none has a
       list price) — the "same work at list price" its fee is compared with.
       A source counts when its mode is "subscription" and it has at least one event this
-      month. A subscription IS its
+      month, or a session not counted yet (see uncounted_sessions). A subscription IS its
       resolved (plan, monthly_usd) pair, the plan compared by sbconfig.plan_key (case and
       surrounding spaces ignored; shown as the alphabetically first of its sources wrote
       it): sources that resolve to the same pair are one
@@ -586,7 +593,8 @@ def build(conn, *, now=None) -> dict:
       events yet: in none of the figures, so any makes them lower bounds;
       uncounted_billed_sessions — those on a metered source (api or free), which make the
       billed figure one too. Each subscription also carries uncounted_sessions (its
-      sources' share).
+      sources' share); a subscription whose sessions this month are all uncounted is still
+      listed (list_usd None), so its fee is in subscription_usd.
 
     Groupings (lists of dicts; each row's `sessions` = distinct sessions with an event
     in that group): per_day by event day, ascending; by_model by the event's model

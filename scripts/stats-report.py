@@ -149,7 +149,8 @@ def window_line(conn, label: str, start: str | None) -> str:
 def subscriptions_line(m: dict) -> str:
     """This month's subscriptions: the user's own plans' fees as the total (the window's
     subscription_usd) — a plan taken from config.toml.example is listed, marked
-    "(default)", and never added in."""
+    "(default)", and never added in; a plan with sessions not counted yet is marked
+    "(sessions not counted yet)"."""
     mine = [s for s in m["subscriptions"] if not s["assumed"]]
     total = ""
     if any(s["fee_total"] is not None for s in mine) and m["subscription_usd"] is not None:
@@ -159,8 +160,9 @@ def subscriptions_line(m: dict) -> str:
         total = "fee not set"           # never a "$0" that reads as money spent
     if any(s["assumed"] for s in m["subscriptions"]):
         total += (" + " if total else "") + "a default plan not confirmed"
-    return (f"  Subscriptions this month: {total} "
-            f"({', '.join(plan_text(s) for s in m['subscriptions'])})")
+    plans = [plan_text(s) + (" (sessions not counted yet)" if s.get("uncounted_sessions") else "")
+             for s in m["subscriptions"]]
+    return f"  Subscriptions this month: {total} ({', '.join(plans)})"
 
 
 def main() -> None:

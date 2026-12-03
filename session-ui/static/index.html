@@ -1045,7 +1045,8 @@ function multipleText(list, fee){
 // about this machine. The multiple is this subscription's own list value over its own
 // fee, and only for a plan with a known fee and a list value; a list value that is a lower
 // bound (a partial list value, or sessions of its CLIs not counted yet) makes the multiple
-// one too ("≥"). An empty plan name is "(unnamed plan)".
+// one too ("≥"). A plan whose sessions are all not counted yet reads "work not counted
+// yet" in place of the figure, with no multiple. An empty plan name is "(unnamed plan)".
 function subPlain(s, dup){
   const plan = String(s.plan ?? '').trim() ? String(s.plan) : '(unnamed plan)';
   let t = plan + (s.monthly_usd==null ? ' — fee not set' : ` $${feeText(s.monthly_usd)}/mo`);
@@ -1056,6 +1057,8 @@ function subPlain(s, dup){
     t += ` · ${lb}${usd(s.list_usd)} of work at list price`;
     const fee = s.fee_total ?? s.monthly_usd;
     if(!s.assumed && fee!=null && fee>0) t += ` (${lb}${multipleText(s.list_usd, fee)})`;
+  } else if(s.uncounted_sessions>0){
+    t += ' · work not counted yet';
   }
   return t;
 }
@@ -1079,8 +1082,9 @@ function billingText(b){ return esc(billingPlain(b)); }
 // from config.toml.example is listed but never added in — it reads "+ a default plan not
 // confirmed". $L is the list value of the subscriptions' own work. Each multiple sits
 // inside its own plan (subPlain). A figure that is a lower bound is "≥ $X" with its
-// reasons as a tooltip (boundSentences). A month whose only sessions are not counted yet
-// says so rather than "No usage recorded this month."
+// reasons as a tooltip (boundSentences); "not counted yet" in place of a figure whose
+// sessions are all not counted yet (the same work, the metered spend), and "Usage this month
+// is not counted yet." when nothing else can be said, never "No usage recorded this month."
 function usageHeadline(m){
   const lines = [];
   const subs = (m && m.subscriptions) || [];
@@ -1099,11 +1103,15 @@ function usageHeadline(m){
     const priced = subs.filter(s => s.list_usd!=null);
     const L = priced.length ? priced.reduce((a,s) => a+s.list_usd, 0) : null;
     const partialL = subs.reduce((a,s) => a+(s.incomplete_sessions||0), 0);
-    const uncountedL = subs.reduce((a,s) => a+(s.uncounted_sessions||0), 0);
+    // The month's sessions not counted yet that are not metered: the population $L covers.
+    const uncountedL = Math.max(0, (m.uncounted_sessions||0) - (m.uncounted_billed_sessions||0));
+    const sameWork = L==null && uncountedL>0 ? 'not counted yet'
+      : lowerBound(usd(L), L==null ? [] : boundSentences(partialL, 0, uncountedL));
     lines.push(`Subscriptions: ${esc(total)} this month (${plans}). `
-      + `The same work at API list price: ${lowerBound(usd(L), L==null ? [] : boundSentences(partialL, 0, uncountedL))}.`);
+      + `The same work at API list price: ${sameWork}.`);
   }
   if(m && m.billed_usd!=null) lines.push(`Metered spend this month: ${lowerBound(usd(m.billed_usd), boundSentences(0, m.billed_incomplete_sessions, m.uncounted_billed_sessions))}.`);
+  else if(m && m.uncounted_billed_sessions>0) lines.push('Metered spend this month is not counted yet.');
   if(!lines.length) lines.push(m && m.list_usd!=null
     ? `Value at API list price this month: ${lowerBound(usd(m.list_usd), boundSentences(m.incomplete_sessions, 0, m.uncounted_sessions))}.`
     : m && m.uncounted_sessions>0 ? 'Usage this month is not counted yet.' : 'No usage recorded this month.');

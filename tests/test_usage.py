@@ -6514,25 +6514,40 @@ def _stats_coverage(out: str) -> str:
 def test_upgrade_window_figures_are_lower_bounds_until_every_session_is_counted():
     """Between `git pull` and the first nightly run, sessions carry their old figure and
     no usage events. Each surface says the month is not counted yet (three legacy
-    sessions), marks the figure as a lower bound once one session is priced, and drops
-    every mark once all four are."""
+    sessions: their plan is listed, its work "not counted yet"), marks the figure as a
+    lower bound once one session is priced, and drops every mark once all four are."""
     db, ts = _upgraded_db(3)
-    # (1) Only uncounted sessions this month.
+    # (1) Only uncounted sessions this month: the plan they are on is in use, listed with
+    # its fee, and its work is not counted yet.
     s = _surfaces(db)
     m, cov = s["usage"]["month"], s["usage"]["coverage"]
     assert (m["uncounted_sessions"], m["uncounted_billed_sessions"], m["list_usd"],
-            m["subscriptions"]) == (3, 0, None, []), m
+            m["subscription_usd"]) == (3, 0, None, 100), m
+    assert m["subscriptions"] == [{"plan": "Claude Max 5x", "monthly_usd": 100,
+                                   "sources": ["claude"], "assumed": False, "list_usd": None,
+                                   "incomplete_sessions": 0, "uncounted_sessions": 3,
+                                   "months": 1, "fee_total": 100}], m["subscriptions"]
     assert (cov["uncounted"], cov["legacy"], cov["legacy_uncounted"]) == (3, 3, 3), cov
     note = _UNCOUNTED.format(n=3)
     assert usage_report.bound_notes(m) == [note], usage_report.bound_notes(m)
     stats = s["stats"]
     assert _stats_columns(stats, "this month") == ("—", "—"), stats
     assert f"  ≥ {note}" in stats and "No usage" not in stats, stats
+    assert ("Subscriptions this month: $100 (Claude Max 5x $100/mo (sessions not counted yet))"
+            in stats), stats
     assert ("3 on the old method (not in the totals) · 3 not counted yet (not in the totals) · "
             in _stats_coverage(stats)), stats
-    assert (s["rep"]["uncounted_sessions"], s["rep"]["list_usd"]) == (3, None), s["rep"]
+    assert (s["rep"]["uncounted_sessions"], s["rep"]["list_usd"], s["rep"]["subscription_usd"]) == (
+        3, None, 100), s["rep"]
+    tl = _timeline_moneyTiles(s["rep"])
+    if tl is not None:
+        assert ["$100.00", "subscription fees"] in tl, tl
+        assert ["$100.00", "Claude Max 5x (sessions not counted yet)"] in tl, tl
+        assert ["3", "sessions not counted yet (figures are lower bounds)"] in tl, tl
     if s["spa"] is not None:
-        assert s["spa"]["head"] == ["Usage this month is not counted yet."], s["spa"]["head"]
+        assert s["spa"]["head"] == [
+            "Subscriptions: $100 this month (Claude Max 5x $100/mo · work not counted yet). The "
+            "same work at API list price: not counted yet."], s["spa"]["head"]
         assert s["spa"]["tile"] == "—" and s["spa"]["notes"] == [note], s["spa"]
         assert s["spa"]["cov"][0] == _stats_coverage(stats), (s["spa"]["cov"], stats)
         # The sessions tile counts only sessions the totals hold: the bare one, not the
@@ -7008,6 +7023,99 @@ def test_doctor_cost_section_on_v4_and_silent_on_v2():
     print("  ok  doctor [costs]: pricing and coverage lines on v4; registry checks skipped on "
           "v2, run read-only on v3")
 
+
+# --- PR 3 final fix wave, second pass ---
+def _mixed_uncounted_db(ts: str) -> str:
+    """Codex on its own $30 plan with $4.00 of priced work this month; Claude on the user's
+    flat Claude Max 5x plan with two sessions not counted yet (old figures, no events);
+    OpenCode (per use) with one session not counted yet."""
+    db = _usage_db([("x1", "codex", ts, "api")],
+                   [_ue("x1-e", "x1", "codex", ts[:19] + "Z", model="gpt-5.5", list_usd=4.0,
+                        output_tokens=50)])
+    c = sqlite3.connect(db)
+    c.executemany("INSERT INTO sessions (session_id, cli_source, last_activity, input_tokens, "
+                  "output_tokens, cost_usd, cost_basis, cost_complete) "
+                  "VALUES (?, 'claude', ?, 1000, 200, 50.0, 'legacy', 0)",
+                  [("c1", ts), ("c2", ts)])
+    c.execute("INSERT INTO sessions (session_id, cli_source, last_activity, cost_usd, "
+              "cost_billed_usd, cost_basis, cost_complete) "
+              "VALUES ('o1', 'opencode', ?, 0.3, 0.3, 'source', 1)", (ts,))
+    c.commit()
+    c.close()
+    return db
+
+
+_CODEX_30 = _OLD_FLAT + '[billing.codex]\nplan = "ChatGPT Business"\nmonthly_usd = 30\n'
+
+
+def test_a_subscription_whose_sessions_are_not_counted_yet_is_still_listed():
+    """The reviewer's case: a user plan whose sessions this month are all uncounted is in
+    use — listed with its fee, its work 'not counted yet' — beside a priced $30 plan; the
+    same-work figure is a lower bound counted over the subscription population; a month
+    whose metered sessions are all uncounted says so on its metered line."""
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    s = _surfaces(_mixed_uncounted_db(ts), billing=_CODEX_30)
+    m = s["usage"]["month"]
+    assert (m["subscription_usd"], m["subscription_usd_complete"], m["uncounted_sessions"],
+            m["uncounted_billed_sessions"], m["billed_usd"]) == (130, True, 3, 1, None), m
+    assert [(x["plan"], x["list_usd"], x["uncounted_sessions"], x["months"], x["fee_total"])
+            for x in m["subscriptions"]] == [("ChatGPT Business", 4.0, 0, 1, 30),
+                                             ("Claude Max 5x", None, 2, 1, 100)], m
+    assert s["rep"]["subscription_usd"] == 130 and s["rep"]["subscriptions"] == m["subscriptions"]
+    assert ("Subscriptions this month: $130 (ChatGPT Business $30/mo, Claude Max 5x $100/mo "
+            "(sessions not counted yet))") in s["stats"], s["stats"]
+    assert _stats_columns(s["stats"], "this month") == ("≥ $4.00", "—"), s["stats"]
+    tl = _timeline_moneyTiles(s["rep"])
+    if tl is not None:
+        assert ["$130.00", "subscription fees"] in tl, tl
+        assert ["$100.00", "Claude Max 5x (sessions not counted yet)"] in tl, tl
+        assert ["≥ $4.00", "value at API list price"] in tl, tl
+    if s["spa"] is not None:
+        assert s["spa"]["head"] == [
+            "Subscriptions: $130 this month (ChatGPT Business $30/mo · $4.00 of work at list "
+            "price (0.1×), Claude Max 5x $100/mo · work not counted yet). The same work at API "
+            "list price: ≥ $4.00.",
+            "Metered spend this month is not counted yet."], s["spa"]["head"]
+        # The same-work figure's reason counts the subscriptions' population only: 3 - 1.
+        assert f'title="{_html.escape(_UNCOUNTED.format(n=2))}"' in s["spa"]["head_html"][0], \
+            s["spa"]["head_html"][0]
+    # A plan with priced work AND uncounted sessions reads "≥ $X of work … (≥ N×)".
+    part = _month([{**_SUB, "list_usd": 171.4, "uncounted_sessions": 1}], list_usd=171.4,
+                  subscription_usd=100, uncounted_sessions=1)
+    got = _node("console.log(JSON.stringify([usageHeadline(DATA[0]), usageHeadline(DATA[1])]));",
+                [part, _month([], uncounted_sessions=2)])
+    if got is not None:
+        assert [_strip_tags(x) for x in got[0]] == [
+            "Subscriptions: $100 this month (Claude Max 5x $100/mo · ≥ $171 of work at list "
+            "price (≥ 1.7×)). The same work at API list price: ≥ $171."], got[0]
+        # Nothing else to print (e.g. their billing cannot be read): the month says so.
+        assert got[1] == ["Usage this month is not counted yet."], got[1]
+    print("  ok  a plan whose sessions are not counted yet is listed with its fee, as a lower "
+          "bound; metered-only uncounted reads 'not counted yet'")
+
+
+def test_metered_spend_not_counted_yet_when_every_metered_session_is_uncounted():
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    db = _usage_db([], [])
+    c = sqlite3.connect(db)
+    c.execute("INSERT INTO sessions (session_id, cli_source, last_activity, cost_usd, "
+              "cost_billed_usd, cost_basis, cost_complete) "
+              "VALUES ('o1', 'opencode', ?, 0.3, 0.3, 'source', 1)", (ts,))
+    c.commit()
+    c.close()
+    s = _surfaces(db)
+    m = s["usage"]["month"]
+    assert (m["billed_usd"], m["uncounted_sessions"], m["uncounted_billed_sessions"],
+            m["subscriptions"]) == (None, 1, 1, []), m
+    assert _stats_columns(s["stats"], "this month") == ("—", "—"), s["stats"]
+    assert f"  ≥ {_UNCOUNTED.format(n=1)}" in s["stats"], s["stats"]
+    assert s["rep"]["uncounted_billed_sessions"] == 1, s["rep"]
+    tl = _timeline_moneyTiles(s["rep"])
+    if tl is not None:
+        assert tl == [["1", "sessions not counted yet (figures are lower bounds)"]], tl
+    if s["spa"] is not None:
+        assert s["spa"]["head"] == ["Metered spend this month is not counted yet."], s["spa"]["head"]
+    print("  ok  metered-only month not counted yet: the metered line says so")
 
 if __name__ == "__main__":
     print("Session Browser cost-accounting tests")

@@ -87,7 +87,10 @@ figures and the subscription fees, never one "cost":
   sessions active in the window whose usage is not counted yet (the nightly cost
   pass has not stored their usage): when > 0 every money figure is a lower bound
   ("at least $X"), and say how many sessions are not counted yet;
-  `uncounted_billed_sessions` > 0 makes `billed_usd` one too. `legacy_sessions` —
+  `uncounted_billed_sessions` > 0 makes `billed_usd` one too. A subscription with
+  `uncounted_sessions` > 0 is in use (its fee counts as usual), but its work is only
+  partly counted — not at all when its `list_usd` is null: say "not counted yet"
+  rather than give a figure. `legacy_sessions` —
   sessions on the old method, outside all of these figures.
 - `sessions` counts sessions STARTED in the window; `sessions_with_usage` counts
   the sessions with usage in it, which is the population the money figures cover —
