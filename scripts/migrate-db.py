@@ -274,6 +274,15 @@ ADDITIVE_COLUMNS = [
     # Written by usage.rollup_session(); rows from before v4 are backfilled by
     # _backfill_billed_complete() below.
     "billed_complete INTEGER",
+    # How many of the session's usage events the last roll-up knew were missing (not
+    # stored, unverified or undated). Kept so a later roll-up from the stored events alone
+    # — the relabel pass in scripts/compute-costs.py, after a [billing] change — can tell
+    # "events missing" from "a model with no list price": both leave cost_complete 0, and
+    # under a subscription billed_complete is NULL, so without this column a session
+    # moved to a subscription and back could not get an exact billed figure back.
+    # NULL = rolled up before this column existed (the relabel pass then falls back to
+    # the flags). Written by usage.rollup_session() with the other cost columns.
+    "missing_events INTEGER",
 ]
 
 

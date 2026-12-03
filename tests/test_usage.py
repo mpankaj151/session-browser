@@ -4689,20 +4689,24 @@ def _month_db() -> str:
 
 def test_usage_month_figures_by_billing_mode():
     d = _usage_get(_month_db())
-    assert d["v2"]["month"] == {"list_usd": 50.0, "billed_usd": 2.5, "subscription_usd": 100}, d["v2"]
+    assert d["v2"]["month"] == {"list_usd": 50.0, "billed_usd": 2.5, "subscription_usd": 100,
+                               "subscription_usd_complete": True,
+                               "subscriptions": [{"plan": "Claude Max 5x", "monthly_usd": 100, "sources": ["claude"]}]}, d["v2"]
     src = {r["source"]: r for r in d["v2"]["by_source"]}
     assert src["claude"]["billed_usd"] is None and src["claude"]["list_usd"] == 90.0, src
     assert src["opencode"]["billed_usd"] == 2.5 and src["opencode"]["list_usd"] is None, src
     assert src["claude"]["billing"] == {"mode": "subscription", "plan": "Claude Max 5x",
                                         "monthly_usd": 100, "cost_provider": "computed"}, src
     assert d["v2"]["billing_errors"] == [], d["v2"]
-    # A month with nothing in it: no subscription is counted, and nothing was spent.
+    # A month with nothing in it: no subscription is counted, and there is no figure.
     assert _usage_get(_month_db(), now="2027-01-02T00:00:00+00:00")["v2"]["month"] == {
-        "list_usd": 0.0, "billed_usd": 0.0, "subscription_usd": 0}
+        "list_usd": None, "billed_usd": None, "subscription_usd": 0,
+        "subscription_usd_complete": True, "subscriptions": []}
     # Claude on api/computed: its list figure is the billed one.
     api = _OLD_FLAT + '[billing.claude]\nmode = "api"\n'
     assert _usage_get(_month_db(), billing=api)["v2"]["month"] == {
-        "list_usd": 50.0, "billed_usd": 52.5, "subscription_usd": 0}
+        "list_usd": 50.0, "billed_usd": 52.5, "subscription_usd": 0,
+        "subscription_usd_complete": True, "subscriptions": []}
     free = _OLD_FLAT + '[billing.claude]\nmode = "free"\n'
     assert _usage_get(_month_db(), billing=free)["v2"]["month"]["billed_usd"] == 2.5
     print("  ok  usage v2: month list / billed / subscription follow each source's billing")
@@ -4803,7 +4807,9 @@ def test_usage_bad_billing_config_reports_errors_and_still_answers():
     src = {r["source"]: r for r in v2["by_source"]}
     assert src["codex"]["billed_usd"] is None and src["codex"]["list_usd"] == 3.0, src
     assert src["codex"]["billing"]["mode"] is None, src
-    assert v2["month"] == {"list_usd": 4.0, "billed_usd": None, "subscription_usd": 100}, v2["month"]
+    assert v2["month"] == {"list_usd": 4.0, "billed_usd": None, "subscription_usd": 100,
+                          "subscription_usd_complete": True,
+                          "subscriptions": [{"plan": "Claude Max 5x", "monthly_usd": 100, "sources": ["claude"]}]}, v2["month"]
     print("  ok  usage v2: a bad [billing.<cli>] is reported in billing_errors, never a 500")
 
 
@@ -4819,7 +4825,9 @@ def test_non_finite_monthly_usd_never_reaches_json():
             body = json.loads(text)
             assert body["billing"]["monthly_usd"] is None, (lit, path, body["billing"])
         v2 = _usage_get(db, billing=billing)["v2"]
-        assert v2["month"]["subscription_usd"] is None, (lit, v2["month"])
+        assert (v2["month"]["subscription_usd"], v2["month"]["subscription_usd_complete"],
+                v2["month"]["subscriptions"]) == (
+            0, False, [{"plan": "X", "monthly_usd": None, "sources": ["claude"]}]), (lit, v2["month"])
     print("  ok  sbconfig: a TOML inf / nan monthly_usd is None; no Infinity/NaN in the JSON")
 
 
@@ -4842,6 +4850,149 @@ def test_copy_context_marks_an_incomplete_list_figure():
     # OpenCode's recorded cost is exact (billed_complete 1) though its list value is not.
     assert "≈$0.04" in usage_line("oc"), usage_line("oc")
     print("  ok  Copy Context: an incomplete list figure is printed as a lower bound (≥)")
+
+
+# --- Task 9, fix round 1 ---
+def _three_cli_db() -> str:
+    """Claude, Codex and Copilot each with one priced event this month (November 2026)."""
+    clis = ("claude", "codex", "copilot")
+    return _usage_db([(f"{s}1", s, "2026-11-10T18:00:00.000Z", "a") for s in clis],
+                     [_ue(f"{s}-e", f"{s}1", s, "2026-11-05T10:00:00Z", list_usd=1.0,
+                          output_tokens=1) for s in clis])
+
+
+def test_one_subscription_is_counted_once_and_never_borrows_a_fee():
+    """A subscription is its resolved (plan, monthly_usd): sources that resolve alike are
+    one, whether or not they have a table of their own; a table that names another plan
+    without a fee has an unknown fee, never the flat table's."""
+    db = _three_cli_db()
+    flat = {"plan": "Claude Max 5x", "monthly_usd": 100}
+    all3 = ["claude", "codex", "copilot"]
+    rows = [
+        ("all three on the flat default", "", 100, True,
+         [{**flat, "sources": all3}]),
+        ("codex: its own plan and fee", '[billing.codex]\nplan = "ChatGPT Plus"\nmonthly_usd = 20\n',
+         120, True, [{"plan": "ChatGPT Plus", "monthly_usd": 20, "sources": ["codex"]},
+                     {**flat, "sources": ["claude", "copilot"]}]),
+        ("codex: its own plan, an unreadable fee",
+         '[billing.codex]\nplan = "ChatGPT Plus"\nmonthly_usd = "twenty"\n', 100, False,
+         [{"plan": "ChatGPT Plus", "monthly_usd": None, "sources": ["codex"]},
+          {**flat, "sources": ["claude", "copilot"]}]),
+        ("codex: its own plan, no fee", '[billing.codex]\nplan = "ChatGPT Plus"\n', 100, False,
+         [{"plan": "ChatGPT Plus", "monthly_usd": None, "sources": ["codex"]},
+          {**flat, "sources": ["claude", "copilot"]}]),
+        ("codex: a table restating the mode", '[billing.codex]\nmode = "subscription"\n', 100,
+         True, [{**flat, "sources": all3}]),
+        ("claude: a table restating the default plan and fee",
+         '[billing.claude]\nplan = "Claude Max 5x"\nmonthly_usd = 100\n', 100, True,
+         [{**flat, "sources": all3}]),
+    ]
+    for label, extra, usd, complete, subs in rows:
+        m = _usage_get(db, billing=_OLD_FLAT + extra)["v2"]["month"]
+        assert (m["subscription_usd"], m["subscription_usd_complete"], m["subscriptions"]) == (
+            usd, complete, subs), (label, m)
+    cfg = _cfg(_OLD_FLAT + '[billing.codex]\nplan = "ChatGPT Plus"\n')
+    assert sbconfig.billing_for("codex", cfg)["monthly_usd"] is None
+    # A table that leaves plan unset, or sets the flat plan, inherits the flat fee.
+    for extra in ('[billing.codex]\nmode = "subscription"\n', '[billing.codex]\nplan = "Claude Max 5x"\n'):
+        assert sbconfig.billing_for("codex", _cfg(_OLD_FLAT + extra))["monthly_usd"] == 100, extra
+    print("  ok  usage v2: a subscription is its resolved plan and fee; a fee is never borrowed")
+
+
+def test_v2_billed_is_null_only_when_no_metered_source_contributes():
+    # Only subscription events this month: nothing metered.
+    sub_only = _usage_db([("c1", "claude", "2026-11-10T18:00:00.000Z", "a")],
+                         [_ue("c-e", "c1", "claude", "2026-11-05T10:00:00Z", list_usd=3.0,
+                              output_tokens=1)])
+    m = _usage_get(sub_only)["v2"]["month"]
+    assert (m["list_usd"], m["billed_usd"]) == (3.0, None), m
+    # No events at all this month: no figure either way.
+    m = _usage_get(sub_only, now="2026-07-01T00:00:00+00:00")["v2"]["month"]
+    assert (m["list_usd"], m["billed_usd"]) == (None, None), m
+    # The only metered event this month was recorded at $0: billed is a real 0.0; it has
+    # no list price, so list_usd is null.
+    zero = _usage_db([("o1", "opencode", "2026-11-10T18:00:00.000Z", "a")],
+                     [_ue("o-e", "o1", "opencode", "2026-11-05T10:00:00Z", model="ollama/qwen3",
+                          source_usd=0.0, output_tokens=1)])
+    v2 = _usage_get(zero)["v2"]
+    assert (v2["month"]["list_usd"], v2["month"]["billed_usd"]) == (None, 0.0), v2["month"]
+    assert v2["per_day"][0]["billed_usd"] == 0.0 and v2["by_source"][0]["billed_usd"] == 0.0, v2
+    print("  ok  usage v2: billed is null only when no api/free source contributes; a month "
+          "with no events is null")
+
+
+def test_v2_failure_leaves_the_legacy_route_answering():
+    import usage_report
+    db = _month_db()
+    good = _usage_get(db)
+
+    def broken(*a, **k):
+        raise RuntimeError("boom\nsecond line")
+    saved = usage_report.build
+    usage_report.build = broken
+    err = io.StringIO()
+    try:
+        with redirect_stderr(err):
+            bad = _usage_get(db)
+    finally:
+        usage_report.build = saved
+    assert bad["v2"] is None and bad["v2_error"] == "RuntimeError: boom second line", bad
+    assert good["v2_error"] is None and good["v2"] is not None, good
+    assert {k: v for k, v in bad.items() if k not in ("v2", "v2_error")} == {
+        k: v for k, v in good.items() if k not in ("v2", "v2_error")}, bad
+    lines = err.getvalue().splitlines()
+    assert len(lines) == 1 and "boom" in lines[0], err.getvalue()
+    print("  ok  usage route: a failing v2 is null plus v2_error; every legacy key still answers")
+
+
+def test_relabel_round_trip_keeps_an_exact_recorded_cost_complete():
+    """A transcript-less OpenCode session on a model with no list price and a cost recorded
+    on every message, moved to a subscription and back by config: its billed figure is
+    exact again, as before. One that had events missing stays billed-incomplete."""
+    db = _transcriptless_db()
+    c = indexer.connect(db)
+    c.execute("INSERT INTO sessions (session_id, cli_source) VALUES ('ocm', 'opencode')")
+    usage.replace_session_events(c, "ocm", [_oc_event("ocm-1", "ocm", 0.5)])
+    usage.rollup_session(c, "ocm", sbconfig.billing_for("opencode"), missing_events=1)
+    c.commit()
+    c.close()
+    registry = {"claude": _NamedLoopAdapter("claude", [Path("/t/live.jsonl")])}
+
+    def run(text):
+        out, err = _with_billing(text, lambda: _run_cost_pass(db, registry, {"claude": _one_event}))
+        assert err == "", err
+
+    def flags():
+        c = sqlite3.connect(db)
+        try:
+            return {r[0]: r[1:] for r in c.execute(
+                "SELECT session_id, cost_basis, cost_complete, billed_complete FROM sessions "
+                "WHERE session_id IN ('oc', 'ocm')")}
+        finally:
+            c.close()
+    assert flags() == {"oc": ("source", 0, 1), "ocm": ("source", 0, 0)}, flags()
+    run(_OLD_FLAT + '[billing.opencode]\nmode = "subscription"\n')
+    assert flags() == {"oc": ("subscription", 0, None), "ocm": ("subscription", 0, None)}, flags()
+    run(_OLD_FLAT)
+    assert flags() == {"oc": ("source", 0, 1), "ocm": ("source", 0, 0)}, flags()
+    # Rows rolled up before missing_events existed (NULL): judged by their flags — a
+    # 'source' row billed-complete had nothing missing; anything else is taken as missing.
+    c = sqlite3.connect(db)
+    c.execute("UPDATE sessions SET missing_events = NULL WHERE session_id IN ('oc', 'ocm')")
+    c.commit()
+    c.close()
+    run(_OLD_FLAT + '[billing.opencode]\nmode = "subscription"\n')
+    run(_OLD_FLAT)
+    assert flags() == {"oc": ("source", 0, 1), "ocm": ("source", 0, 0)}, flags()
+    print("  ok  compute-costs relabel: source -> subscription -> source keeps an exact "
+          "recorded cost billed-complete")
+
+
+def test_pricing_age_is_never_negative():
+    db = _three_cli_db()
+    cov = _usage_get(db, now="2020-01-01T00:00:00+00:00")["v2"]["coverage"]
+    assert cov["pricing_age_days"] == 0, cov
+    print("  ok  usage v2: pricing_age_days is clamped at 0")
 
 
 if __name__ == "__main__":

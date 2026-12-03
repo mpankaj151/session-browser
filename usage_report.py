@@ -96,13 +96,6 @@ def _by_cost(item):
 _ROW_KEYS = ("sessions", "work_tokens", "cache_read_tokens", "list_usd", "billed_usd")
 
 
-def _own_billing_table(source: str) -> bool:
-    """Does config.toml (layered over the example) give `source` a [billing.<source>]
-    table of its own? Never raises."""
-    table = sbconfig.CONFIG.get("billing", {})
-    return isinstance(table, dict) and isinstance(table.get(source), dict)
-
-
 def _counted(pairs: dict) -> list:
     """{model: events} as [{"model", "events"}], most events first, then by name."""
     return [{"model": k, "events": n} for k, n in sorted(pairs.items(), key=lambda x: (-x[1], x[0]))]
@@ -118,8 +111,9 @@ def build(conn, *, now=None) -> dict:
     stored events (a pre-v3 'legacy' figure, a session never priced) are in no event
     figure; `coverage` counts them.
 
-    Dates are UTC: an event's day is substr(ts, 1, 10). An event with an empty ts is left
-    out of per_day and of `month` (it has no day), and is in every other figure.
+    Dates are UTC: an event's day is substr(ts, 1, 10). An event with an empty ts has no
+    day, so it is left out of the two date-bound figures, per_day and `month`, and is
+    counted in by_model, by_project, by_source and coverage.
 
     Money. For each source the billing is sbconfig.billing_for(source), read per request:
       list_usd    the sum of the events' list prices (usage_events.list_usd); None when
@@ -130,23 +124,33 @@ def build(conn, *, now=None) -> dict:
                     free            0
                     subscription    nothing: a source on a subscription adds nothing,
                                     and its by_source billed_usd is None
-                  summed over the sources in the group; None when none contributes
-                  (every event in it is on a subscription, unrecorded or unknown).
+                  summed over the sources in the group.
+      Null versus 0, for every list_usd and billed_usd here, `month`'s included: a
+      figure is None when nothing in its bucket contributes one, and a number (0.0
+      included) when at least one event does. For list_usd an event contributes when it
+      has a list price. For billed_usd it contributes when its source is metered-capable
+      (mode api or free) AND its amount is known: always under free (0), its list price
+      under api/computed, its recorded cost under api/source. An api event whose amount
+      is unknown never turns the bucket into a $0 — so a bucket of only subscription,
+      unknown-billing or unpriced/unrecorded events is None, and a month with no events
+      at all is None for both.
       A source whose billing cannot be read (a bad [billing] table) is treated as
       unknown — its events count in list_usd only — and is listed in `billing_errors`
       as {"source", "error"}; the route never fails on it.
     month — the current UTC calendar month, from the 1st 00:00 to the next 1st:
-      list_usd / billed_usd as above over the month's events; both 0.0 when the month
-      has no events at all.
-      subscription_usd — the flat fees of the subscriptions in use this month: the
-      monthly_usd of every source whose mode is "subscription" and that has at least one
-      event this month, each DISTINCT subscription counted once. A source with its own
-      [billing.<source>] table is its own subscription; the sources without one all
-      resolve to the flat [billing] default, which is ONE subscription (one Claude plan,
-      with Codex and Copilot unconfigured, is $100 — not $300). A fee that is not
-      configured (monthly_usd None) adds nothing; when no subscription in use has a fee
-      the figure is None rather than a 0 that would read as "free". 0 when no
-      subscription was used this month.
+      list_usd / billed_usd as above over the month's events.
+      subscriptions — the distinct flat subscriptions in use this month, as
+      [{"plan", "monthly_usd", "sources"}], by plan name. A source counts when its mode is
+      "subscription" and it has at least one event this month. A subscription IS its
+      resolved (plan, monthly_usd) pair: sources that resolve to the same pair are one
+      subscription, whether or not they have a [billing.<source>] table of their own —
+      one Claude plan with Codex and Copilot unconfigured, or with a table restating it,
+      is one $100 subscription, not two or three. (sbconfig never lends a fee: a table
+      naming another plan without its own monthly_usd resolves to monthly_usd None.)
+      subscription_usd — the sum of the KNOWN fees of those subscriptions; 0 when none
+      was used or none has a known fee.
+      subscription_usd_complete — false when any subscription in use has no known fee
+      (monthly_usd None: the UI says "fee not set"), true otherwise.
 
     Groupings (lists of dicts; each row's `sessions` = distinct sessions with an event
     in that group): per_day by event day, ascending; by_model by the event's model
@@ -164,7 +168,7 @@ def build(conn, *, now=None) -> dict:
     that have tokens and a recorded cost of exactly 0 — a local model, or a gateway
     model OpenCode has no price for; never to be read as free), both most events
     first; price_version (pricing.json's) and pricing_age_days (days from that
-    version's date to `now`; None when it is not a date).
+    version's date to `now`, never below 0; None when it is not a date).
 
     Cost: one aggregate pass over usage_events (_V2_GROUPS — a few hundred rows come
     back, never the events) and one over the visible sessions. Read-only.
@@ -202,18 +206,22 @@ def build(conn, *, now=None) -> dict:
     start = f"{now.year:04d}-{now.month:02d}-01"
     end = f"{now.year + now.month // 12:04d}-{now.month % 12 + 1:02d}-01"
     in_month = [r for r in rows if r["day"] and start <= r["day"] < end]
-    m = _fold(in_month, lambda r: "month", billing).get("month")
-    subs: dict = {}
+    m = _fold(in_month, lambda r: "month", billing).get("month") or {}
+    subs: dict = {}         # (plan, monthly_usd) -> the sources on it
     for r in in_month:
         b = billing.get(r["source"])
         if b is not None and b["mode"] == "subscription":
-            ident = (("own", r["source"]) if _own_billing_table(r["source"])
-                     else ("default", b["plan"], b["monthly_usd"]))
-            subs[ident] = b["monthly_usd"]
-    fees = [usd for usd in subs.values() if usd is not None]
-    month = {"list_usd": m["list_usd"] if m else 0.0,
-             "billed_usd": m["billed_usd"] if m else 0.0,
-             "subscription_usd": (sum(fees) if fees else None) if subs else 0}
+            subs.setdefault((b["plan"], b["monthly_usd"]), set()).add(r["source"])
+    subscriptions = [{"plan": plan, "monthly_usd": fee, "sources": sorted(srcs)}
+                     for (plan, fee), srcs in sorted(
+                         subs.items(), key=lambda kv: (str(kv[0][0]), kv[0][1] is None,
+                                                       kv[0][1] or 0))]
+    month = {"list_usd": m.get("list_usd"), "billed_usd": m.get("billed_usd"),
+             "subscription_usd": sum(s["monthly_usd"] for s in subscriptions
+                                     if s["monthly_usd"] is not None),
+             "subscription_usd_complete": all(s["monthly_usd"] is not None
+                                              for s in subscriptions),
+             "subscriptions": subscriptions}
 
     cov = conn.execute(
         "SELECT COUNT(*), COALESCE(SUM(cost_basis IS NOT NULL AND cost_basis != 'legacy'), 0), "
@@ -230,7 +238,7 @@ def build(conn, *, now=None) -> dict:
             zero[r["model"]] = zero.get(r["model"], 0) + r["zero_source"]
     version = costs.load_pricing().get("version", "")
     try:
-        age = (now.date() - date.fromisoformat(str(version)[:10])).days
+        age = max(0, (now.date() - date.fromisoformat(str(version)[:10])).days)
     except ValueError:
         age = None
     coverage = {

@@ -1066,7 +1066,9 @@ def api_stats_timeseries():
     and per-model / per-project / per-source breakdowns.
 
     GET /api/stats/timeseries -> {per_day, by_model, by_project, by_source, totals,
-    month_cost, billing, billing_by_source, notional, v2}. No parameters. Always 200.
+    month_cost, billing, billing_by_source, notional, v2, v2_error}. No parameters.
+    Always 200: if building `v2` fails, it is null and v2_error says why in one line
+    (null otherwise).
 
     `v2` is the usage built on usage_events — per-event dates and models, list and billed
     money per each source's billing, the month's subscriptions, coverage — documented on
@@ -1139,12 +1141,20 @@ def api_stats_timeseries():
             f"SELECT COALESCE(SUM({indexer.DISPLAY_COST}),0) FROM sessions WHERE {indexer.VISIBLE} "
             "AND last_activity >= strftime('%Y-%m-01', 'now')"
         ).fetchone()[0]
-        v2 = usage_report.build(conn, now=_now())
+        # The new figures must never take the legacy ones down with them: any failure
+        # in building them is `"v2": null` plus a one-line `v2_error` (and one stderr
+        # line), and every key above still answers.
+        try:
+            v2, v2_error = usage_report.build(conn, now=_now()), None
+        except Exception as e:  # noqa: BLE001
+            v2, v2_error = None, " ".join(f"{type(e).__name__}: {e}".split())
+            print(f"[usage] /api/stats/timeseries v2: {v2_error}", file=sys.stderr)
     finally:
         conn.close()
     return jsonify({"per_day": per_day, "by_model": by_model, "by_project": by_project,
                     "by_source": by_source, "totals": totals, "month_cost": month_cost,
-                    **_billing_payload(), "notional": sbconfig.cost_is_notional(), "v2": v2})
+                    **_billing_payload(), "notional": sbconfig.cost_is_notional(), "v2": v2,
+                    "v2_error": v2_error})
 
 
 @app.get("/api/stats")

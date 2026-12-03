@@ -232,6 +232,11 @@ def _resolve(table: dict, own: dict, source: str | None) -> dict:
     out = {"mode": table.get("mode", "subscription"), "plan": table.get("plan", ""),
            "monthly_usd": table.get("monthly_usd"), "cost_provider": "computed"}
     out.update({key: own[key] for key in out if key in own})
+    # A fee is never borrowed: a source table naming a plan other than the flat table's,
+    # with no monthly_usd of its own, has an unknown fee — not the flat plan's price.
+    # (No plan, or the flat plan itself, inherits the flat fee.)
+    if "plan" in own and "monthly_usd" not in own and own["plan"] != table.get("plan", ""):
+        out["monthly_usd"] = None
     out["mode"], out["cost_provider"] = _word(out["mode"]), _word(out["cost_provider"])
     out["monthly_usd"] = _usd(out["monthly_usd"])
     if out["mode"] not in BILLING_MODES:
@@ -257,7 +262,9 @@ def billing_for(source: str, config: dict | None = None) -> dict:
     source without a table of its own — and overlays `[billing.<source>]`. cost_provider
     defaults to "computed" and is read only from the source's own table. mode and
     cost_provider are matched without regard to case or surrounding spaces; monthly_usd
-    is a number (a numeric string is converted) or None.
+    is a number (a numeric string is converted) or None — None, too, when the source's
+    table names a different plan from the flat one without a monthly_usd of its own (a
+    fee is never borrowed from another plan).
 
     Resolved over CONFIG, so over the layering load_config() does: a config.toml that has
     only the old flat `[billing]` table (or none at all) still inherits the example's

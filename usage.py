@@ -245,6 +245,8 @@ def rollup_session(conn, session_id: str, billing: dict, missing_events: int = 0
       price_version                   the current pricing.json version
       cost_computed_at                now, UTC
       cost_billed_usd / cost_basis    by `billing` — see _billed()
+      missing_events                  `missing_events`, kept for later roll-ups from the
+                                      stored events (scripts/compute-costs.py's relabel)
       billed_complete                 completeness of cost_billed_usd, by basis:
                                         'source'        1 when every event with tokens
                                                         has a recorded source_usd and
@@ -269,7 +271,7 @@ def rollup_session(conn, session_id: str, billing: dict, missing_events: int = 0
     priced (cost_usd would be NULL) on a row still labelled 'legacy', its cost_usd,
     cost_basis, cost_complete, cost_billed_usd and price_version are kept as they are:
     a NULL is no better a figure than the old one, and no row may lose a value it had
-    (billed_complete is kept with them).
+    (billed_complete and missing_events are kept with them).
     The exception is source billing (api / source) with a WHOLE recorded cost — at least
     one event carries source_usd, every event with tokens does, and no event is missing
     (`missing_events` 0): that recorded sum is the billed figure, so the row takes it
@@ -348,11 +350,14 @@ def rollup_session(conn, session_id: str, billing: dict, missing_events: int = 0
             timespec="milliseconds").replace("+00:00", "Z"),
         "cost_billed_usd": billed, "cost_basis": basis,
         "billed_complete": billed_complete,
+        # Kept on the row so a later roll-up from the stored events alone (the relabel
+        # pass) knows whether events were missing — see scripts/migrate-db.py.
+        "missing_events": int(missing_events or 0),
     }
     # :keep_legacy is 1 when there is no new figure to offer — nothing was list-priced
     # and, under source billing, the recorded sum is absent or partial; a row still
-    # labelled 'legacy' then keeps each cost column's stored value (the six are written,
-    # or kept, together).
+    # labelled 'legacy' then keeps each cost column's stored value (the seven are
+    # written, or kept, together).
     whole_source = (basis == "source" and billed is not None and not partial_source
                     and not missing_events)
     keep_legacy = cost_usd is None and not whole_source
@@ -361,7 +366,7 @@ def rollup_session(conn, session_id: str, billing: dict, missing_events: int = 0
             (session_id,)).fetchone() or (None,))[0] == "legacy":
         return {}
     cost_cols = ("cost_usd", "cost_complete", "price_version", "cost_billed_usd", "cost_basis",
-                 "billed_complete")
+                 "billed_complete", "missing_events")
     keep = ("CASE WHEN :keep_legacy AND cost_basis = 'legacy' "
             "THEN {col} ELSE :{col} END")
     conn.execute(

@@ -201,7 +201,9 @@ def recost_legacy_from_vault(conn, registry: dict, bad: set | None = None) -> in
                 # so is a billed figure computed from it — or recorded per call.
                 conn.execute("UPDATE sessions SET cost_complete = 0, billed_complete = "
                              "CASE WHEN cost_basis IN ('list-price', 'source') THEN 0 "
-                             "ELSE billed_complete END WHERE session_id = ?", (sid,))
+                             "ELSE billed_complete END, "
+                             "missing_events = MAX(COALESCE(missing_events, 0), 1) "
+                             "WHERE session_id = ?", (sid,))
             conn.commit()
             if r:
                 done += 1
@@ -229,22 +231,25 @@ def relabel_without_transcript(conn, live: set, sources: list[str] | None,
     pass (`--source`); None means every source. A source with a bad billing config is
     skipped (see _billing).
 
-    The stored events cannot say whether the last read of the transcript was whole, so
-    a row whose cost_complete was 0 is rolled up as if events were missing — it stays
-    incomplete, and so does its billed figure, even where its list value alone was the
-    gap (the safe direction: never an exact flag on a guess); and since nothing is
-    re-priced, the row's
+    The stored events cannot say whether the last read of the transcript was whole; the
+    row's missing_events (what the last roll-up knew) does, and is passed on, so a row
+    that was missing events stays incomplete and one that was whole — a recorded cost on
+    a model with no list price included — keeps an exact billed figure through any number
+    of billing changes. A row rolled up before that column existed (NULL) is judged by its
+    flags: nothing missing when cost_complete is 1, or its basis is 'source' and
+    billed_complete is 1; otherwise it is rolled up as missing events (the safe
+    direction: never an exact flag on a guess). Since nothing is re-priced, the row's
     price_version is the one its events were priced with (the row's previous one when
     they carry none), not the current table's. Each
     row is guarded and committed on its own, like the other passes.
     """
     rows = conn.execute(
-        "SELECT session_id, cli_source, cost_basis, cost_complete, price_version "
-        "FROM sessions s "
+        "SELECT session_id, cli_source, cost_basis, cost_complete, price_version, "
+        "billed_complete, missing_events FROM sessions s "
         "WHERE EXISTS (SELECT 1 FROM usage_events e WHERE e.session_id = s.session_id)"
     ).fetchall()
     done = 0
-    for sid, source, basis, complete, version in rows:
+    for sid, source, basis, complete, version, billed_complete, missing in rows:
         if sid in live or (sources is not None and source not in sources):
             continue
         billing = _billing(source, bad)
@@ -256,8 +261,10 @@ def relabel_without_transcript(conn, live: set, sources: list[str] | None,
             # skip_kept_legacy: a 'legacy' row the roll-up would leave as it is is not
             # rewritten at all — it is revisited every run, and its cost_computed_at
             # must not move each night for nothing.
-            r = usage.rollup_session(conn, sid, billing,
-                                     missing_events=0 if complete == 1 else 1,
+            if missing is None:     # rolled up before missing_events existed
+                whole = complete == 1 or (basis == "source" and billed_complete == 1)
+                missing = 0 if whole else 1
+            r = usage.rollup_session(conn, sid, billing, missing_events=missing,
                                      skip_kept_legacy=True)
             if not r:
                 continue

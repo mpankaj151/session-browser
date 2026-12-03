@@ -122,7 +122,9 @@ archive_dir = "~/claude-reasoning-archive"
 # (api mode only) says where the billed figure comes from: "computed" = tokens
 # at list price from pricing.json (the default), "source" = the cost the CLI
 # recorded itself. An unknown mode or cost_provider skips that CLI's cost pass
-# with one error line; mode and cost_provider ignore case.
+# with one error line; mode and cost_provider ignore case. Give each plan its own
+# monthly_usd: a [billing.<cli>] table that names another plan without one shows
+# its fee as unknown, never the [billing] plan's.
 [billing]                       # default for any source without its own table
 mode        = "subscription"    # subscription | api | free
 plan        = "Claude Max 5x"
