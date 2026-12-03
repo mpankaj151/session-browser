@@ -1204,11 +1204,11 @@ async function renderStats(){
   const sum = k => d.by_source.reduce((a,s) => a+(s[k]||0), 0);
   const p = cls => line => `<p class="${cls}">${line}</p>`;
   // The tiles count only what the totals hold: sessions not counted yet (no events
-  // stored) are left out of them, as the coverage line says.
+  // stored) are left out of them — "sessions in the totals" — as the coverage line says.
   const monthWhy = boundSentences(d.month.incomplete_sessions, 0, d.month.uncounted_sessions);
   v.innerHTML = `
     <div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-5">
-      ${statTile((d.coverage.sessions - (d.coverage.uncounted||0)).toLocaleString(), 'sessions, all time')}
+      ${statTile((d.coverage.sessions - (d.coverage.uncounted||0)).toLocaleString(), 'sessions in the totals')}
       ${statTile(humanTokens(sum('work_tokens')), 'work tokens, all time (input, output, cache writes)')}
       ${statTile(humanTokens(sum('cache_read_tokens')), 'tokens read from cache, all time')}
       ${statTile((d.month.list_usd!=null && monthWhy.length ? '≥ ' : '') + usd(d.month.list_usd), 'this month at API list price', false, monthWhy.join(' '))}

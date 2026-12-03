@@ -6017,7 +6017,7 @@ renderStats().then(() => console.log(JSON.stringify({page: view.innerHTML, cov: 
         print("  --  node not installed: tile check skipped")
         return
     text = _strip_tags(got["page"])
-    for cap in ("sessions, all time", "work tokens, all time", "tokens read from cache, all time",
+    for cap in ("sessions in the totals", "work tokens, all time", "tokens read from cache, all time",
                 "this month at API list price"):
         assert cap in text, cap
     assert got["cov"][1:] == ["Recorded at $0 by OpenCode: ollama/q (3)",
@@ -6553,7 +6553,7 @@ def test_upgrade_window_figures_are_lower_bounds_until_every_session_is_counted(
         assert s["spa"]["cov"][0] == _stats_coverage(stats), (s["spa"]["cov"], stats)
         # The sessions tile counts only sessions the totals hold: the bare one, not the
         # three not counted yet.
-        assert re.search(r">1</div>\s*<div[^>]*>sessions, all time<", s["spa"]["page"]), \
+        assert re.search(r">1</div>\s*<div[^>]*>sessions in the totals<", s["spa"]["page"]), \
             s["spa"]["page"][:600]
     # (2) One session priced at session end (a $65.69 one): a lower bound, never exact.
     _price_now(db, "fresh", 65.69, ts)
@@ -7117,6 +7117,52 @@ def test_metered_spend_not_counted_yet_when_every_metered_session_is_uncounted()
     if s["spa"] is not None:
         assert s["spa"]["head"] == ["Metered spend this month is not counted yet."], s["spa"]["head"]
     print("  ok  metered-only month not counted yet: the metered line says so")
+
+
+def test_legacy_evidence_is_a_figure_or_tokens_not_the_label():
+    """A legacy row with $0 and no tokens (its transcript yields no events) is not 'not
+    counted yet' forever; one with a non-zero old figure and no token totals still is."""
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    db = _usage_db([], [])
+    c = sqlite3.connect(db)
+    c.executemany("INSERT INTO sessions (session_id, cli_source, last_activity, cost_usd, "
+                  "cost_basis, cost_complete) VALUES (?, 'claude', ?, ?, 'legacy', 0)",
+                  [("zero", ts, 0.0), ("old", ts, 12.5)])
+    c.commit()
+    c.close()
+    d = _usage_get(db, now=datetime.now(timezone.utc).isoformat())
+    assert (d["month"]["uncounted_sessions"], d["coverage"]["uncounted"],
+            d["coverage"]["legacy_uncounted"], d["coverage"]["legacy"]) == (1, 1, 1, 2), d
+    print("  ok  uncounted evidence: tokens or a non-zero figure; the legacy label alone is not")
+
+
+def test_a_bad_flat_plan_fails_only_the_clis_that_inherit_it():
+    """A non-text flat plan is an error for a CLI that takes its plan from [billing], never
+    for one whose plan comes from its own table or that is per use with no plan — OpenCode
+    keeps its recorded billed figure."""
+    bad = '[billing]\nplan = 5\n'
+    oc = sbconfig.billing_for("opencode", _cfg(bad))
+    assert (oc["mode"], oc["cost_provider"], oc["plan"]) == ("api", "source", ""), oc
+    own = sbconfig.billing_for("codex", _cfg(bad + '[billing.codex]\nplan = "Plus"\nmonthly_usd = 20\n'))
+    assert (own["plan"], own["monthly_usd"]) == ("Plus", 20), own
+    try:
+        sbconfig.billing_for("claude", _cfg(bad))
+    except sbconfig.BillingConfigError as e:
+        assert e.table == "[billing]", e.table
+    else:
+        raise AssertionError("claude inherits the bad flat plan")
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    db = _usage_db([("o1", "opencode", ts, "eval"), ("c1", "claude", ts, "a")],
+                   [_ue("o1-e", "o1", "opencode", ts[:19] + "Z", model="portkey/glm-5.1",
+                        source_usd=0.25, output_tokens=9),
+                    _ue("c1-e", "c1", "claude", ts[:19] + "Z", list_usd=1.0, output_tokens=1)])
+    d = _usage_get(db, now=datetime.now(timezone.utc).isoformat(), billing=bad)
+    assert [e["source"] for e in d["billing_errors"]] == ["claude"], d["billing_errors"]
+    assert d["month"]["billed_usd"] == 0.25, d["month"]
+    src = {r["source"]: r for r in d["by_source"]}
+    assert src["opencode"]["billed_usd"] == 0.25 and src["opencode"]["billing"]["mode"] == "api", src
+    print("  ok  bad flat plan: only CLIs that inherit it fail; OpenCode keeps its billed figure")
+
 
 if __name__ == "__main__":
     print("Session Browser cost-accounting tests")

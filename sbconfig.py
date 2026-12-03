@@ -368,7 +368,8 @@ def billing_for(source: str, config: dict | None = None) -> dict:
 
     Raises BillingConfigError (a ValueError) naming the source and the allowed values for
     a mode outside BILLING_MODES or a cost provider outside COST_PROVIDERS, for a `plan`
-    (flat or in the source's table) that is not text, and when
+    that is not text where the source resolves it (its own table, or the flat one it
+    inherits), and when
     `billing` or `billing.<source>` exists but is not a table — a malformed table is
     never read as an empty one, which would silently drop OpenCode's own billing. Called
     per use, never at import, so a bad table fails only the cost passes it governs.
@@ -379,12 +380,16 @@ def billing_for(source: str, config: dict | None = None) -> dict:
         raise BillingConfigError(f"[billing.{source}]",
                                  f"[billing.{source}] must be a table, not {own!r}")
     # A plan is a name: anything else (a number, a boolean, a list) is rejected here,
-    # loudly, rather than reaching a screen that joins it into text.
-    for name, t in (("[billing]", table), (f"[billing.{source}]", own)):
-        if "plan" in t and not isinstance(t["plan"], str):
-            raise BillingConfigError(name, f"{name} plan = {t['plan']!r} must be text, "
-                                           'e.g. plan = "Claude Max 5x"')
-    return _resolve(table, own, source, _plan_and_fee(source, *_layers(config)))
+    # loudly, rather than reaching a screen that joins it into text — but only for the
+    # source it reaches: the table that wrote it is its own when it sets one, else the flat
+    # [billing] it inherits. A source whose plan comes from its own table, or a per-use one
+    # with no plan, still resolves when the flat plan is bad.
+    pair = _plan_and_fee(source, *_layers(config))
+    if not isinstance(pair[0], str):
+        name = f"[billing.{source}]" if "plan" in own else "[billing]"
+        raise BillingConfigError(name, f"{name} plan = {pair[0]!r} must be text, "
+                                       'e.g. plan = "Claude Max 5x"')
+    return _resolve(table, own, source, pair)
 
 
 def _layers(config: dict | None) -> tuple[dict, dict]:

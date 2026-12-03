@@ -3,8 +3,10 @@
 #
 #   ./bin/doctor.sh        (usually run as `sb doctor`)
 #
-# Takes no arguments and changes nothing: every section only reads. It is the first thing
-# to run when something looks wrong, and the thing to paste into a bug report.
+# Takes no arguments and changes no session data: every section only reads, except that
+# the [database] section opens the registry as every tool run does, which upgrades an
+# older registry's schema in place (indexer.connect). It is the first thing to run when
+# something looks wrong, and the thing to paste into a bug report.
 #
 # HOW TO READ THE OUTPUT — three marks, and the middle one matters most:
 #   green ✓   fine.

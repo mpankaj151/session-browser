@@ -57,9 +57,10 @@ _V2_GROUPS = (
 # Visible sessions that show usage but have no stored usage events: after the v3/v4
 # migration every session carries its old figure (labelled 'legacy', or 'source' for
 # OpenCode) and has no events until the nightly pass re-costs it, and a session can be
-# indexed before anything prices it. Evidence of usage is a token total, a non-zero cost
-# figure or the 'legacy' label — a recorded $0 with no tokens (an OpenCode session that
-# never reached a model) has nothing to add, so it is not evidence. No event figure
+# indexed before anything prices it. Evidence of usage is a token total or a non-zero
+# cost figure (the migration gives every legacy row its old, non-NULL figure) — a $0 with
+# no tokens (an OpenCode session that never reached a model, a legacy row whose
+# transcript yields no events) has nothing to add, so it is not evidence. No event figure
 # includes them: they are "not counted yet", and each is placed in a period by its
 # last_activity (the rule the old figures used).
 _UNCOUNTED = (
@@ -67,8 +68,7 @@ _UNCOUNTED = (
     "cost_basis FROM sessions s "
     f"WHERE {indexer.VISIBLE} AND (COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) "
     "+ COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0) > 0 "
-    "OR COALESCE(cost_usd, 0) <> 0 OR COALESCE(cost_billed_usd, 0) <> 0 "
-    "OR cost_basis = 'legacy') "
+    "OR COALESCE(cost_usd, 0) <> 0 OR COALESCE(cost_billed_usd, 0) <> 0) "
     "AND NOT EXISTS (SELECT 1 FROM usage_events e WHERE e.session_id = s.session_id)")
 
 
@@ -589,8 +589,7 @@ def build(conn, *, now=None) -> dict:
       month has a billing that cannot be read (it may be a subscription no one can see);
       true otherwise — an assumed subscription alone never makes it false.
       uncounted_sessions — visible sessions whose last_activity is this month, that show
-      usage (tokens, a non-zero cost figure, or the 'legacy' label) and have no stored
-      events yet: in none of the figures, so any makes them lower bounds;
+      usage (tokens or a non-zero cost figure) and have no stored events yet: in none of the figures, so any makes them lower bounds;
       uncounted_billed_sessions — those on a metered source (api or free), which make the
       billed figure one too. Each subscription also carries uncounted_sessions (its
       sources' share); a subscription whose sessions this month are all uncounted is still
