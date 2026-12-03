@@ -30,8 +30,20 @@ data, finds the copy, writes it back into the temp Claude projects directory and
 the row as live. Because both directories are inside the temp tree, nothing in ~/.claude,
 ~/.session-browser or ~/claude-reasoning-archive is read or written at any point.
 
-The demo seeds one row per entry in the two tables below, starts the real Flask app
-in-process (not a mock) and serves it. Nothing cleans up the temp directory: it is a
+The demo seeds one row per entry in the two tables below, with the usage events the
+cost pass would have stored for each (one per billed API response: a Claude session
+with a subagent's responses, an OpenCode session on a gateway model with no list price
+but a recorded cost, Codex, Copilot with premium requests, and one archived session
+from before per-response accounting with no events at all), rolls every session up
+exactly as the nightly pass does (usage.rollup_session), so the Usage tab and every card
+show the real cost display. It then starts the real Flask app in-process (not a mock)
+and serves it.
+
+Nothing reaches the real registry: SB_DB is set before any project module is imported,
+so sbconfig.DB_PATH — the one path every reader and writer opens — is the demo's file,
+and main() refuses to serve if it is not. A Bridge clicked in the demo writes its primer
+beside that registry (sbconfig.bridges_dir(): <temp dir>/bridges/), so the sandbox holds
+everything the demo writes. Nothing cleans up the temp directory: it is a
 mkdtemp under the system temp dir, and leaving it lets you poke at demo.db afterwards.
 """
 from __future__ import annotations
@@ -102,6 +114,8 @@ def _iso(dt: datetime) -> str:
 # UI (four different CLIs, a spread of dates, topics, costs and outcomes) with no personal
 # data anywhere. `tokens` is the session total; seed() splits it into the four token
 # buckets in realistic proportions. `days_ago` positions the row on the timeline.
+# `cost` is the session's value at API list price — or, for OpenCode, the cost OpenCode
+# recorded (its gateway model has no list price). seed() turns each row into usage events.
 # (title, source, model, folder, turns, summary, topics, type, outcome, tokens, cost, days_ago)
 _DEMO = [
     ("Add JWT auth to the FastAPI service", "claude", "claude-opus-5", "api-server", 42,
@@ -134,13 +148,59 @@ _DEMO = [
 ]
 
 
+def _events(sid: str, src: str, model: str, tokens: int, cost: float, ts: str,
+            subagent: bool = False) -> list:
+    """The usage events the cost pass would store for one demo session: `tokens` split
+    20/5/72/3 (input / output / cache read / cache write — a long real session is mostly
+    cached history re-read cheaply), priced at `cost`.
+
+      claude    one main response and, with `subagent`, a subagent's (30% of the work)
+      opencode  per message with the cost OpenCode recorded; the gateway model has no
+                list price, so list_usd stays None — never a guessed number
+      copilot   one aggregate event per model (Copilot records only session totals),
+                with its premium requests
+      codex     one per response
+    """
+    import costs
+    from usage import UsageEvent
+    version = costs.load_pricing().get("version", "")
+
+    def ev(eid, share, **kw):
+        t = int(tokens * share)
+        return UsageEvent(event_id=f"{sid}:{eid}", session_id=sid, cli_source=src, ts=ts,
+                          model=model, input_tokens=int(t * 0.2), output_tokens=int(t * 0.05),
+                          cache_read_tokens=int(t * 0.72), cache_write_5m_tokens=int(t * 0.03),
+                          price_version=version, **kw)
+    if src == "opencode":
+        return [ev("m1", 0.6, source_usd=round(cost * 0.6, 6)),
+                ev("m2", 0.4, source_usd=round(cost * 0.4, 6))]
+    if src == "copilot":
+        return [ev(model, 1.0, list_usd=cost, is_aggregate=True,
+                   premium_requests=round(tokens / 100_000, 2))]
+    if subagent:
+        return [ev("main", 0.7, list_usd=round(cost * 0.7, 6)),
+                ev("agent", 0.3, list_usd=round(cost * 0.3, 6), is_subagent=True)]
+    return [ev("r1", 1.0, list_usd=cost)]
+
+
+def _price(conn, sid: str, events: list) -> None:
+    """Store `events` and roll the session up under its CLI's billing, as the nightly
+    cost pass does: token columns, cost_usd, cost_billed_usd, cost_basis and both
+    completeness flags, all written together."""
+    import sbconfig
+    import usage
+    usage.replace_session_events(conn, sid, events)
+    usage.rollup_session(conn, sid, sbconfig.billing_for(events[0].cli_source))
+
+
 def seed():
     """Create the demo registry and fill it with the synthetic rows.
 
     Writes only to the temp tree. Goes through the real indexer.upsert() so the rows have
-    exactly the shape the real pipeline produces, then fills the enrichment and token
-    columns directly with an UPDATE — those are normally written by later passes (the LLM
-    enrichment and the cost computation), and the demo has neither.
+    exactly the shape the real pipeline produces, fills the enrichment columns directly
+    with an UPDATE (normally the LLM enrichment's job), and stores each session's usage
+    events and rolls them up through usage.py — the cost pass's own code — so every cost
+    on screen carries its cost basis.
     """
     from sources.base import SessionHeader
     conn = indexer.connect(str(_DB))
@@ -159,17 +219,12 @@ def seed():
                           title=title, model_used=model)
         indexer.upsert(h, conn=conn)
         import json as _json
-        # The columns a real install fills later: enrichment writes summary/topics/type/
-        # outcome, compute-costs writes the token counts and the dollar figure. The split
-        # 20/5/72/3 (input / output / cache read / cache write) matches what a long real
-        # session looks like — most of the volume is cached history being re-read cheaply.
+        # The columns enrichment fills later: summary, topics, type, outcome.
         conn.execute(
-            "UPDATE sessions SET summary=?, topics=?, session_type=?, outcome=?, "
-            "input_tokens=?, output_tokens=?, cache_read_tokens=?, cache_write_tokens=?, "
-            "cost_usd=? WHERE session_id=?",
-            (summary, _json.dumps(topics), stype, outcome,
-             int(tokens * 0.2), int(tokens * 0.05), int(tokens * 0.72), int(tokens * 0.03),
-             cost, sid))
+            "UPDATE sessions SET summary=?, topics=?, session_type=?, outcome=? WHERE session_id=?",
+            (summary, _json.dumps(topics), stype, outcome, sid))
+        # The first Claude session spawned a subagent: its responses are the session's too.
+        _price(conn, sid, _events(sid, src, model, tokens, cost, _iso(ts), subagent=(i == 0)))
     conn.commit()
     _seed_archived(conn, now)
     conn.commit()
@@ -225,12 +280,20 @@ def _seed_archived(conn, now: datetime) -> None:
                           title=title, model_used=model)
         indexer.upsert(h, conn=conn)
         conn.execute(
-            "UPDATE sessions SET summary=?, topics=?, session_type=?, outcome=?, "
-            "input_tokens=?, output_tokens=?, cache_read_tokens=?, cache_write_tokens=?, "
-            "cost_usd=? WHERE session_id=?",
-            (summary, _json.dumps(topics), stype, outcome,
-             int(tokens * 0.2), int(tokens * 0.05), int(tokens * 0.72), int(tokens * 0.03),
-             cost, sid))
+            "UPDATE sessions SET summary=?, topics=?, session_type=?, outcome=? WHERE session_id=?",
+            (summary, _json.dumps(topics), stype, outcome, sid))
+        if has_copy:
+            _price(conn, sid, _events(sid, src, model, tokens, cost, _iso(ts)))
+        else:
+            # Priced before per-response accounting, its transcript long gone: the old
+            # figure is kept and labelled 'legacy' (shown as "(old method)"), with no
+            # usage events — exactly what an upgraded registry holds for such a row.
+            conn.execute(
+                "UPDATE sessions SET input_tokens=?, output_tokens=?, cache_read_tokens=?, "
+                "cache_write_tokens=?, cost_usd=?, cost_basis='legacy', cost_complete=0, "
+                "billed_complete=0 WHERE session_id=?",
+                (int(tokens * 0.2), int(tokens * 0.05), int(tokens * 0.72), int(tokens * 0.03),
+                 cost, sid))
         # TRANSCRIPT_MISSING (rather than NOT_A_SESSION) is what keeps these rows visible in
         # the Archived tab and counted in the usage totals — they were real conversations.
         indexer.archive(sid, indexer.TRANSCRIPT_MISSING, conn=conn)
@@ -257,6 +320,12 @@ def _seed_archived(conn, now: datetime) -> None:
 
 def main():
     """Seed the sandbox and serve the real UI against it until Ctrl-C."""
+    import sbconfig
+    # The guard behind "nothing touches your real registry": every reader and writer
+    # opens sbconfig.DB_PATH, which SB_DB pointed at the sandbox before any import.
+    if Path(sbconfig.DB_PATH).resolve() != _DB.resolve():
+        raise SystemExit(f"demo: refusing to run — the registry resolves to {sbconfig.DB_PATH}, "
+                         f"not the sandbox {_DB}")
     seed()
     print(f"Demo DB seeded ({len(_DEMO)} live + {len(_ARCHIVED)} archived synthetic sessions) at {_DB}")
     # Launch the Flask app in-process; SB_DB is already set so it uses the demo DB.

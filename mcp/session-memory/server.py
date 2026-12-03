@@ -150,16 +150,27 @@ def search_sessions(query: str, limit: int = 5) -> list[dict]:
 # opening its transcript. `outcome` and `session_type` are enrichment's own labels (e.g.
 # "completed" / "debugging"); `turn_count` is how many user messages it held; `decisions`
 # come from session_artifacts, the per-turn items scripts/extract-reasoning.py pulled out.
+# The cost fields are the registry's two figures and their labels (docs/GLOSSARY.md,
+# "Usage and money"): cost_list_usd (list value), cost_billed_usd, cost_basis, and the two
+# completeness flags as booleans (null when unknown). They are passed through as stored,
+# never merged into one number: which one is money spent depends on the basis.
 # Returns {"error": "not found"} rather than raising — the assistant can then say so.
 @mcp.tool()
 def get_session_summary(session_id: str) -> dict:
     """Full metadata for one session: summary, topics, outcome, session_type,
-    turn_count, and up to 5 extracted decisions."""
+    turn_count, model_used, its cost, and up to 5 extracted decisions.
+    cost_list_usd is what the session's tokens are worth at public API list prices — not
+    money spent; cost_billed_usd is money actually billed (metered per use, or the cost the
+    CLI itself recorded), and is null for a session covered by a flat subscription, which
+    has no per-session bill. cost_basis says which applies (subscription, list-price,
+    source, free, legacy); cost_complete / cost_billed_complete false means that figure
+    is a lower bound."""
     conn = common.connect()
     try:
         r = conn.execute(
-            "SELECT summary, title, topics, outcome, session_type, turn_count, "
-            "model_used, cost_usd FROM sessions WHERE session_id = ?", (session_id,)
+            "SELECT summary, title, topics, outcome, session_type, turn_count, model_used, "
+            "cost_usd, cost_billed_usd, cost_basis, cost_complete, billed_complete "
+            "FROM sessions WHERE session_id = ?", (session_id,)
         ).fetchone()
         if not r:
             return {"error": "not found"}
@@ -183,7 +194,11 @@ def get_session_summary(session_id: str) -> dict:
         "session_type": r["session_type"],
         "turn_count": r["turn_count"],
         "model_used": r["model_used"],
-        "cost_usd": r["cost_usd"],
+        "cost_list_usd": r["cost_usd"],
+        "cost_billed_usd": r["cost_billed_usd"],
+        "cost_basis": r["cost_basis"],
+        "cost_complete": _flag(r["cost_complete"]),
+        "cost_billed_complete": _flag(r["billed_complete"]),
         "decisions": decisions,
     })
 
@@ -330,6 +345,11 @@ def get_reasoning(session_id: str, query: str = "") -> dict:
     # it open the rest itself with its ordinary file-reading tools if it needs to.
     return common.sanitize({"session_id": session_id, "markdown": md[:6000],
                             "truncated": len(md) > 6000, "path": r["reasoning_path"]})
+
+
+def _flag(value):
+    """A 0/1 completeness column as a JSON boolean; NULL (unknown) stays None."""
+    return None if value is None else bool(value)
 
 
 def _json(s):

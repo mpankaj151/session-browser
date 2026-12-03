@@ -68,7 +68,7 @@ abbreviated to ROOT/CHILD here; on disk each of these is a single line):
                   "last_activity":1785542460000,"message_count":8,"child_count":1,
                   "recognised_parts":13},
          "source":{"db":"/Users/x/.local/share/opencode/opencode.db",
-                   "migration":"20260622202450_simplify_session_input",
+                   "migration":"20261010180456_project_time_archived",
                    "mirrored_at":1785542461000}}
     L2  {"type":"message","session":"ses_ROOT",
          "info":{"id":"msg_u1","sessionID":"ses_ROOT","role":"user", …},
@@ -201,10 +201,16 @@ _REQUIRED = {
 }
 # Newest OpenCode DB migration (YYYYMMDD prefix) this projection was verified against.
 # A *migration* is one recorded change to the database's shape; OpenCode names them
-# "20260622202450_simplify_session_input". If the database has a newer one than this,
+# "20261010180456_project_time_archived". If the database has a newer one than this,
 # _schema_check warns that the projection may now be incomplete — a nudge to re-check
 # this adapter, never a refusal to run. Bump it after verifying against a newer OpenCode.
-_KNOWN_MIGRATION_DATE = "20260622"
+# Last verified 2026-12-01 against a live database at 20261010180456_project_time_archived:
+# the migrations since 20260622 changed `project` (time_active, time_archived), which
+# this adapter never reads, and left every session/message/part column it reads intact.
+# Sessions an OpenCode 2.x build writes ONLY to its v2 store (session_v2 /
+# session_message) are not read yet; _v2_store_gaps() counts them and warns (once per
+# process, and in `sb doctor`) instead of leaving the gap silent.
+_KNOWN_MIGRATION_DATE = "20261010"
 
 # Our own headless enrichment runs carry this title (sbconfig.OPENCODE_ENRICHMENT_TITLE
 # once the enrichment provider lands); they must never be indexed as sessions.
@@ -440,6 +446,10 @@ class OpenCodeSource:
                 warnings.append("message/part tables are empty but session_message has rows — OpenCode "
                                 "has moved to its v2 session store; this adapter reads message/part "
                                 "and needs updating (existing mirror files are still served)")
+        # The quieter half of the same transition: OpenCode 2.x writes a session to the v2
+        # store only, while the v1 tables still hold the older ones. Not fatal — the v1
+        # sessions project as before — but those sessions, and their cost, are invisible.
+        warnings.extend(self._v2_store_gaps(conn, tables))
         # Migration names begin with a date, so a plain string comparison of the first 8
         # characters ("20260701" > "20260622") is a date comparison.
         newest = self._migration_fingerprint(conn)
@@ -447,6 +457,76 @@ class OpenCodeSource:
             warnings.append(f"DB migration {newest} is newer than this adapter was verified against "
                             f"({_KNOWN_MIGRATION_DATE}); the projection may be incomplete")
         return warnings
+
+    @staticmethod
+    def _v2_store_gaps(conn: sqlite3.Connection, tables: set | None = None) -> list[str]:
+        """Warnings for usage this adapter cannot see because it lives only in OpenCode's
+        v2 store (`session_v2` / `session_message`), which it does not read yet. At most
+        two, each a count:
+
+          * sessions whose id is in session_v2 but not in session — written by an
+            OpenCode 2.x build, so never projected, indexed or costed here;
+          * sessions in both stores whose newest user/assistant message in
+            session_message is newer than every row of theirs in `message`.
+
+        The second test leans on what a real database shows: a message present in both
+        stores has the same id and the same time_created in each, so a v2 message newer
+        than all of a session's v1 rows is one the v1 tables do not have. Other v2 row
+        types (idle, system, model-switched, ...) are bookkeeping and are not compared.
+
+        Read-only, bound parameters, and every check first confirms the columns it reads
+        exist. Never raises: any error here — an odd shape, a view, a locked file — means
+        no warning, because this must never break a sync or a hook. Also called by
+        `sb doctor`, which prints the same lines.
+        """
+        out: list[str] = []
+        try:
+            if tables is None:
+                tables = {r[0] for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'")}
+            if "session_v2" not in tables or "session" not in tables:
+                return out
+            # Identifiers below are constants of this function, never user data.
+            v2_cols = {r[1] for r in conn.execute("PRAGMA table_info(session_v2)")}
+            if "id" in v2_cols:
+                time_col = next((c for c in ("time_updated", "time_created") if c in v2_cols), None)
+                newest = f"MAX({time_col})" if time_col else "NULL"
+                n, t = conn.execute(
+                    f"SELECT COUNT(*), {newest} FROM session_v2 "
+                    "WHERE id NOT IN (SELECT id FROM session WHERE id IS NOT NULL)").fetchone()
+                if n:
+                    when = ""
+                    # Epoch milliseconds, as everywhere in OpenCode; anything else (text,
+                    # seconds, garbage) leaves the date out rather than print a wrong one.
+                    if isinstance(t, int) and 946_684_800_000 <= t <= 4_102_444_800_000:
+                        from datetime import datetime, timezone
+                        day = datetime.fromtimestamp(t / 1000, timezone.utc).date().isoformat()
+                        when = f" (newest: {day})"
+                    out.append(f"{n} OpenCode session(s) are stored only in the newer v2 tables "
+                               f"and are not indexed yet{when}; their usage and cost are missing "
+                               "from Session Browser")
+            sm_cols = ({r[1] for r in conn.execute("PRAGMA table_info(session_message)")}
+                       if "session_message" in tables else set())
+            m_cols = ({r[1] for r in conn.execute("PRAGMA table_info(message)")}
+                      if "message" in tables else set())
+            if {"session_id", "type", "time_created"} <= sm_cols and \
+                    {"session_id", "time_created"} <= m_cols:
+                # One aggregate: per shared session, its newest v2 message against its
+                # newest v1 one (both lookups use OpenCode's (session_id, time_created)
+                # indexes).
+                (n,) = conn.execute(
+                    "SELECT COUNT(*) FROM (SELECT sm.session_id, MAX(sm.time_created) AS t "
+                    "  FROM session_message sm JOIN session s ON s.id = sm.session_id "
+                    "  WHERE sm.type IN (?, ?) GROUP BY sm.session_id) v "
+                    "WHERE v.t > COALESCE((SELECT MAX(m.time_created) FROM message m "
+                    "                      WHERE m.session_id = v.session_id), 0)",
+                    ("user", "assistant")).fetchone()
+                if n:
+                    out.append(f"{n} OpenCode session(s) have newer messages stored only in the "
+                               "v2 tables; their usage and cost may be understated")
+        except Exception:  # noqa: BLE001 — a diagnostic must never break the sync
+            return out
+        return out
 
     @staticmethod
     def _migration_fingerprint(conn: sqlite3.Connection) -> str:
@@ -772,8 +852,9 @@ class OpenCodeSource:
             "model_used": max(models, key=lambda k: (models[k]["output"], models[k]["input"])) if models else None,
             "models": models,
             # OpenCode's own dollar figure, summed. Real money for a pay-per-use
-            # provider; scripts/compute-costs.py takes it as authoritative rather than
-            # re-pricing it, because OpenCode knows providers pricing.json does not.
+            # provider; the cost pass bills each model's `cost` above as-is (cost_basis
+            # 'source') rather than re-pricing it, because OpenCode knows providers
+            # pricing.json does not.
             "cost_usd": round(sum(a["cost"] for a in models.values()), 6),
             # Epoch milliseconds, as OpenCode stores them; to_iso_utc converts when a
             # SessionHeader is built.
@@ -1762,7 +1843,7 @@ def _model_key(info: dict) -> str:
     then buckets that message's spend under "unknown/unknown" rather than losing it.
 
     A provider-less model keeps its bare name rather than gaining an empty prefix, so
-    pricing.json's alias matching still has something clean to match."""
+    pricing.json's exact-id matching still has something clean to match."""
     # Newer shape: the ids sit directly on the message.
     model = info.get("modelID") or ""
     provider = info.get("providerID") or ""

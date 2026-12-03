@@ -3,43 +3,50 @@
 
 A **token** is the unit a model reads and writes text in — about four characters of
 English — and every request a coding CLI makes is billed per token. Transcripts record
-those counts; this script totals them per session and turns them into a dollar figure.
-There are four kinds and they cost very differently: input (what was sent), output (what
-the model wrote, several times dearer), cache_write (storing a long unchanging prefix on
-the vendor's side) and cache_read (re-using it, roughly a tenth of an input token). See
-costs.py and docs/GLOSSARY.md.
+those counts; this script stores them as usage events (one per billed API response, see
+usage.py) and rolls each session up into its token columns and dollar figures. The token
+kinds and why they cost so differently are explained in costs.py and docs/GLOSSARY.md.
 
-Under a flat monthly subscription no money is billed per session at all, so the figure is
-the public list-price equivalent and the UI shows it with `≈` — an intensity signal, not
-an invoice (docs/ARCHITECTURE.md, "Cost is notional under a subscription").
+Under a flat monthly subscription no money is billed per session at all, so the list
+figure is the session's value at API list price — an intensity measure, not an invoice —
+and the billed figure stays empty (docs/ARCHITECTURE.md, "Two figures: list value and
+billed money").
 
-Claude: sums each assistant record's TOP-LEVEL usage (never iterations[], which
-would double-count). Copilot: reads the per-model `modelMetrics` totals from the
-session.shutdown event. Both accumulate tokens per model, pick the dominant model,
-and write token columns + cost_usd to registry.db.
+All the work per transcript is usage.record_session(): the source's extractor
+(usage_extractors.EXTRACTORS) reads its events, costs.price_event() prices each at the
+exact model id's dated list price, and the roll-up writes the session row — cost_usd
+(list price), cost_billed_usd and cost_basis (what was actually billed, and how that is
+known), cost_complete (0 when anything could not be priced at list price) and
+billed_complete (0 when the billed figure is partial; NULL under a subscription). How
+each source is billed comes from config.toml's [billing] tables (sbconfig.billing_for).
+This script only walks the transcripts and reports.
 
-One extractor per CLI, and they come in two flavours — see the _EXTRACTORS comment:
-a 2-tuple `(totals, per_model)` means "here are the tokens, you price them", while
-OpenCode returns a 3-tuple whose third element is the real spend it recorded itself.
+Rules that keep the numbers honest:
+  * A model pricing.json does not list by its exact id is never priced as a similar
+    model: its events are unpriced, the session is marked incomplete, and the run ends
+    with one line per such model and how many events it has.
+  * With no usable pricing table at all (pricing.json missing or unreadable) the pass
+    does nothing: re-costing against an empty table would erase every stored figure.
+  * A source whose [billing] table names an unknown mode or cost provider is skipped
+    with one stderr line; its stored figures are kept and the other sources still run.
 
-Two rules that keep the numbers honest:
-  * A model with no pricing alias is LOUD (a stderr line naming it) and priced at $0 —
-    never quietly mapped to a similar-looking tier.
-  * A session that could not be priced at all never overwrites a cost already in the
-    database with 0. The UPDATE uses COALESCE(?, cost_usd) with a NULL parameter, which
-    is SQL for "keep whatever is already there". Otherwise one pricing.json typo, or one
-    run on a machine that cannot read it, would silently zero every historical figure.
+Modes:
+  (default)            every available source's live transcripts; `--source` limits it.
+                       Then every session with stored usage events but no live
+                       transcript is rolled up again from those events, so its billed
+                       figure and basis follow the current [billing] config.
+  --legacy-from-vault  rows still labelled 'legacy' (a pre-v3 figure) whose transcript is
+                       gone: re-costed from their raw-vault copy when one exists.
 
-Pipeline position: run by the nightly `refresh-all`, after indexing. Reads every
-discovered transcript through its adapter; writes only the token columns, model_used,
-models_used and cost_usd on existing registry rows. Never creates rows, never deletes.
+Pipeline position: run by the nightly `refresh-all`, after indexing. Writes usage_events
+and the cost columns of existing registry rows. Never creates rows, never deletes them.
 """
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import sys
-from collections import defaultdict
 from pathlib import Path
 
 # Scripts run directly, not as a package: put the repo root on the import path first.
@@ -47,346 +54,350 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import costs  # noqa: E402
 import indexer  # noqa: E402
+import reasoning  # noqa: E402
+import sbconfig  # noqa: E402
+import usage  # noqa: E402
 from sources.registry import build_source_registry  # noqa: E402
+from usage_extractors import EXTRACTORS  # noqa: E402
 
 
-def _usage_claude(path: Path) -> tuple[dict, dict]:
-    """Return (totals, per_model). totals has input/output/cache_read/cache_write.
+def process(path: Path, adapter, conn, billing: dict | None = None) -> dict | None:
+    """Cost one transcript: usage.record_session()'s values for its session, or None.
 
-    Claude Code reports usage per assistant message, so this sums across the file. One
-    such line looks like:
-
-      {"type":"assistant","message":{"model":"claude-opus-4-5-20260514","usage":{
-         "input_tokens":12,"output_tokens":340,"cache_read_input_tokens":18400,
-         "cache_creation_input_tokens":{"ephemeral_5m_input_tokens":210}}}}
-
-    Only the TOP-LEVEL `message.usage` is counted. Some records also carry an
-    `iterations[]` array whose entries repeat the same usage; adding those would
-    double-count a long turn.
-
-    `per_model` matters because one session can span several models (a `/model` switch
-    mid-session, a fast model for small steps). Pricing differs per model, so tokens are
-    attributed as they are earned rather than lumped under whichever model was last seen.
-    An unreadable file returns empty tallies, which process() turns into "skip this one".
+    None (or {}) means nothing was recorded: no pricing table to price with, no
+    extractor for this source, a header that does not parse, no registry row for the
+    session, or no usage in the file. `billing` defaults to the source's configured
+    billing (sbconfig.billing_for). Does not commit; main() commits after each file.
+    Tests call it with a temp connection.
     """
-    totals = defaultdict(int)
-    per_model = defaultdict(lambda: defaultdict(int))
+    if not costs.load_pricing().get("models"):
+        return None
+    return usage.record_session(path, adapter, conn, billing)
+
+
+def _billing(source: str, bad: set) -> dict | None:
+    """sbconfig.billing_for(source), or None when config gives the source an unusable
+    billing table (an unknown mode or cost provider, or a value where a table belongs) —
+    so the caller skips the source and moves on. Each faulty table is reported as one
+    stderr line the first time per run (`bad` holds the tables already reported): a bad
+    flat [billing] is one line however many sources it leaves without billing."""
     try:
-        fh = open(path, "r", encoding="utf-8", errors="replace")
-    except OSError:
-        return totals, per_model
-    with fh:
-        for line in fh:
-            # Substring prefilter before the JSON parse: transcripts run to megabytes and
-            # only a minority of lines are assistant records carrying usage.
-            if '"usage"' not in line or '"assistant"' not in line:
-                continue
-            try:
-                rec = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if rec.get("type") != "assistant":
-                continue
-            msg = rec.get("message", {})
-            usage = msg.get("usage")
-            if not isinstance(usage, dict):
-                continue
-            model = msg.get("model", "") or ""
-            # Vendor key names -> this tool's four canonical names. cache_creation may be
-            # an int or a dict of per-lifetime sub-counts, hence the helper.
-            mapped = {
-                "input": int(usage.get("input_tokens", 0) or 0),
-                "output": int(usage.get("output_tokens", 0) or 0),
-                "cache_read": int(usage.get("cache_read_input_tokens", 0) or 0),
-                "cache_write": costs.coerce_cache_write(usage.get("cache_creation_input_tokens")),
-            }
-            for k, v in mapped.items():
-                totals[k] += v
-                per_model[model][k] += v
-    return totals, per_model
+        return sbconfig.billing_for(source)
+    except ValueError as e:
+        table = getattr(e, "table", f"[billing.{source}]")
+        if table not in bad:
+            bad.add(table)
+            who = source if table != "[billing]" else "every source that uses it"
+            print(f"  ! {e}; {who} skipped, stored costs kept", file=sys.stderr)
+        return None
 
 
-def _usage_copilot(path: Path) -> tuple[dict, dict]:
-    """Copilot persists complete per-model usage in the session.shutdown event's
-    data.modelMetrics.<model>.usage. reasoningTokens are billed as output.
-
-    So unlike Claude there is nothing to accumulate: one event holds the session's final
-    totals per model. Shape:
-
-      {"type":"session.shutdown","data":{"modelMetrics":{
-         "gpt-5.4":{"usage":{"inputTokens":1000,"outputTokens":100,
-                             "cacheReadTokens":500,"cacheWriteTokens":0,
-                             "reasoningTokens":40}}}}}
-
-    "Reasoning tokens" are the ones the model spent thinking before replying. They are
-    not shown to the user but they are generated, and vendors bill them at the output
-    rate — so they are folded into `output` rather than tracked separately.
-
-    A session that never shut down cleanly has no such event; that yields empty tallies
-    and the session is skipped rather than reported as free.
-    """
-    totals = defaultdict(int)
-    per_model = defaultdict(lambda: defaultdict(int))
-    mm = None
+def _session_id(adapter, path: Path) -> str:
+    """The session id a transcript belongs to; its file stem when the adapter cannot
+    say (never raises — this only decides which sessions count as live)."""
     try:
-        for line in open(path, "r", encoding="utf-8", errors="replace"):
-            if "modelMetrics" not in line:
-                continue
-            try:
-                rec = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            data = rec.get("data", {})
-            if isinstance(data, dict) and isinstance(data.get("modelMetrics"), dict):
-                # Keep the LAST one: a session that was resumed writes more than one
-                # shutdown event, and the final one carries the complete totals.
-                mm = data["modelMetrics"]  # keep the last one seen
-    except OSError:
-        return totals, per_model
-    if not mm:
-        return totals, per_model
-    for model, info in mm.items():
-        u = info.get("usage", {}) if isinstance(info, dict) else {}
-        mapped = {
-            "input": int(u.get("inputTokens", 0) or 0),
-            "output": int(u.get("outputTokens", 0) or 0) + int(u.get("reasoningTokens", 0) or 0),
-            "cache_read": int(u.get("cacheReadTokens", 0) or 0),
-            "cache_write": int(u.get("cacheWriteTokens", 0) or 0),
-        }
-        for k, v in mapped.items():
-            totals[k] += v
-            per_model[model][k] += v
-    return totals, per_model
+        return adapter.session_id_for_path(path) or path.stem
+    except Exception:  # noqa: BLE001
+        return path.stem
 
 
-def _usage_codex(path: Path) -> tuple[dict, dict]:
-    """Codex logs cumulative usage in token_count.info.total_token_usage. input_tokens
-    INCLUDES cached; split it so cache_read isn't double-counted. reasoning billed as
-    output. Keep the LAST token_count seen (it's the running total). No per-model
-    breakdown in the event, so attribute to the session's model.
+def _shown(r: dict) -> str:
+    """The dollar column of a per-file line: list price, else the billed figure — each
+    marked incomplete by its own flag (cost_complete for the list price,
+    billed_complete for the billed figure; cost_complete when there is neither)."""
+    usd, complete = r["cost_usd"], r["cost_complete"]
+    if usd is None and r["cost_billed_usd"] is not None:
+        usd, complete = r["cost_billed_usd"], r.get("billed_complete")
+    text = "unpriced" if usd is None else f"${usd:.4f}"
+    return text + ("" if complete else " (incomplete)")
 
-    "Cumulative" is the trap here: each token_count event restates the session total, so
-    summing them would multiply the real usage. Only the last one is kept.
 
-    "input_tokens INCLUDES cached" is the second trap. Codex's `input_tokens` already
-    contains the `cached_input_tokens`, so adding both would count the cached portion
-    twice AND at the wrong (10x) rate. Subtracting gives the genuinely-fresh input.
-    max(0, …) guards against an event where the cached figure exceeds the total.
+class _AsSession:
+    """An adapter whose headers carry one fixed session id.
 
-    Codex bills no cache writes, hence the constant 0 for cache_write.
+    A raw-vault copy is named <session_id>@vN.jsonl, and an adapter that takes the id from
+    the file name (Claude does) would read "<id>@v3". The vault pass knows the row the
+    copy belongs to, so it pins the id: the events land on that row and nowhere else.
     """
-    from sources.codex import ROLLOUT_ERRORS, open_rollout   # plain or zstd — never a bare open()
-    totals = defaultdict(int)
-    per_model = defaultdict(lambda: defaultdict(int))
-    last = None
-    model = ""
-    try:
-        with open_rollout(path) as fh:
-            for line in fh:
-                if '"model"' in line and not model:
-                    try:
-                        rec = json.loads(line)
-                        p = rec.get("payload", {}) if isinstance(rec, dict) else {}
-                        # Current rollouts write turn_context as the RECORD type
-                        # (payload = {model, cwd, ...}); older ones nest it as
-                        # payload.type. The adapter accepts both — so must this.
-                        if isinstance(p, dict) and "turn_context" in (rec.get("type"), p.get("type")):
-                            model = p.get("model", "") or ""
-                    except (json.JSONDecodeError, AttributeError):
-                        pass
-                if "token_count" not in line:
-                    continue
-                try:
-                    p = json.loads(line).get("payload", {})
-                except json.JSONDecodeError:
-                    continue
-                info = p.get("info") if isinstance(p, dict) else None
-                if isinstance(info, dict) and isinstance(info.get("total_token_usage"), dict):
-                    last = info["total_token_usage"]
-    except ROLLOUT_ERRORS:            # I/O, or a corrupt/truncated zstd frame
-        return totals, per_model
-    if not last:
-        return totals, per_model
-    cached = int(last.get("cached_input_tokens", 0) or 0)
-    # See the docstring: input_tokens is inclusive of `cached`, so split them apart.
-    mapped = {
-        "input": max(0, int(last.get("input_tokens", 0) or 0) - cached),
-        "output": int(last.get("output_tokens", 0) or 0) + int(last.get("reasoning_output_tokens", 0) or 0),
-        "cache_read": cached,
-        "cache_write": 0,
-    }
-    for k, v in mapped.items():
-        totals[k] += v
-        # No turn_context at all: leave the key empty so process() prices it via
-        # the adapter's model_used or reports it unknown — never a silent guess.
-        per_model[model][k] += v
-    return totals, per_model
+
+    def __init__(self, adapter, session_id: str):
+        self.name, self._adapter, self._sid = adapter.name, adapter, session_id
+
+    def parse_header(self, path: Path):
+        h = self._adapter.parse_header(path)
+        return None if h is None else dataclasses.replace(h, session_id=self._sid)
 
 
-def _usage_opencode(path: Path) -> tuple[dict, dict, float]:
-    """OpenCode stores per-message USD and tokens for EVERY provider (priced from
-    its models.dev catalogue), and the adapter rolls them up per provider/model
-    on line 1 of the mirror file. That cost is authoritative — GLM, Qwen, Kimi,
-    MiniMax are not in pricing.json and never will be — so this returns a
-    3-tuple; process() skips its own pricing when the third element is present.
-    Reasoning tokens fold into output (the copilot precedent).
-
-    Everything is read from line 1 of the mirror file — the header the adapter writes,
-    whose `stats.models` maps each model to its rolled-up tokens and cost:
-
-      {"type":"session","info":{…},"stats":{"models":{
-         "anthropic/claude-sonnet-5":{"input":120,"output":900,"reasoning":40,
-                                      "cache_read":5000,"cache_write":300,"cost":0.0185}}}}
-
-    Costs are summed across models; the tokens are still tallied so the usage columns and
-    the UI's token charts work the same as for every other source. An unreadable or
-    header-less mirror returns empty tallies and a 0.0 cost, and process() then skips.
-    """
-    totals = defaultdict(int)
-    per_model = defaultdict(lambda: defaultdict(int))
+def _spawned_subagents(path: Path) -> bool:
+    """True when a Claude transcript calls the Task or Agent tool — a subagent ran, and
+    its own transcript (never copied to the vault) held usage this copy cannot show."""
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as fh:
-            head = json.loads(fh.readline())
-    except (OSError, json.JSONDecodeError):
-        return totals, per_model, 0.0
-    models = (head.get("stats") or {}).get("models") if isinstance(head, dict) else None
-    cost = 0.0
-    for model, tk in (models or {}).items():
-        mapped = {
-            "input": int(tk.get("input") or 0),
-            "output": int(tk.get("output") or 0) + int(tk.get("reasoning") or 0),
-            "cache_read": int(tk.get("cache_read") or 0),
-            "cache_write": int(tk.get("cache_write") or 0),
-        }
-        for k, v in mapped.items():
-            totals[k] += v
-            per_model[model][k] += v
-        cost += float(tk.get("cost") or 0)
-    return totals, per_model, cost
+            for line in fh:
+                if '"tool_use"' not in line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except (ValueError, RecursionError):
+                    continue
+                msg = rec.get("message") if isinstance(rec, dict) else None
+                content = msg.get("content") if isinstance(msg, dict) else None
+                if isinstance(content, list) and rec.get("type") == "assistant" and any(
+                        isinstance(b, dict) and b.get("type") == "tool_use"
+                        and b.get("name") in ("Task", "Agent") for b in content):
+                    return True
+    except OSError:
+        pass
+    return False
 
 
-# An extractor returns (totals, per_model) — priced here via pricing.json — or
-# (totals, per_model, cost_usd) when the source already knows the true spend.
-# The 3-tuple exists for OpenCode specifically: it can be pointed at any provider, and
-# models like GLM, Qwen, Kimi or MiniMax will never appear in pricing.json — but OpenCode
-# already priced every message from its own catalogue, so its number is better than any
-# we could compute. process() reads len(result) to tell the two contracts apart, which
-# keeps every other extractor unchanged.
-_EXTRACTORS = {"claude": _usage_claude, "copilot": _usage_copilot, "codex": _usage_codex,
-               "opencode": _usage_opencode}
+def recost_legacy_from_vault(conn, registry: dict, bad: set | None = None) -> int:
+    """Re-cost every 'legacy' row whose live transcript is gone from its raw-vault copy.
+    Returns how many rows were re-costed.
 
+    A row keeps the 'legacy' label after the nightly pass only when no live transcript
+    produced events for it — usually because its CLI's cleanup deleted the file. The
+    vault (reasoning.archived_raw_index) may still hold a copy; it is costed exactly as a
+    live transcript would be. Subagent transcripts are never copied to the vault, so a
+    Claude session whose copy shows a Task or Agent call is left marked incomplete.
+    A row with a live transcript (the default pass's job), no vault copy, or a copy that
+    yields no events keeps its legacy figure. The vault is walked once for the whole
+    pass, not once per row. A source whose billing config is bad is skipped with one
+    stderr line (see _billing), however many rows it has.
 
-def process(path: Path, adapter, conn) -> dict | None:
-    """Price one transcript and write its usage columns. Returns a summary dict or None.
-
-    None means "nothing to record": the header would not parse, this source has no
-    extractor, or the extractor found no usage at all.
-
-    The write updates token counts unconditionally (they are facts read from the file)
-    but treats cost carefully — see the module docstring on COALESCE. model_used is also
-    COALESCEd so an already-known model is never replaced, while models_used is rewritten
-    as a JSON array of every model the session touched.
-
-    Does not commit; main() batches commits. Tests call it with a temp connection.
+    Each row is guarded on its own: a copy that cannot be read is one `  ! <sid>: <error>`
+    stderr line, the row's uncommitted writes are rolled back (it keeps its previous
+    events and figures), and the pass moves on. Each row is committed as soon as it is
+    written, as in the default pass, so the write lock is never held while the next copy
+    is read and a failure late in the run never loses the re-costs before it.
     """
-    header = adapter.parse_header(path)
-    if header is None:
-        return None
-    extractor = _EXTRACTORS.get(adapter.name)
-    if extractor is None:
-        return None
-    res = extractor(path)
-    # The 2-tuple / 3-tuple contract: a third element is the source's own authoritative
-    # cost, and its presence (not its value — 0.0 is a legitimate free session) is what
-    # tells us to skip local pricing entirely.
-    totals, per_model = res[0], res[1]
-    authoritative = res[2] if len(res) > 2 else None
-    # An extractor that found tokens but no model name leaves the key empty;
-    # the adapter's model_used is the authority (never a silent tier guess).
-    per_model = {(m or header.model_used or ""): t for m, t in per_model.items()}
-    if not per_model:
-        return None
-    if authoritative is not None:
-        total_cost = float(authoritative)
-    else:
-        pricing = costs.load_pricing()
-        total_cost = 0.0
-        priced_any = False
-        for model, toks in per_model.items():
-            if costs.tier_for_model(model, pricing) is None:
-                if any(toks.values()):
-                    print(f"  ? unknown model '{model}' ({header.session_id[:8]}) — cost counted as $0; "
-                          f"add an alias for it in pricing.json", file=sys.stderr)
+    rows = conn.execute(
+        "SELECT session_id, cli_source FROM sessions WHERE cost_basis = 'legacy'").fetchall()
+    live: dict[str, set] = {}
+    vault: dict | None = None
+    done = 0
+    bad = set() if bad is None else bad
+    for sid, source in rows:
+        adapter = registry.get(source)
+        if adapter is None or source not in EXTRACTORS:
+            continue
+        billing = _billing(source, bad)
+        if billing is None:
+            continue
+        try:
+            if source not in live:
+                live[source] = {adapter.session_id_for_path(p) for p in adapter.discover()}
+            if sid in live[source]:
                 continue
-            priced_any = True
-            total_cost += costs.cost_usd(model, toks, pricing)
-        if not priced_any:
-            # Nothing in this session is priced (unknown model, or an unreadable
-            # pricing.json): leave the stored cost alone rather than zero it.
-            total_cost = None
-    # dominant model = most output tokens
-    # A session can touch several models; the list shows all of them, but the row needs
-    # ONE model to display and group by. Output tokens are the right yardstick — they are
-    # the expensive half and the best proxy for "which model actually did the work". A
-    # cheap model used for a hundred one-line steps should not outrank the model that
-    # wrote the code just because it appeared more often.
-    dominant = max(per_model, key=lambda m: per_model[m]["output"], default=header.model_used)
-    # Sorted so the stored JSON is stable run to run — an unsorted set would make the
-    # column churn and every diff of the database look like a change.
-    models_used = json.dumps(sorted(per_model.keys()))
-    # cost_usd=COALESCE(?, cost_usd): with a NULL parameter (an unpriced session) the
-    # existing value is kept. Never overwrite a real figure with 0 — see the module
-    # docstring. model_used=COALESCE(model_used, ?) fills the column only if it is empty.
-    conn.execute(
-        "UPDATE sessions SET input_tokens=?, output_tokens=?, cache_read_tokens=?, "
-        "cache_write_tokens=?, model_used=COALESCE(model_used, ?), models_used=?, "
-        "cost_usd=COALESCE(?, cost_usd) WHERE session_id=?",
-        (totals["input"], totals["output"], totals["cache_read"], totals["cache_write"],
-         dominant, models_used, None if total_cost is None else round(total_cost, 6),
-         header.session_id),
-    )
-    return {"session": header.session_id, "cost": None if total_cost is None else round(total_cost, 4), **totals}
+            if vault is None:
+                vault = reasoning.archived_raw_index()
+            copy = vault.get(sid)
+            if copy is None:
+                continue
+            # Read before the row is written, so no file is read inside its transaction.
+            spawned = source == "claude" and _spawned_subagents(copy)
+            r = usage.record_session(copy, _AsSession(adapter, sid), conn, billing)
+            if r and spawned:
+                # Calls are missing (the subagents'), so the list value is incomplete, and
+                # so is a billed figure computed from it — or recorded per call.
+                conn.execute("UPDATE sessions SET cost_complete = 0, billed_complete = "
+                             "CASE WHEN cost_basis IN ('list-price', 'source') THEN 0 "
+                             "ELSE billed_complete END, "
+                             "missing_events = MAX(COALESCE(missing_events, 0), 1) "
+                             "WHERE session_id = ?", (sid,))
+            conn.commit()
+            if r:
+                done += 1
+        except Exception as e:  # noqa: BLE001 — one bad copy must not end the pass
+            # A failure after the row's events were replaced must not leave them
+            # half-written for a later commit: undo this row, keep the others.
+            conn.rollback()
+            print(f"  ! {sid}: {e}", file=sys.stderr)
+    return done
+
+
+def relabel_without_transcript(conn, live: set, sources: list[str] | None,
+                               bad: set) -> int:
+    """Roll up again, from their stored usage events, the sessions that have events but
+    no live transcript, so a [billing] change reaches them too. Returns how many rows
+    changed basis.
+
+    The default pass re-records only sessions whose transcript it found (`live`, their
+    ids); a session whose CLI deleted its transcript would otherwise keep the basis and
+    billed figure of the config in force when it was last read, forever. Only a row whose
+    cost_basis differs from the one its source's billing now gives is rolled up
+    (usage.rollup_session; a 'legacy' row can still keep its figure there). A row with
+    no stored events is never touched: it keeps its 'legacy' figure, and neither is a
+    'legacy' row whose roll-up would keep that figure. `sources` limits the
+    pass (`--source`); None means every source. A source with a bad billing config is
+    skipped (see _billing).
+
+    The stored events cannot say whether the last read of the transcript was whole; the
+    row's missing_events (what the last roll-up knew) does, and is passed on, so a row
+    that was missing events stays incomplete and one that was whole — a recorded cost on
+    a model with no list price included — keeps an exact billed figure through any number
+    of billing changes. A row rolled up before that column existed (NULL) is judged by its
+    flags: nothing missing when cost_complete is 1, or its basis is 'source' and
+    billed_complete is 1; otherwise it is rolled up as missing events (the safe
+    direction: never an exact flag on a guess). Since nothing is re-priced, the row's
+    price_version is the one its events were priced with (the row's previous one when
+    they carry none), not the current table's. Each
+    row is guarded and committed on its own, like the other passes.
+    """
+    rows = conn.execute(
+        "SELECT session_id, cli_source, cost_basis, cost_complete, price_version, "
+        "billed_complete, missing_events FROM sessions s "
+        "WHERE EXISTS (SELECT 1 FROM usage_events e WHERE e.session_id = s.session_id)"
+    ).fetchall()
+    done = 0
+    for sid, source, basis, complete, version, billed_complete, missing in rows:
+        if sid in live or (sources is not None and source not in sources):
+            continue
+        billing = _billing(source, bad)
+        if billing is None:
+            continue
+        try:
+            if basis == usage.basis_of(billing):
+                continue
+            # skip_kept_legacy: a 'legacy' row the roll-up would leave as it is is not
+            # rewritten at all — it is revisited every run, and its cost_computed_at
+            # must not move each night for nothing.
+            if missing is None:     # rolled up before missing_events existed
+                whole = complete == 1 or (basis == "source" and billed_complete == 1)
+                missing = 0 if whole else 1
+            r = usage.rollup_session(conn, sid, billing, missing_events=missing,
+                                     skip_kept_legacy=True)
+            if not r:
+                continue
+            # The version the events were priced with; events stored without one leave
+            # the row's version as it was before this roll-up (never NULL, never the
+            # current table's, which priced nothing here).
+            conn.execute(
+                "UPDATE sessions SET price_version = COALESCE((SELECT NULLIF(MAX(price_version), "
+                "'') FROM usage_events WHERE session_id = ?), ?) "
+                "WHERE session_id = ? AND cost_basis != 'legacy'", (sid, version, sid))
+            conn.commit()
+            done += r.get("cost_basis") != basis
+        except Exception as e:  # noqa: BLE001 — one bad row must not end the pass
+            conn.rollback()
+            print(f"  ! {sid}: {e}", file=sys.stderr)
+    return done
+
+
+def _unpriced_models(conn, sources: list[str]) -> list[tuple[str, int]]:
+    """(model, event count) for every model with tokens but no list price, in `sources`.
+
+    An event that carries a cost the source recorded itself (source_usd, OpenCode) is
+    not counted: its cost is known, so a missing list price there is no pricing gap —
+    on a gateway setup such models are most of the list, and the lines were noise."""
+    if not sources:
+        return []
+    marks = ",".join("?" * len(sources))
+    return [tuple(r) for r in conn.execute(
+        "SELECT model, COUNT(*) FROM usage_events WHERE list_usd IS NULL "
+        "AND source_usd IS NULL "
+        f"AND {usage.HAS_TOKENS} AND cli_source IN ({marks}) "
+        "GROUP BY model ORDER BY model", sources)]
 
 
 def main() -> None:
-    """Walk every available source's transcripts, price each one, print a line per hit.
+    """Walk every available source's transcripts, cost each one, print a line per hit,
+    then the totals and every unpriced model.
 
-    Always exits 0: an individual transcript that fails is reported on stderr and the
-    sweep continues, because a nightly run must not be marked failed by one bad file.
+    Always exits 0: an individual transcript that fails is reported on stderr, its
+    uncommitted writes are rolled back, and the sweep continues, because a nightly run
+    must not be marked failed by one bad file. A pricing.json that is missing, unreadable,
+    not valid JSON or not shaped as a pricing table is one stderr line and no pass at all
+    — never a traceback, and never a re-cost against an empty table.
+
+    Each file is committed as soon as it is recorded. The write transaction opens at its
+    first write (usage.record_session extracts and prices before writing anything), so
+    the registry's write lock is held only for one session's delete and re-insert, never
+    while the next transcript is read — hooks wait at most 5 seconds for it
+    (indexer.connect's busy_timeout).
     """
     ap = argparse.ArgumentParser()
-    ap.add_argument("--source", help="limit to one source (claude|copilot)")
+    ap.add_argument("--source", help="limit to one source (claude|codex|copilot|opencode)")
+    ap.add_argument("--legacy-from-vault", action="store_true",
+                    help="re-cost 'legacy' rows whose transcript is gone from the raw vault")
     args = ap.parse_args()
+    try:
+        models = costs.load_pricing().get("models")
+        if not isinstance(models, list):
+            raise TypeError(f"'models' is {type(models).__name__}, not a list")
+        # Price one event of an unlisted model: it walks every entry, the way the first
+        # real event would, so a malformed entry fails here rather than once per file.
+        costs.price_event(usage.UsageEvent(event_id="", session_id="", cli_source="",
+                                           ts="1970-01-01", model="pricing-shape-probe"))
+        usable, problem = bool(models), "no models"
+    except ValueError as e:          # invalid JSON (json.JSONDecodeError is a ValueError)
+        usable, problem = False, f"invalid JSON: {e}"
+    except (AttributeError, TypeError) as e:     # valid JSON, not shaped as a table
+        usable, problem = False, f"not a pricing table: {e}"
+    if not usable:
+        print(f"  ! pricing table {sbconfig.PRICING_PATH} unusable ({problem}); cost pass "
+              "skipped, stored costs kept", file=sys.stderr)
+        return
+    conn = indexer.connect()
+    if args.legacy_from_vault:
+        # Every enabled source, available or not: the vault matters most for a CLI whose
+        # transcripts are all gone from this machine.
+        registry = build_source_registry()
+        if args.source:
+            registry = {k: v for k, v in registry.items() if k == args.source}
+        n = recost_legacy_from_vault(conn, registry, set())
+        conn.commit()
+        left = conn.execute(
+            "SELECT COUNT(*) FROM sessions WHERE cost_basis = 'legacy'").fetchone()[0]
+        conn.close()
+        print(f"Re-costed {n} legacy sessions from the vault; {left} remain legacy.")
+        return
     # only_available=True skips CLIs with no transcripts on this machine.
     registry = build_source_registry(only_available=True)
     if args.source:
         registry = {k: v for k, v in registry.items() if k == args.source}
-    conn = indexer.connect()
-    n = 0
+    recorded = incomplete = 0
+    bad: set = set()
+    live: set = set()
     for name, adapter in registry.items():
-        if name not in _EXTRACTORS:
+        if name not in EXTRACTORS:
             continue
         files = list(adapter.discover())
+        # Every transcript found is live, costed or not: the relabel pass below leaves
+        # its session to this loop (and to the next run, if it failed here).
+        live.update(_session_id(adapter, p) for p in files)
+        billing = _billing(name, bad)
+        if billing is None:
+            continue
         print(f"[{name}] {len(files)} files")
-        for i, path in enumerate(files, 1):
+        for path in files:
             try:
-                r = process(path, adapter, conn)
+                r = process(path, adapter, conn, billing)
+                # Commit before the next file is read, so its parsing never runs inside
+                # this one's write transaction (a no-op when nothing was written).
+                conn.commit()
                 if r:
-                    n += 1
-                    shown = "unpriced" if r["cost"] is None else f"${r['cost']:.4f}"
-                    print(f"  {shown}  in={r['input']} out={r['output']} "
-                          f"cr={r['cache_read']} cw={r['cache_write']}  {r['session'][:8]}")
+                    recorded += 1
+                    incomplete += not r["cost_complete"]
+                    sid = adapter.session_id_for_path(path) or path.stem
+                    print(f"  {_shown(r)}  in={r['input_tokens']} out={r['output_tokens']} "
+                          f"cr={r['cache_read_tokens']} cw={r['cache_write_tokens']}  {sid[:8]}")
             except Exception as e:  # noqa: BLE001
                 # Report and carry on: one malformed transcript must not abort a sweep
-                # over thousands.
+                # over thousands. A failure after its events were replaced is undone,
+                # so the session keeps its previous events and figures.
+                conn.rollback()
                 print(f"  ! {path.name}: {e}", file=sys.stderr)
-            # Commit every 20 files: often enough that a kill loses almost nothing,
-            # rarely enough that the write lock is not held constantly against the hook.
-            if i % 20 == 0:
-                conn.commit()
-        conn.commit()
+    relabelled = relabel_without_transcript(
+        conn, live, [args.source] if args.source else None, bad)
+    unpriced = _unpriced_models(conn, [n for n in registry if n in EXTRACTORS])
     conn.close()
-    print(f"Cost computed for {n} sessions.")
+    print(f"Sessions recorded: {recorded}, incomplete: {incomplete}.")
+    if relabelled:
+        print(f"Sessions without a transcript re-billed from stored events: {relabelled}.")
+    for model, count in unpriced:
+        print(f"  ? unpriced model '{model}': {count} event(s) — add its exact id to "
+              "pricing.json if it has a public list price")
 
 
 if __name__ == "__main__":

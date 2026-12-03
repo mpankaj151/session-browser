@@ -26,8 +26,9 @@ formats you can't search, resume from elsewhere, or carry between tools.
 Session Browser unifies them into one searchable index and adds the things the
 CLIs don't give you:
 
-- **"What would this have cost on the API?"** — real token volume + public
-  list-price equivalent, so a flat-rate Max/Pro plan finally has a usage signal.
+- **"What would this have cost on the API?"** — real token volume, its value at
+  public API list price, and the money actually billed, kept apart: a flat-rate
+  Max/Pro plan finally has a usage signal, and per-use spend is never confused with it.
 - **Resume from anywhere** — not just the original project directory.
 - **Port a session to another CLI** — Claude ↔ Copilot ↔ Codex ↔ OpenCode handoff.
 - **Nothing ages out** — a session whose transcript the CLI deleted stays in
@@ -81,19 +82,66 @@ sb refresh [--enrich] # run the indexing pipeline now
 
 ### Usage dashboard — the shareable one
 
-A GitHub-style activity heatmap, per-day/model/project/CLI token and cost
-breakdowns, and the headline number: *"the same work billed at public API list
-prices would be ≈$X this month"* — an intensity signal, not money you paid on a
-flat plan.
+A GitHub-style activity heatmap, per-model/project/CLI breakdowns, and a
+headline in two figures, never one:
+
+- *"Subscriptions: $100 this month (Claude Max 5x $100/mo · $171 of work at list
+  price (1.7×)). The same work at API list price: $171."* — what your flat plans
+  cost, and what the same work would have cost at public API prices: an intensity
+  measure, not money you paid. A plan you never set in `config.toml` is listed as
+  the shipped default ("a default plan not confirmed"), never added to the total,
+  and gets no multiple.
+- *"Metered spend this month: $0.13."* — money actually billed per use (an API
+  key, or a gateway whose cost OpenCode recorded).
+
+A figure that is only a lower bound — some session behind it has usage that could
+not be priced — reads "≥ $X", with the reason as its tooltip; an amount under half
+a cent reads "<$0.01", never as a $0.00 it was not.
+
+Work tokens (input, output, cache writes) and cache reads are shown as separate
+numbers, and a coverage line says how much could be priced: sessions priced,
+incomplete figures (shown as "≥ $X"), sessions on the old method, the models with
+no list price, and the prices' version. A figure nobody knows is "—", never $0.
+Each session card says which figure it shows: "$X at API list price" (subscription),
+"$X metered", "$X billed" (the CLI's own recorded cost), "free" or "(old method)".
 
 ![Usage dashboard](docs/screenshot-usage.png)
 
-Prices come from `pricing.json`, one tier per model generation (Claude 5 family
-incl. Fable/Mythos, Opus/Sonnet/Haiku 4.x, GPT-5.x; list prices as of
-2026-09). An unknown model is reported, never guessed. OpenCode sessions carry
-their own per-message USD for every provider, so those figures are exact.
+Prices come from `pricing.json`: each model listed by its exact id, with dated
+price rows so a price change applies from the day it took effect (Claude 5 family
+incl. Fable/Mythos, Opus/Sonnet/Haiku 4.x, GPT-5.x). Claude Code sessions are
+priced per API response — each response counted once, however many transcript
+lines repeat it — and include the subagents they spawned. An unknown model is
+left unpriced and the session marked incomplete, never guessed. OpenCode sessions
+carry their own per-message USD for every provider; that recorded cost is shown
+as-is as the billed figure (cost basis "source"), even for models `pricing.json`
+does not list. How each CLI is billed — subscription, per use, free — is set per CLI
+in `config.toml` (`[billing]`, see [docs/SETUP.md](docs/SETUP.md)).
 
-Also available in the terminal: `sb stats` (today / 7d / 30d / all).
+**Upgrading to per-response costs.** After pulling this version:
+
+- Restart the UI (`sb stop`, then `sb ui`): a UI process started before the
+  upgrade keeps reading the old cost column.
+- The first nightly run re-costs every session that still has a transcript.
+  Claude figures change: each response is counted once, and subagent usage is
+  now included.
+- Sessions whose transcripts are gone keep their old figures, labelled as
+  computed by the old method (cost basis `legacy` in the registry). To
+  recompute them from the raw vault, run once:
+  `.venv/bin/python scripts/compute-costs.py --legacy-from-vault`
+- The registry grows (roughly double), because per-response usage is stored.
+- Run `sb refresh` once after pulling (or wait for the nightly run). Until then the
+  Usage tab covers only the sessions priced since the upgrade, and marks its
+  figures as lower bounds ("≥", "not counted yet").
+- Check the flat `[billing]` table in your `config.toml`: it applies to every CLI
+  that has no `[billing.<cli>]` table of its own. Give each CLI on a different
+  plan its own table (a gateway or other per-use CLI: `mode = "api"`).
+- MCP: `get_session_summary`'s `cost_usd` is now `cost_list_usd`, beside the new
+  `cost_billed_usd`, `cost_basis`, `cost_complete` and `cost_billed_complete`.
+
+Also available in the terminal: `sb stats` (today / 7d / 30d / this month / all,
+with `list` and `billed` columns), and the same month's figures in the work-journal
+reports.
 
 ### Search everything, three ways
 
@@ -257,7 +305,7 @@ Adding another (Gemini, Aider, Ollama, …) is one file — see
 
 - Decision-trail → PR description export
 - Gemini CLI, Aider adapters
-- Budget alerts on notional spend
+- Budget alerts on metered spend
 - Homebrew / pipx packaging
 
 Contributions welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).

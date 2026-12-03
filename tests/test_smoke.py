@@ -26,6 +26,7 @@ import redact
 import reasoning
 from enrichment.provider import FacetValidationError, parse_facet_json
 from sources.base import SessionHeader, to_iso_utc
+from usage import UsageEvent
 
 
 def _load_script(name: str):
@@ -37,8 +38,9 @@ def _load_script(name: str):
 
 
 def _temp_db() -> sqlite3.Connection:
-    """A migrated, empty registry in a temp file — never the user's real DB."""
-    tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+    """A migrated, empty registry in a temp file — never the user's real DB. In its own
+    directory: live pricing keeps lock files beside the registry (price-locks/)."""
+    tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False, dir=tempfile.mkdtemp())
     conn = indexer.connect(tmp.name)
     _load_script("migrate-db").migrate(conn)
     return conn
@@ -280,23 +282,27 @@ def test_to_iso_utc_hardening():
 
 
 # --- costs ----------------------------------------------------------------------
+def _usd(model: str, day: str = "2026-11-29", **tokens) -> float | None:
+    """List price of one usage event of `model` on `day` with the given token counts."""
+    return costs.price_event(UsageEvent(event_id="e", session_id="s", cli_source="claude",
+                                        ts=day + "T12:00:00Z", model=model, **tokens))
+
+
 def test_cost_mapping():
-    pricing = costs.load_pricing()
-    assert costs.tier_for_model("claude-opus-4-8", pricing) == "opus-4.5"
-    assert costs.tier_for_model("claude-opus-4-1", pricing) == "opus-4"      # retired rate kept
-    assert costs.tier_for_model("claude-sonnet-4-6", pricing) == "sonnet-4"
-    assert costs.tier_for_model("gpt-5-mini", pricing) == "gpt-5-mini"  # longest-alias-first
-    assert costs.tier_for_model("some-future-model-9", pricing) is None  # unknown -> None, not a guess
-    c = costs.cost_usd("claude-opus-4-8", {"input": 1_000_000, "output": 0,
-                                           "cache_read": 0, "cache_write": 0}, pricing)
-    assert abs(c - 5.0) < 1e-6
-    assert costs.coerce_cache_write({"ephemeral_5m_input_tokens": 10,
-                                     "ephemeral_1h_input_tokens": 5}) == 15
-    print("  ok  cost mapping (tiers, unknown->None, cache dict coercion)")
+    M = 1_000_000
+    assert _usd("claude-opus-4-8", input_tokens=M) == 5.0
+    assert _usd("claude-opus-4-1", input_tokens=M) == 15.0          # retired rate kept
+    assert _usd("claude-sonnet-4-6", input_tokens=M) == 3.0
+    assert _usd("gpt-5-mini", input_tokens=M) == 0.25               # exact id, not gpt-5's 1.25
+    assert _usd("some-future-model-9", input_tokens=M) is None      # unknown -> None, not a guess
+    assert _usd("claude-opus", input_tokens=M) is None              # no family fallback
+    assert costs.split_cache_write({"cache_creation_input_tokens": {
+        "ephemeral_5m_input_tokens": 10, "ephemeral_1h_input_tokens": 5}}) == (10, 5)
+    print("  ok  cost mapping (exact ids, unknown->None, cache lifetimes split)")
 
 
 def test_copilot_cost_extraction():
-    cc = _load_script("compute-costs")
+    import usage_extractors as ux
     event = {"type": "session.shutdown", "data": {"modelMetrics": {
         "gpt-5.4": {"usage": {"inputTokens": 1000, "outputTokens": 100,
                               "cacheReadTokens": 500, "cacheWriteTokens": 0, "reasoningTokens": 40}},
@@ -307,10 +313,18 @@ def test_copilot_cost_extraction():
         fh.write(json.dumps({"type": "user.message", "data": {"content": "hi"}}) + "\n")
         fh.write(json.dumps(event) + "\n")
         path = fh.name
-    totals, per_model = cc._usage_copilot(Path(path))
-    assert per_model["gpt-5.4"]["output"] == 140, "reasoningTokens should fold into output"
-    assert totals["input"] == 1200 and totals["cache_read"] == 500
-    print("  ok  copilot cost extraction (modelMetrics + reasoning-as-output)")
+    evs = {e.model: e for e in ux.extract_copilot(Path(path), "cp")}
+    g, c = evs["gpt-5.4"], evs["claude-sonnet-4.6"]
+    # inputTokens include the cache reads and writes; reasoningTokens are part of output.
+    assert (g.input_tokens, g.cache_read_tokens, g.output_tokens) == (500, 500, 100), g
+    assert (c.input_tokens, c.cache_write_5m_tokens, c.output_tokens) == (170, 30, 50), c
+    assert g.is_aggregate and c.is_aggregate
+    # Copilot spells Claude ids with a dot; both models still price at their exact rows.
+    assert _usd("claude-sonnet-4.6", input_tokens=170, output_tokens=50,
+                cache_write_5m_tokens=30) == round((170 * 3 + 50 * 15 + 30 * 3.75) / 1e6, 6)
+    assert _usd("gpt-5.4", input_tokens=500, output_tokens=100,
+                cache_read_tokens=500) == round((500 * 2.5 + 100 * 15 + 500 * 0.25) / 1e6, 6)
+    print("  ok  copilot cost extraction (modelMetrics, fresh input, dotted ids priced)")
 
 
 # --- timestamps -----------------------------------------------------------------
@@ -1085,6 +1099,13 @@ def test_api_archived_state_and_visible_stats():
             indexer.upsert(_header("agent-noise", turn_count=0, first_message=""), conn=conn)
             indexer.archive("agent-noise", indexer.NOT_A_SESSION, conn=conn)
             conn.execute("UPDATE sessions SET cost_usd=100.0 WHERE session_id='agent-noise'")
+            # The Usage tab sums usage events: one per session, priced like its row.
+            conn.executemany(
+                "INSERT INTO usage_events (event_id, session_id, cli_source, ts, model, "
+                "output_tokens, list_usd) VALUES (?, ?, 'claude', '2026-05-01T10:00:00Z', "
+                "'claude-opus-5-5', 1, ?)",
+                [("e-live", "live", 1.0), ("e-has", "aged-has-copy", 2.0),
+                 ("e-no", "aged-no-copy", 2.0), ("e-noise", "agent-noise", 100.0)])
             conn.commit()
             indexer.connect = lambda *a, **k: orig_connect(db_path)
             c = sb.app.test_client()
@@ -1105,8 +1126,10 @@ def test_api_archived_state_and_visible_stats():
             arch_stats = c.get("/api/stats?state=archived").get_json()
             assert arch_stats["total"] == 2 and arch_stats["by_source"] == {"claude": 2}, arch_stats
             assert arch_stats["archived"] == 2, arch_stats
-            totals = c.get("/api/stats/timeseries").get_json()["totals"]
-            assert totals["sessions"] == 3 and abs(totals["cost"] - 5.0) < 1e-9, totals
+            usage = c.get("/api/stats/timeseries").get_json()
+            assert usage["coverage"]["sessions"] == 3, usage["coverage"]
+            src = usage["by_source"]
+            assert [(r["sessions"], r["list_usd"]) for r in src] == [(3, 5.0)], src
     finally:
         indexer.connect, reasoning.ARCHIVE, sb.SOURCES = orig_connect, old_archive, old_sources
         conn.close()
@@ -1748,63 +1771,77 @@ def test_opencode_available_without_binary_on_path():
 def test_opencode_cost_extractor_returns_authoritative_cost():
     """OpenCode stores per-message USD (from its models.dev catalogue) for
     every provider — GLM, Qwen, MiniMax, Kimi are unpriceable by pricing.json.
-    The extractor returns that cost as authoritative (3-tuple) and process()
-    writes it without an 'unknown model' warning. Reasoning tokens fold into
-    output, the copilot precedent."""
-    import io
-    from contextlib import redirect_stderr
+    The extractor carries each model's recorded cost as the event's source_usd, and
+    the cost pass (usage.record_session) bills it as-is: cost_basis 'source', the
+    recorded 0.0185 as cost_billed_usd, while the list price stays NULL for a model
+    pricing.json does not list. One event per assistant message, the child's included;
+    reasoning tokens fold into output as the mirror's roll-up does; cache writes count
+    as 5-minute."""
+    import usage_extractors as ux
     cc = _load_script("compute-costs")
     with tempfile.TemporaryDirectory() as td:
         src = _oc_source(Path(td))
         path = next(iter(src.discover()))
-        totals, per_model, cost = cc._usage_opencode(path)
-        assert dict(totals) == {"input": 1500, "output": 400, "cache_read": 50, "cache_write": 10}, totals
-        assert {k: dict(v) for k, v in per_model.items()} == {
-            "opencode/minimax-m2.5-free": {"input": 1500, "output": 400, "cache_read": 50, "cache_write": 10}}
-        assert abs(cost - 0.0185) < 1e-9
+        evs = ux.extract_opencode(path, _OC_ROOT)
+        # msg_a3 is the aborted turn: no tokens, but a recorded $0.
+        assert sorted((e.event_id, e.is_subagent, e.source_usd) for e in evs) == [
+            ("msg_a1", False, 0.0125), ("msg_a2", False, 0.001), ("msg_a3", False, 0.0),
+            ("msg_c2", True, 0.005)], evs
+        sums = tuple(sum(getattr(e, f) for e in evs) for f in (
+            "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_5m_tokens"))
+        assert sums == (1500, 400, 50, 10), sums
+        assert {e.model for e in evs} == {"opencode/minimax-m2.5-free"}
+        assert not any(e.is_aggregate for e in evs)
+        assert abs(sum(e.source_usd for e in evs) - 0.0185) < 1e-9, evs
         conn = _temp_db()
         try:
             indexer.upsert(src.parse_header(path), conn=conn)
-            err = io.StringIO()
-            with redirect_stderr(err):
-                out = cc.process(path, src, conn)
-            assert out and abs(out["cost"] - 0.0185) < 1e-9, out
-            assert "unknown model" not in err.getvalue(), err.getvalue()
+            out = cc.process(path, src, conn)
+            assert out and abs(out["cost_billed_usd"] - 0.0185) < 1e-9, out
+            assert out["cost_basis"] == "source" and out["cost_usd"] is None, out
             row = conn.execute("SELECT input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, "
-                               "model_used, models_used, cost_usd FROM sessions WHERE session_id=?",
-                               (_OC_ROOT,)).fetchone()
+                               "model_used, models_used, cost_usd, cost_billed_usd, cost_basis "
+                               "FROM sessions WHERE session_id=?", (_OC_ROOT,)).fetchone()
             assert tuple(row)[:4] == (1500, 400, 50, 10), tuple(row)
             assert row["model_used"] == "opencode/minimax-m2.5-free"
             assert json.loads(row["models_used"]) == ["opencode/minimax-m2.5-free"]
-            assert abs(row["cost_usd"] - 0.0185) < 1e-9
+            assert row["cost_usd"] is None and row["cost_basis"] == "source"
+            assert abs(row["cost_billed_usd"] - 0.0185) < 1e-9
         finally:
             conn.close()
-    print("  ok  compute-costs: opencode extractor is authoritative (3-tuple), no pricing warning")
+    print("  ok  compute-costs: opencode's recorded cost is the billed (and displayed) figure")
 
 
-def test_cost_process_accepts_two_tuple_extractors():
-    """The three existing extractors return (totals, per_model) and are priced
-    via pricing.json; that contract must survive the 3-tuple extension."""
+def test_cost_process_returns_record_session_values():
+    """process() is a thin wrapper over usage.record_session(): it dispatches on
+    usage_extractors.EXTRACTORS — there is no second extractor table or tuple contract in
+    compute-costs.py any more — and returns the values the roll-up wrote."""
+    import usage_extractors as ux
     cc = _load_script("compute-costs")
+    assert not hasattr(cc, "_EXTRACTORS") and not hasattr(cc, "_usage_claude")
 
     class Fake:
         name = "fake"
 
         def parse_header(self, path):
             return _header("fk-1", cli_source="fake", model_used=None)
-    toks = {"input": 1_000_000, "output": 100_000, "cache_read": 0, "cache_write": 0}
-    cc._EXTRACTORS["fake"] = lambda path: (dict(toks), {"claude-sonnet-5": dict(toks)})
+    ux.EXTRACTORS["fake"] = lambda path, sid: [UsageEvent(
+        event_id="fk-e1", session_id=sid, cli_source="fake", ts="2026-01-01T00:00:00Z",
+        model="claude-sonnet-5", input_tokens=1_000_000, output_tokens=100_000)]
     conn = _temp_db()
     try:
         indexer.upsert(_header("fk-1", cli_source="fake"), conn=conn)
         out = cc.process(Path("/nowhere"), Fake(), conn)
-        expected = costs.cost_usd("claude-sonnet-5", toks, costs.load_pricing())
-        assert expected > 0 and abs(out["cost"] - round(expected, 4)) < 1e-6, (out, expected)
-        assert conn.execute("SELECT model_used FROM sessions WHERE session_id='fk-1'").fetchone()[0] == "claude-sonnet-5"
+        expected = _usd("claude-sonnet-5", day="2026-01-01", input_tokens=1_000_000,
+                        output_tokens=100_000)
+        assert expected > 0 and out["cost_usd"] == expected, (out, expected)
+        row = conn.execute("SELECT model_used, cost_usd, cost_basis FROM sessions "
+                           "WHERE session_id='fk-1'").fetchone()
+        assert tuple(row) == ("claude-sonnet-5", expected, "subscription"), tuple(row)
     finally:
-        cc._EXTRACTORS.pop("fake", None)
+        ux.EXTRACTORS.pop("fake", None)
         conn.close()
-    print("  ok  compute-costs: 2-tuple extractors still priced via pricing.json")
+    print("  ok  compute-costs: process() returns record_session's roll-up values")
 
 
 def test_opencode_reasoning_extract_real_text():
@@ -2754,6 +2791,9 @@ def test_stats_filters_and_sums_are_exact():
         indexer.upsert(_header("new", last_activity=new, folder_name="proj"), conn=conn)
         conn.execute("UPDATE sessions SET input_tokens=1000, output_tokens=2000, cache_read_tokens=3000, "
                      "cache_write_tokens=NULL, cost_usd=1.75, model_used='m' WHERE session_id='new'")
+        conn.execute("INSERT INTO usage_events (event_id, session_id, cli_source, ts, model, "
+                     "input_tokens, output_tokens, cache_read_tokens, list_usd) "
+                     "VALUES ('e1', 'new', 'claude', ?, 'm', 1000, 2000, 3000, 1.75)", (new,))
         conn.commit()
         c = sb.app.test_client()
         ids = [s["session_id"] for s in c.get("/api/sessions?days=7").get_json()]
@@ -2761,8 +2801,9 @@ def test_stats_filters_and_sums_are_exact():
         stats = c.get("/api/stats").get_json()
         assert stats["folders"] == len(c.get("/api/sessions/folders").get_json()) == 1, stats
         ts = c.get("/api/stats/timeseries").get_json()
-        assert ts["by_model"][0]["tokens"] == 6000, ts["by_model"]
-        assert ts["totals"]["tokens"] == 6000, ts["totals"]
+        assert (ts["by_model"][0]["work_tokens"], ts["by_model"][0]["cache_read_tokens"]) == (
+            3000, 3000), ts["by_model"]
+        assert ts["per_day"][0]["sessions"] == 1 and ts["per_day"][0]["day"] == new[:10], ts["per_day"]
     finally:
         restore()
     print("  ok  stats: day cutoff exact, folder count matches the dropdown, NULL token columns don't zero sums")
@@ -2863,8 +2904,8 @@ def test_archive_raw_keeps_zst_representation_and_readers_decompress():
     with plain open(), losing reasoning and cost for every rollout older than
     a week. The archive keeps the real suffix; every reader decompresses."""
     import restore as _restore
+    import usage_extractors as ux
     from dataclasses import asdict
-    cc = _load_script("compute-costs")
     old_archive = reasoning.ARCHIVE
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
@@ -2875,7 +2916,8 @@ def test_archive_raw_keeps_zst_representation_and_readers_decompress():
             plain = _cx_tree(root, text, root="sessions")
             cold = _cx_tree(root / "cold", text, root="sessions", compress=True)
             assert reasoning.extract_codex(cold) and len(reasoning.extract_codex(cold)) == len(reasoning.extract_codex(plain))
-            assert cc._usage_codex(cold)[0]["input"] == cc._usage_codex(plain)[0]["input"] == 600, cc._usage_codex(cold)
+            assert ([e.input_tokens for e in ux.extract_codex(cold, _CX_ID)]
+                    == [e.input_tokens for e in ux.extract_codex(plain, _CX_ID)] == [600]), ux.extract_codex(cold, _CX_ID)
             header = asdict(cx.parse_header(cold))
             dest = reasoning.archive_raw(cold, header)
             assert dest.name == f"{_CX_ID}.jsonl.zst", dest
@@ -3041,74 +3083,110 @@ def test_opencode_reimport_empty_directory_falls_back_to_home():
 
 # --- stats-report windows: cutoff day is not leaked --------------------------
 def test_stats_report_windows_do_not_leak_the_cutoff_day():
-    """`sb stats` 7-day / 30-day windows must agree with the UI's days filter:
-    a row at 00:00 on the cutoff day is OUTSIDE a window that starts later
-    that day. datetime('now', '-N days') spells the cutoff with a space, which
-    sorts below the stored 'T' and pulled the whole day in."""
+    """`sb stats` 7-day windows are whole UTC days of usage events — today plus the six
+    before it. An event at 23:59:59 on the day before the window is OUTSIDE it. (The
+    old session-level window spelled its cutoff with a space, which sorts below the
+    stored 'T' and pulled the whole cutoff day in.)"""
+    from datetime import datetime, timedelta, timezone
     mod = _load_script("stats-report")
     conn = _temp_db()
     try:
-        row = conn.execute(
-            "SELECT strftime('%Y-%m-%dT00:00:00.000Z','now','-7 days') AS edge, "
-            "strftime('%Y-%m-%dT%H:%M:%S.000Z','now','-6 days') AS inside").fetchone()
-        indexer.upsert(_header(sid="edge", last_activity=row["edge"]), conn=conn)
-        indexer.upsert(_header(sid="inside", last_activity=row["inside"]), conn=conn)
-        line = mod._window(conn, "7 days", "AND " + mod.since_sql(7))
-        assert "   1 sessions" in line, line
-        assert mod.since_sql(7).count("'T'") == 0 and "T%H" in mod.since_sql(7), mod.since_sql(7)
+        today = datetime.now(timezone.utc).date()
+        start = mod.window_start(7, today)
+        assert start == (today - timedelta(days=6)).isoformat(), start
+        edge = f"{(today - timedelta(days=7)).isoformat()}T23:59:59Z"
+        inside = f"{start}T00:00:00Z"
+        for sid, ts in (("edge", edge), ("inside", inside)):
+            indexer.upsert(_header(sid=sid, last_activity=ts.replace("Z", ".000Z")), conn=conn)
+            conn.execute("INSERT INTO usage_events (event_id, session_id, cli_source, ts, model, "
+                         "output_tokens, list_usd) VALUES (?, ?, 'claude', ?, 'm', 5, 1.0)",
+                         (f"e-{sid}", sid, ts))
+        conn.commit()
+        line = mod.window_line(conn, "7 days", start)
+        assert line.split()[2] == "1", line
     finally:
         conn.close()
-    print("  ok  stats-report windows use the transcript timestamp spelling")
+    print("  ok  stats-report windows: whole UTC event days, the cutoff day stays out")
 
 
 # --- pricing.json tracks the published Claude list prices --------------------
+# USD per million tokens: (ids, input, 5m cache write, 1h cache write, cache read, output).
+_PUBLISHED_CLAUDE = (
+    (("claude-fable-5-2", "claude-mythos-5-2"), 8, 10, 16, 0.20, 40),
+    (("claude-fable-5-1", "claude-mythos-5-1"), 10, 12.50, 20, 0.25, 50),
+    (("claude-fable-5", "claude-mythos-5"), 10, 12.50, 20, 1, 50),
+    (("claude-opus-5-5",), 4, 5, 8, 0.20, 20),
+    (("claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-opus-4-5"),
+     5, 6.25, 10, 0.50, 25),
+    (("claude-opus-4-1", "claude-opus-4"), 15, 18.75, 30, 1.50, 75),
+    (("claude-sonnet-5-5",), 2, 2.50, 4, 0.10, 10),
+    (("claude-sonnet-5",), 2, 2.50, 4, 0.20, 10),
+    (("claude-sonnet-4-6", "claude-sonnet-4-5", "claude-sonnet-4"), 3, 3.75, 6, 0.30, 15),
+    (("claude-haiku-4-5",), 1, 1.25, 2, 0.10, 5),
+)
+# Released before Claude 4.6, so no data-residency (US inference) uplift applies.
+_NO_DATA_RESIDENCY = {"claude-opus-4-5", "claude-opus-4-1", "claude-opus-4", "claude-sonnet-4-5",
+                      "claude-sonnet-4", "claude-haiku-4-5"}
+# (id, input, cached input, output) for prompts at or under 272K tokens.
+_PUBLISHED_OPENAI = (
+    ("gpt-5.5", 5.0, 0.50, 30.0), ("gpt-5.4", 2.5, 0.25, 15.0),
+    ("gpt-5.4-mini", 0.75, 0.075, 4.5), ("gpt-5.4-nano", 0.2, 0.02, 1.25),
+    ("gpt-5.3-codex", 1.75, 0.175, 14.0), ("gpt-5.2", 1.75, 0.175, 14.0),
+    ("gpt-5.1", 1.25, 0.125, 10.0), ("gpt-5", 1.25, 0.125, 10.0),
+    ("gpt-5-mini", 0.25, 0.025, 2.0), ("gpt-5-nano", 0.05, 0.005, 0.4),
+)
+
+
 def test_pricing_matches_published_claude_list_prices():
     """Per-million list prices as published on platform.claude.com/docs/en/about-claude/pricing
-    (checked 2026-09-11). The old table priced every Opus at the retired Opus 4.1
-    rate ($15/$75), tripling the Usage tab for Opus 4.5+ / Opus 5, priced Sonnet 5
-    at the Sonnet 4.x rate, Haiku 4.5 at the Haiku 3.5 rate, and had no Fable /
-    Mythos tier at all (cost counted as $0 with a nightly warning)."""
-    pricing = costs.load_pricing()
+    (checked 2026-11-29) and developers.openai.com/api/docs/pricing (checked 2026-11-30).
+    The table once priced every Opus at the retired Opus 4.1 rate, Sonnet 5 at the Sonnet
+    4.x rate and Haiku 4.5 at the Haiku 3.5 rate, because models were matched to a tier by
+    substring. Every published id is now pinned to its exact row, each token kind
+    separately, including the two cache-write lifetimes."""
     M = 1_000_000
 
-    def usd(model, **tok):
-        return round(costs.cost_usd(model, dict(tok), pricing), 4)
+    def per_m(model, n=M, **tok):
+        """The price of n tokens of one kind, scaled back to USD per million."""
+        usd = _usd(model, **{k: n for k in tok})
+        return None if usd is None else round(usd * M / n, 6)
 
-    # Opus 4.5 .. Opus 5 (both '4-7' and '4.7' spellings occur in transcripts)
-    for m in ("claude-opus-5", "claude-opus-4-8", "claude-opus-4.7", "claude-opus-4-6", "claude-opus-4-5"):
-        assert usd(m, input=M) == 5.0, (m, usd(m, input=M))
-        assert usd(m, output=M) == 25.0, m
-        assert usd(m, cache_read=M) == 0.5 and usd(m, cache_write=M) == 6.25, m
-    # retired Opus 4 / 4.1 keep the old rate
-    for m in ("claude-opus-4-1", "claude-opus-4"):
-        assert usd(m, input=M) == 15.0 and usd(m, output=M) == 75.0, m
-    # Sonnet 5 vs Sonnet 4.x
-    assert usd("claude-sonnet-5", input=M) == 2.0 and usd("claude-sonnet-5", output=M) == 10.0
-    assert usd("claude-sonnet-5", cache_read=M) == 0.2 and usd("claude-sonnet-5", cache_write=M) == 2.5
-    for m in ("claude-sonnet-4.6", "claude-sonnet-4-5", "claude-sonnet-4"):
-        assert usd(m, input=M) == 3.0 and usd(m, output=M) == 15.0, m
-    # Haiku 4.5 vs Haiku 3.5
-    assert usd("claude-haiku-4.5", input=M) == 1.0 and usd("claude-haiku-4.5", output=M) == 5.0
-    assert usd("claude-haiku-4-5", cache_read=M) == 0.1 and usd("claude-haiku-4-5", cache_write=M) == 1.25
-    assert usd("claude-3-5-haiku", input=M) == 0.8 and usd("claude-3-5-haiku", output=M) == 4.0
-    # Fable / Mythos 5.1: cache hits are 0.025x; Fable / Mythos 5: 0.1x
-    for m in ("claude-fable-5-1", "claude-mythos-5-1", "claude-fable-5.1"):
-        assert usd(m, input=M) == 10.0 and usd(m, output=M) == 50.0, m
-        assert usd(m, cache_read=M) == 0.25 and usd(m, cache_write=M) == 12.5, m
-    for m in ("claude-fable-5", "claude-mythos-5"):
-        assert usd(m, input=M) == 10.0 and usd(m, output=M) == 50.0, m
-        assert usd(m, cache_read=M) == 1.0 and usd(m, cache_write=M) == 12.5, m
-    # OpenAI (developers.openai.com/api/docs/pricing, 2026-09-11): each 5.x
-    # generation is priced on its own, not at the launch gpt-5 rate
-    for m, inp, out in (("gpt-5", 1.25, 10.0), ("gpt-5.1", 1.25, 10.0), ("gpt-5.2", 1.75, 14.0),
-                        ("gpt-5.3-codex", 1.75, 14.0), ("gpt-5.4", 2.5, 15.0), ("gpt-5.5", 5.0, 30.0),
-                        ("gpt-5-mini", 0.25, 2.0), ("gpt-5.4-mini", 0.75, 4.5),
-                        ("gpt-5-nano", 0.05, 0.4), ("gpt-5.4-nano", 0.2, 1.25)):
-        assert usd(m, input=M) == inp, (m, usd(m, input=M))
-        assert usd(m, output=M) == out, (m, usd(m, output=M))
-        assert usd(m, cache_read=M) == round(inp / 10, 4), m   # cached input = 0.1x
-    # unknown stays unknown (loud $0), never a guess
-    assert costs.tier_for_model("claude-nova-9", pricing) is None
+    for ids, inp, w5, w1, cr, out in _PUBLISHED_CLAUDE:
+        for m in ids:
+            got = (per_m(m, input_tokens=1), per_m(m, cache_write_5m_tokens=1),
+                   per_m(m, cache_write_1h_tokens=1), per_m(m, cache_read_tokens=1),
+                   per_m(m, output_tokens=1))
+            assert got == (inp, w5, w1, cr, out), (m, got)
+            # US-only inference costs 1.1x on Claude 4.6 and later, nothing extra before.
+            geo = 1.0 if m in _NO_DATA_RESIDENCY else 1.1
+            assert _usd(m, output_tokens=M, inference_geo="us") == round(out * geo, 6), m
+    # Haiku 5.5 is priced by the size of the one request's prompt: <= 100,000 tokens / above.
+    small = (per_m("claude-haiku-5-5", 100_000, input_tokens=1),
+             per_m("claude-haiku-5-5", 100_000, cache_write_5m_tokens=1),
+             per_m("claude-haiku-5-5", 100_000, cache_write_1h_tokens=1),
+             per_m("claude-haiku-5-5", 100_000, cache_read_tokens=1))
+    large = (per_m("claude-haiku-5-5", input_tokens=1), per_m("claude-haiku-5-5", cache_write_5m_tokens=1),
+             per_m("claude-haiku-5-5", cache_write_1h_tokens=1), per_m("claude-haiku-5-5", cache_read_tokens=1))
+    assert small == (0.10, 0.125, 0.20, 0.01) and large == (0.50, 0.625, 1, 0.05), (small, large)
+    assert per_m("claude-haiku-5-5", output_tokens=1) == 0.50       # no prompt: the low tier
+    # The spellings transcripts actually contain land on the same rows.
+    for m, inp in (("claude-opus-4.7", 5), ("claude-sonnet-4.6", 3), ("claude-fable-5.1", 10),
+                   ("claude-haiku-4.5", 1), ("anthropic/claude-opus-4-5-20251101", 5),
+                   ("claude-fable-5-2[1m]", 8)):
+        assert per_m(m, input_tokens=1) == inp, m
+    # OpenAI: each 5.x generation on its own row, not at the launch gpt-5 rate; no cache
+    # writes are billed. 100,000-token probes keep the prompt in the short-context tier.
+    for m, inp, cached, out in _PUBLISHED_OPENAI:
+        got = (per_m(m, 100_000, input_tokens=1), per_m(m, 100_000, cache_read_tokens=1),
+               per_m(m, output_tokens=1), per_m(m, cache_write_5m_tokens=1))
+        assert got == (inp, cached, out, 0), (m, got)
+    # GPT-5.5 and GPT-5.4 cost more once one request's prompt passes 272K tokens.
+    assert per_m("gpt-5.5", 300_000, input_tokens=1) == 10.0
+    assert per_m("gpt-5.4", 300_000, input_tokens=1) == 5.0
+    # unknown stays unknown, never a guess — including models no longer on the
+    # published list (Haiku 3.5) and families without a version
+    for m in ("claude-nova-9", "claude-3-5-haiku", "claude-sonnet", "gpt-5.5-mini"):
+        assert per_m(m, input_tokens=1) is None, m
     print("  ok  pricing.json matches the published Claude + OpenAI list prices")
 
 
@@ -3118,8 +3196,9 @@ def test_codex_cost_extractor_reads_model_from_top_level_turn_context():
     "turn_context", "payload": {"model": "gpt-5.5", ...}}); the adapter reads it
     there, so rows say gpt-5.5, but the cost extractor only looked for
     payload.type == "turn_context", never saw a model, and silently billed every
-    Codex session at its "gpt-5" fallback tier. Both spellings must resolve."""
-    cc = _load_script("compute-costs")
+    Codex session at its "gpt-5" fallback tier. Both spellings must resolve in the
+    usage events the cost pass stores."""
+    import usage_extractors as ux
     usage = {"type": "token_count", "info": {"total_token_usage": {
         "input_tokens": 1000, "cached_input_tokens": 400, "output_tokens": 250,
         "reasoning_output_tokens": 0}}}
@@ -3135,9 +3214,9 @@ def test_codex_cost_extractor_reads_model_from_top_level_turn_context():
         for label, recs in (("top-level", top_level), ("payload.type", in_payload)):
             p = Path(td) / f"{label}.jsonl"
             p.write_text("".join(json.dumps(r) + "\n" for r in recs))
-            totals, per_model = cc._usage_codex(p)
-            assert totals["input"] == 600 and totals["cache_read"] == 400, totals
-            assert list(per_model) == ["gpt-5.5"], (label, dict(per_model))
+            (ev,) = ux.EXTRACTORS["codex"](p, _CX_ID)
+            assert (ev.event_id, ev.model, ev.input_tokens, ev.cache_read_tokens) == (
+                f"{_CX_ID}:0", "gpt-5.5", 600, 400), (label, ev)
     print("  ok  codex cost extractor attributes tokens to the rollout's real model (both dialects)")
 
 
@@ -3641,7 +3720,7 @@ def test_codex_corrupt_zst_rollout_is_not_a_session():
     a zstd frame raised straight out of parse_header/parse_full (and the
     reasoning and cost readers) instead of returning None — a restore that had
     already copied the file then 500'd in the UI."""
-    cc = _load_script("compute-costs")
+    import usage_extractors as ux
     with tempfile.TemporaryDirectory() as td:
         cx = _cx_source(Path(td))
         day = Path(td) / "sessions" / "2026" / "08" / "01"
@@ -3650,8 +3729,7 @@ def test_codex_corrupt_zst_rollout_is_not_a_session():
         bad.write_bytes(b"this is not a zstd frame at all")
         assert cx.parse_header(bad) is None and cx.parse_full(bad) is None
         assert reasoning.extract_codex(bad) == []
-        totals, per_model = cc._usage_codex(bad)
-        assert not totals and not per_model
+        assert ux.EXTRACTORS["codex"](bad, _CX_ID) == []
     print("  ok  codex: a corrupt .zst rollout is 'not a session' in every reader, never a traceback")
 
 
@@ -3787,14 +3865,19 @@ def test_archive_paths_never_leave_the_vault():
 
 def test_compute_costs_never_overwrites_a_price_with_zero_for_unpriced_models():
     """cost_usd was written unconditionally, so a Copilot session on a model
-    with no pricing alias — or a run with an unreadable pricing.json — zeroed
-    a previously correct cost. When nothing in the session is priced, the
-    stored cost is left alone (and the unknown-model line still warns)."""
+    with no pricing entry — or a run with an unreadable pricing.json — zeroed
+    a previously correct cost. A re-cost that prices nothing keeps a legacy row's
+    stored figure, label and incomplete flag (its tokens and events are still
+    refreshed), and with no usable pricing table at all the pass writes nothing."""
+    import usage_extractors as ux
+    import sbconfig
     cc = _load_script("compute-costs")
     conn = _temp_db()
     try:
         indexer.upsert(_header(sid="cp1", cli_source="copilot"), conn=conn)
-        conn.execute("UPDATE sessions SET cost_usd=1.5 WHERE session_id='cp1'")
+        # As migrate-db labels a pre-v3 figure: kept, 'legacy', incomplete.
+        conn.execute("UPDATE sessions SET cost_usd=1.5, cost_basis='legacy', cost_complete=0 "
+                     "WHERE session_id='cp1'")
         conn.commit()
 
         class Ad:
@@ -3802,18 +3885,35 @@ def test_compute_costs_never_overwrites_a_price_with_zero_for_unpriced_models():
 
             def parse_header(self, p):
                 return _header(sid="cp1", cli_source="copilot")
-        cc._EXTRACTORS["copilot"] = lambda p: ({"input": 1000, "output": 10, "cache_read": 0, "cache_write": 0},
-                                              {"gemini-9-ultra": {"input": 1000, "output": 10,
-                                                                  "cache_read": 0, "cache_write": 0}})
+        saved = ux.EXTRACTORS["copilot"]
+        ux.EXTRACTORS["copilot"] = lambda p, sid: [UsageEvent(
+            event_id=f"{sid}:gemini-9-ultra", session_id=sid, cli_source="copilot",
+            model="gemini-9-ultra", is_aggregate=True, input_tokens=1000, output_tokens=10)]
+        old_path, old_cache = sbconfig.PRICING_PATH, dict(costs._cache)
         try:
+            with tempfile.TemporaryDirectory() as td:
+                sbconfig.PRICING_PATH = Path(td) / "missing.json"
+                assert cc.process(Path("/x/cp1"), Ad(), conn) is None
+                row = conn.execute("SELECT cost_usd, cost_basis FROM sessions "
+                                   "WHERE session_id='cp1'").fetchone()
+                assert tuple(row) == (1.5, "legacy"), tuple(row)
+                assert conn.execute("SELECT COUNT(*) FROM usage_events").fetchone()[0] == 0
+            sbconfig.PRICING_PATH = old_path
+            costs._cache.update({"mtime": 0, "data": None})
             r = cc.process(Path("/x/cp1"), Ad(), conn)
         finally:
-            cc._EXTRACTORS["copilot"] = cc._usage_copilot
-        assert r is not None and r["cost"] is None, r
-        assert conn.execute("SELECT cost_usd FROM sessions WHERE session_id='cp1'").fetchone()[0] == 1.5
+            ux.EXTRACTORS["copilot"] = saved
+            sbconfig.PRICING_PATH = old_path
+            costs._cache.clear()
+            costs._cache.update(old_cache)
+        assert r and (r["cost_usd"], r["cost_basis"], r["cost_complete"]) == (1.5, "legacy", 0), r
+        row = conn.execute("SELECT cost_usd, cost_basis, cost_complete, input_tokens FROM sessions "
+                           "WHERE session_id='cp1'").fetchone()
+        assert tuple(row) == (1.5, "legacy", 0, 1000), tuple(row)
+        assert conn.execute("SELECT COUNT(*) FROM usage_events").fetchone()[0] == 1
     finally:
         conn.close()
-    print("  ok  compute-costs: an unpriced session keeps its stored cost instead of being zeroed")
+    print("  ok  compute-costs: an unpriced re-cost keeps the stored legacy cost; no pricing table writes nothing")
 
 
 def test_restore_session_batch_survives_one_failure_and_exits_nonzero():
@@ -4045,6 +4145,45 @@ def test_restore_blocker_prefers_no_raw_copy_over_unsupported():
     print("  ok  restore_blocker names the fact that is actually missing")
 
 
+def test_bridge_primer_lands_beside_the_registry_in_use_never_the_home():
+    """The bridges folder follows the registry the app actually has open — resolved at
+    call time from the connection, not a path frozen when sbconfig was imported. With
+    HOME left as the process found it, a bridge post under the harness writes beside
+    the pinned temp registry and creates nothing under ~/.session-browser."""
+    import os
+    from sources.claude import ClaudeSource
+    home = os.environ.get("HOME")
+    real = Path.home() / ".session-browser"
+
+    def listing():
+        return sorted((str(p), p.stat().st_mtime_ns) for p in real.rglob("*")
+                      if "bridges" in p.parts) if real.exists() else None
+    before = listing()
+    sb, conn, root, restore = _app_harness()
+    try:
+        os.environ["HOME"] = home or ""                 # undo the harness's HOME override
+        db_path = conn.execute("PRAGMA database_list").fetchone()[2]
+        indexer.upsert(_header("s1", cwd=str(root), project_path=str(root / "claude" / "-p")),
+                       conn=conn)
+        conn.commit()
+        sb.SOURCES = {"claude": ClaudeSource(root / "claude")}
+        bins = root / "bins"
+        bins.mkdir()
+        for b in ("claude", "codex"):
+            (bins / b).write_text("#!/bin/sh\nexit 0\n")
+            (bins / b).chmod(0o755)
+        os.environ["PATH"] = str(bins)
+        r = sb.app.test_client().post("/api/sessions/s1/bridge?target=codex",
+                                      headers={"X-Requested-With": "x"})
+        assert r.status_code == 200, r.data
+        path = Path(r.get_json()["path"])
+        assert path.parent == Path(db_path).parent / "bridges" and path.exists(), path
+    finally:
+        restore()
+    assert listing() == before, "a bridge was written under ~/.session-browser"
+    print("  ok  bridge primers land beside the registry in use, never under the home folder")
+
+
 def test_bridge_and_resume_say_when_the_recorded_cwd_is_gone():
     """`cd <cwd> && <cli> …` died at the cd for a directory from another
     machine, after the user had already pasted the command. With no such
@@ -4147,20 +4286,27 @@ def test_shell_helpers_read_the_ui_port_from_config():
 
 
 def test_stats_report_token_sums_tolerate_null_columns():
-    """_TOK summed the four token columns without per-column COALESCE, so one
-    NULL zeroed a row's whole token count (the dashboard COALESCEs each)."""
+    """The session-level _TOK summed four token columns without per-column COALESCE, so
+    one NULL zeroed a row's whole count. Usage now comes from events (token columns NOT
+    NULL DEFAULT 0): a session whose cache columns were never set still counts its work,
+    and work and cache reads are printed apart."""
     mod = _load_script("stats-report")
     conn = _temp_db()
     try:
         indexer.upsert(_header(sid="a"), conn=conn)
         indexer.upsert(_header(sid="b"), conn=conn)
-        conn.execute("UPDATE sessions SET input_tokens=100, output_tokens=50, cache_read_tokens=NULL, cache_write_tokens=NULL WHERE session_id='a'")
-        conn.execute("UPDATE sessions SET input_tokens=10, output_tokens=10, cache_read_tokens=10, cache_write_tokens=10 WHERE session_id='b'")
-        line = mod._window(conn, "all", "")
-        assert "190 tok" in line, line
+        conn.execute("INSERT INTO usage_events (event_id, session_id, cli_source, ts, model, "
+                     "input_tokens, output_tokens) VALUES ('a1', 'a', 'claude', "
+                     "'2026-05-01T10:00:00Z', 'm', 100, 50)")
+        conn.execute("INSERT INTO usage_events (event_id, session_id, cli_source, ts, model, "
+                     "input_tokens, output_tokens, cache_read_tokens, cache_write_5m_tokens) "
+                     "VALUES ('b1', 'b', 'claude', '2026-05-01T10:00:00Z', 'm', 10, 10, 10, 10)")
+        conn.commit()
+        line = mod.window_line(conn, "all", None)
+        assert "180 work" in line and "10 cache read" in line, line
     finally:
         conn.close()
-    print("  ok  stats-report token sums COALESCE per column")
+    print("  ok  stats-report: work and cache-read tokens from events, printed apart")
 
 
 def test_mcp_descriptors_flag_archived_rows_and_tolerate_odd_bytes():
@@ -4272,10 +4418,11 @@ def test_ci_runs_every_suite_the_docs_promise():
     could pass CI green."""
     ci = (_REPO / ".github" / "workflows" / "ci.yml").read_text()
     contributing = (_REPO / "CONTRIBUTING.md").read_text()
-    for suite in ("tests/test_smoke.py", "tests/test_work_journal.py", "tests/test_portability.py"):
+    for suite in ("tests/test_smoke.py", "tests/test_work_journal.py", "tests/test_portability.py",
+                  "tests/test_usage.py"):
         assert suite in ci, f"{suite} missing from CI"
         assert suite in contributing, f"{suite} missing from CONTRIBUTING"
-    print("  ok  CI and CONTRIBUTING run all three suites")
+    print("  ok  CI and CONTRIBUTING run all four suites")
 
 
 def test_docs_reference_only_files_flags_and_keys_that_exist():
